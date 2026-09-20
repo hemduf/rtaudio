@@ -8,5 +8,5 @@ Description: RtAudio - a set of C++ classes that provide a common API for realti
 Version: @PACKAGE_VERSION@
 Requires.private: @req@
 Libs: -L${libdir} -lrtaudio @pc_libs@
-Libs.private: -lpthread @req_libs@
-Cflags: -pthread -I${includedir} @api@ @pc_cflags@
+Libs.private: @pthread_libs@ @req_libs@
+Cflags: @pthread_cflags@ -I${includedir} @api@ @pc_cflags@
