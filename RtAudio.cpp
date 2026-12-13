@@ -8026,6 +8026,10 @@ static const char* getErrorString( int code )
   // implementation.
 struct AlsaHandle {
   snd_pcm_t *handles[2];
+  // Per-channel pointers for non-interleaved transfers (snd_pcm_readn /
+  // snd_pcm_writen), one array per mode. Sized in probeDeviceOpen() so the
+  // callback thread never allocates.
+  std::vector<void *> channelBuffers[2];
   bool synchronized;
   bool xrun[2];
   pthread_cond_t runnable_cv;
@@ -8749,6 +8753,18 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   apiInfo->handles[mode] = phandle;
   phandle = 0;
 
+  // The callback passes either the device buffer (nDeviceChannels) or the
+  // user buffer (nUserChannels) to ALSA, so size for the larger of the two.
+  try {
+    apiInfo->channelBuffers[mode].assign( std::max( stream_.nUserChannels[mode],
+                                                    stream_.nDeviceChannels[mode] ),
+                                          (void *) 0 );
+  }
+  catch ( std::bad_alloc& ) {
+    errorText_ = "RtApiAlsa::probeDeviceOpen: error allocating channel pointer memory.";
+    goto error;
+  }
+
   // Allocate necessary internal buffers.
   unsigned long bufferBytes;
   bufferBytes = stream_.nUserChannels[mode] * *bufferSize * formatBytes( stream_.userFormat );
@@ -9175,7 +9191,7 @@ void RtApiAlsa :: callbackEvent()
     if ( stream_.deviceInterleaved[1] )
       result = snd_pcm_readi( handle[1], buffer, stream_.bufferSize );
     else {
-      void *bufs[channels];
+      void **bufs = apiInfo->channelBuffers[1].data();
       size_t offset = stream_.bufferSize * formatBytes( format );
       for ( int i=0; i<channels; i++ )
         bufs[i] = (void *) (buffer + (i * offset));
@@ -9245,7 +9261,7 @@ void RtApiAlsa :: callbackEvent()
     if ( stream_.deviceInterleaved[0] )
       result = snd_pcm_writei( handle[0], buffer, stream_.bufferSize );
     else {
-      void *bufs[channels];
+      void **bufs = apiInfo->channelBuffers[0].data();
       size_t offset = stream_.bufferSize * formatBytes( format );
       for ( int i=0; i<channels; i++ )
         bufs[i] = (void *) (buffer + (i * offset));
