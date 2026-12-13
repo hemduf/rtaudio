@@ -15,7 +15,7 @@ This distribution of RtAudio contains the following:
 
 ## Overview
 
-RtAudio is a set of C++ classes that provides a common API (Application Programming Interface) for realtime audio input/output across Linux (native ALSA, JACK, PulseAudio and OSS), Macintosh OS X, Windows (DirectSound, ASIO and WASAPI), and Emscripten/WebAudio. RtAudio significantly simplifies the process of interacting with computer audio hardware and browser audio output. It was designed with the following objectives:
+RtAudio is a set of C++ classes that provides a common API (Application Programming Interface) for realtime audio input/output across Linux (native ALSA, JACK, PulseAudio, PipeWire and OSS), Macintosh OS X, Windows (DirectSound, ASIO and WASAPI), and Emscripten/WebAudio. RtAudio significantly simplifies the process of interacting with computer audio hardware and browser audio output. It was designed with the following objectives:
 
   - object-oriented C++ design
   - simple, common API across all supported platforms

@@ -44,6 +44,7 @@ const char *rtaudio_api_names[][2] = {
   { "jack", "Jack" },
   { "pulse", "Pulse" },
   { "oss", "OpenSoundSystem" },
+  { "pipe", "PipeWire" },
   { "asio", "ASIO" },
   { "wasapi", "WASAPI" },
   { "ds", "DirectSound" },
@@ -53,6 +54,8 @@ const char *rtaudio_api_names[][2] = {
 
 const unsigned int rtaudio_num_api_names =
   sizeof( rtaudio_api_names ) / sizeof( rtaudio_api_names[0] );
+static_assert( sizeof( rtaudio_api_names ) / sizeof( rtaudio_api_names[0] ) == RtAudio::NUM_APIS,
+               "rtaudio_api_names must match the RtAudio::Api enum" );
 
 const RtAudio::Api rtaudio_compiled_apis[] = {
   RtAudio::WEB_AUDIO,
@@ -103,10 +106,14 @@ RtAudio::Api RtAudio::getCompiledApiByDisplayName( const std::string &name )
   return RtAudio::UNSPECIFIED;
 }
 
-void RtAudio::openRtApi( RtAudio::Api api )
+void RtAudio::openRtApi( RtAudio::Api api, const RtAudioErrorCallback &errorCallback )
 {
   rtapi_.reset();
   if ( api == RtAudio::WEB_AUDIO ) rtapi_ = createRtApiWebAudio();
+
+  // Install the error callback as soon as the API object exists, so errors
+  // raised while the constructor probes devices reach the user's callback.
+  if ( rtapi_ && errorCallback ) rtapi_->setErrorCallback( errorCallback );
 }
 
 RtAudio::RtAudio( RtAudio::Api api, RtAudioErrorCallback &&errorCallback )
@@ -114,11 +121,8 @@ RtAudio::RtAudio( RtAudio::Api api, RtAudioErrorCallback &&errorCallback )
   std::string errorMessage;
 
   if ( api != UNSPECIFIED ) {
-    openRtApi( api );
-    if ( rtapi_ ) {
-      if ( errorCallback ) rtapi_->setErrorCallback( errorCallback );
-      return;
-    }
+    openRtApi( api, errorCallback );
+    if ( rtapi_ ) return;
 
     errorMessage = "RtAudio: no compiled support for specified API argument!";
     if ( errorCallback ) errorCallback( RTAUDIO_INVALID_USE, errorMessage );
@@ -128,12 +132,11 @@ RtAudio::RtAudio( RtAudio::Api api, RtAudioErrorCallback &&errorCallback )
   std::vector<RtAudio::Api> apis;
   getCompiledApi( apis );
   for ( unsigned int i = 0; i < apis.size(); ++i ) {
-    openRtApi( apis[i] );
+    openRtApi( apis[i], errorCallback );
     if ( rtapi_ && !rtapi_->getDeviceNames().empty() ) break;
   }
 
   if ( rtapi_ ) {
-    if ( errorCallback ) rtapi_->setErrorCallback( errorCallback );
     return;
   }
 
