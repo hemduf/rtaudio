@@ -67,7 +67,7 @@ template <typename Condition> static bool waitFor( Condition condition, int ms =
 
 struct Events {
   std::atomic<int> callbacks, inside, errors, result, sleepUs;
-  std::atomic<int> call;            // 1 or 2: the callback calls stopStream() or abortStream()
+  std::atomic<int> call;            // 1, 2 or 3: the callback calls stopStream(), abortStream() or closeStream()
   RtAudio *audio;
   std::string text;
   Events() : callbacks( 0 ), inside( 0 ), errors( 0 ), result( 0 ), sleepUs( 0 ), call( 0 ), audio( NULL ) {}
@@ -92,6 +92,7 @@ static int silence( void *output, void *, unsigned int frames, double, RtAudioSt
   const int result = events->result, call = events->call.exchange( 0 );
   if ( call == 1 ) events->audio->stopStream();
   if ( call == 2 ) events->audio->abortStream();
+  if ( call == 3 ) events->audio->closeStream();
   events->inside--;
   return result;
 }
@@ -189,6 +190,26 @@ static void testStopsInside()
     }
   }
   if ( !CHECK( events.errors == 0 ) ) std::cout << "  " << events.text << std::endl;
+}
+
+// Where the callback cannot close its stream, that stream goes on.
+static void testCloseInside()
+{
+  if ( api != RtAudio::UNIX_JACK && api != RtAudio::WINDOWS_WASAPI && api != RtAudio::LINUX_PIPE ) return;
+  std::cout << "closeStream() inside of the callback" << std::endl;
+  Events events;
+  RtAudio audio( api, events.report() );
+  events.audio = &audio;
+  if ( !CHECK( open( audio, events ) == RTAUDIO_NO_ERROR ) ) return;
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  events.call = 3;
+  CHECK( waitFor( [&] { return events.call == 0; } ) );
+  const int callbacks = events.callbacks;
+  CHECK( waitFor( [&] { return events.callbacks > callbacks + 4; } ) );
+  CHECK( audio.isStreamRunning() );
+  audio.closeStream();
+  CHECK( !audio.isStreamOpen() );
+  CHECK( events.errors == 0 );
 }
 
 // Nothing of a stream that could not be opened stays behind.
@@ -436,6 +457,7 @@ int main( int argc, char *argv[] )
   testRates();
   testCallbackStops();
   testStopsInside();
+  testCloseInside();
   testFailedOpen();
   testRandom( seconds );
 #if defined(_WIN32)
