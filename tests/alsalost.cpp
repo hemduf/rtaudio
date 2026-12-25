@@ -10,6 +10,7 @@
 /******************************************/
 
 #include "RtAudio.h"
+#include "rtaudio_c.h"
 
 #include <alsa/asoundlib.h>
 #include <dlfcn.h>
@@ -24,6 +25,7 @@
 
 static std::atomic<bool> gone( false );
 static std::atomic<bool> noInput( false );
+static std::atomic<bool> slowOpen( false );
 static std::atomic<int> opened( 0 );
 
 template <typename Function> static Function next( const char *name )
@@ -46,6 +48,7 @@ int snd_card_next( int *card ) { *card = -1; return 0; }
 int snd_pcm_open( snd_pcm_t **pcm, const char *, snd_pcm_stream_t stream, int mode )
 {
   if ( gone || ( noInput && stream == SND_PCM_STREAM_CAPTURE ) ) return -ENODEV;
+  if ( slowOpen ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
   static auto original = next<int ( * )( snd_pcm_t **, const char *, snd_pcm_stream_t, int )>( "snd_pcm_open" );
   const int result = original( pcm, "null", stream, mode );
   if ( result == 0 ) opened++;
@@ -163,6 +166,38 @@ static void checkLost( RtAudio &audio, Events &events )
   gone = false;
 }
 
+static int cCallback( void *, void *, unsigned int, double, rtaudio_stream_status_t, void * ) { return 0; }
+
+static void testC()
+{
+  std::cout << "loss with the C functions" << std::endl;
+  for ( int i = 0; i < 20; i++ ) {
+    rtaudio_t audio = rtaudio_create( RTAUDIO_API_LINUX_ALSA );
+    rtaudio_stream_parameters_t output = { rtaudio_get_default_output_device( audio ), 2, 0 };
+    unsigned int frames = 256;
+    CHECK( rtaudio_open_stream( audio, &output, NULL, RTAUDIO_FORMAT_FLOAT32, 48000, &frames, cCallback, NULL, NULL, NULL ) == RTAUDIO_ERROR_NONE );
+    CHECK( rtaudio_start_stream( audio ) == RTAUDIO_ERROR_NONE );
+    CHECK( rtaudio_stop_stream( audio ) == RTAUDIO_ERROR_NONE );
+    gone = true;
+    CHECK( rtaudio_start_stream( audio ) == RTAUDIO_ERROR_DEVICE_DISCONNECT );
+    CHECK( rtaudio_error( audio ) != NULL );
+    CHECK( rtaudio_error_type( audio ) == RTAUDIO_ERROR_DEVICE_DISCONNECT );
+    // Without a pause, so that the report of the loss comes while the next
+    // stream is opened. It is not the result of that.
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+    while ( rtaudio_is_stream_open( audio ) && std::chrono::steady_clock::now() < end ) {}
+    CHECK( !rtaudio_is_stream_open( audio ) );
+    gone = false;
+    slowOpen = true;
+    CHECK( rtaudio_open_stream( audio, &output, NULL, RTAUDIO_FORMAT_FLOAT32, 48000, &frames, cCallback, NULL, NULL, NULL ) == RTAUDIO_ERROR_NONE );
+    CHECK( rtaudio_start_stream( audio ) == RTAUDIO_ERROR_NONE );
+    slowOpen = false;
+    CHECK( rtaudio_is_stream_open( audio ) );
+    rtaudio_destroy( audio );
+    CHECK( opened == 0 );
+  }
+}
+
 int main()
 {
   for ( int directions = OUTPUT; directions <= ( OUTPUT | INPUT ); directions++ ) {
@@ -244,6 +279,8 @@ int main()
     CHECK( opened == 0 );
     gone = false;
   }
+
+  testC();
 
   std::cout << "loss while a duplex stream opens" << std::endl;
   {

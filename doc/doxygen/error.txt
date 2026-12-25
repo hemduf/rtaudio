@@ -6,7 +6,7 @@ RtAudio no longer makes use of C++ exceptions.  Instead, the functions RtAudio::
 
 If the device of an open stream is unplugged or disappears for another reason, the stream is closed and RTAUDIO_DEVICE_DISCONNECT is reported once through the RtAudioErrorCallback(). With CoreAudio, WASAPI, ALSA, PulseAudio and PipeWire, the callback runs on a thread of its own after the stream was closed, so it can open a stream on another device or destroy the RtAudio object. A function that finds the loss first, for example RtAudio::startStream(), can also return RTAUDIO_DEVICE_DISCONNECT.
 
-CoreAudio and PulseAudio report the loss at once, whether the stream runs or not. WASAPI, ALSA and PipeWire report the loss of a stopped stream when it is started. If the application closes the stream before the loss is reported, there is no report.
+CoreAudio and PulseAudio report the loss at once, whether the stream runs or not. WASAPI, ALSA and PipeWire report the loss of a stopped stream when it is started. If the device is lost while RtAudio::openStream() runs, the function either returns an error and no stream is open, or it succeeds and the loss is reported as above. If the application closes the stream before the loss is reported, there is no report.
 
 The PulseAudio server moves the streams of a device that is gone to another device. RtAudio closes the stream nevertheless, because it is no longer on the device that the application chose.
 

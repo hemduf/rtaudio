@@ -505,6 +505,48 @@ static void testLoss()
   }
 }
 
+static void testLossWhileOpening()
+{
+  std::cout << "loss while the stream opens" << std::endl;
+  int refused = 0, reported = 0;
+  for ( int round=0; round<60; round++ ) {
+    Aggregate device;
+    Events events;
+    RtAudio audio( RtAudio::MACOSX_CORE, events.errors() );
+    RtAudio::StreamParameters parameters;
+    parameters.deviceId = idOf( audio, AGGREGATE_UID );
+    parameters.nChannels = 2;
+    const unsigned int rate = audio.getDeviceInfo( parameters.deviceId ).currentSampleRate;
+    unsigned int frames = 512;
+    // In the first rounds the device is gone already, but still in the list.
+    if ( round < 5 ) {
+      const AudioObjectID id = device.id;
+      device.unplug();
+      CHECK( waitFor( [&] { return getUInt32( id, kAudioDevicePropertyDeviceIsAlive ) != 1; } ) );
+    }
+    std::thread plug( [&] {
+      usleep( round * 25 );
+      device.unplug();
+    } );
+    const RtAudioErrorType result = audio.openStream( &parameters, NULL, RTAUDIO_FLOAT32, rate, &frames, &silence, &events );
+    plug.join();
+    if ( result == RTAUDIO_NO_ERROR ) {
+      reported++;
+      checkLost( audio, events );
+    }
+    else {
+      refused++;
+      CHECK( result == RTAUDIO_SYSTEM_ERROR );
+      CHECK( !audio.isStreamOpen() );
+      CHECK( events.disconnects == 0 );
+    }
+    CHECK( events.callbacks == 0 );
+  }
+  CHECK( refused >= 5 );
+  CHECK( reported > 0 );
+  std::cout << "  " << refused << " refused, " << reported << " opened and reported" << std::endl;
+}
+
 // The device disappears at a random moment while the stream is opened,
 // started, stopped, closed and destroyed.
 static void testRandomLoss( double seconds )
@@ -587,6 +629,7 @@ int main( int argc, char *argv[] )
   }
   testStops();
   testLoss();
+  testLossWhileOpening();
   testRandomLoss( seconds );
 
   std::cout << ( failures ? "FAILED" : "passed" ) << std::endl;
