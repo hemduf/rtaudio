@@ -3028,6 +3028,7 @@ RtAudio::StreamTimestamps RtApiCore :: getStreamTimestamps( void ) const
   if ( !guard_->inCallback() ) return times;
 
   const CoreHandle *handle = (const CoreHandle *) stream_.apiHandle;
+  if ( !handle ) return times; // closed by this callback
   if ( UInt64 time = handle->hostTime[0] ) {
     times.hasOutputTime = true;
     times.outputTime = AudioConvertHostTimeToNanos( time );
