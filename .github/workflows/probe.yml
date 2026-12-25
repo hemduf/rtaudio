@@ -1,0 +1,16 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+jobs:
+  formats:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { v: [new, base], api: [pipe] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        set +e
+        sudo apt-get update -qq; sudo apt-get install -yqq libpulse-dev pulseaudio pulseaudio-utils libpipewire-0.3-dev pipewire pipewire-bin wireplumber > /dev/null 2>&1
+        if [ ${{matrix.v}} = base ]; then cp base/RtAudio.cpp RtAudio.cpp; fi
+        if [ ${{matrix.api}} = pulse ]; then D=-D__LINUX_PULSE__; L=-lpulse; R=; else D="-D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L=$(pkg-config --libs libpipewire-0.3); R="dbus-run-session --"; fi
+        for t in formats streamtimes; do g++ -std=c++11 -g -O2 $D -I. tests/$t.cpp RtAudio.cpp -o $t $L -lpthread -ldl & done; wait
+        timeout 400 $R tests/streamtimes.sh ${{matrix.api}} $PWD/streamtimes $PWD/formats 2>&1 | tail -90
