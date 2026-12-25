@@ -13139,7 +13139,7 @@ void RtApiPipe :: processInput( void *data )
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
-  CallbackScope scope( *api->guard_ );
+  CallbackScope scope( *api->guard_, 1 ); // perhaps not the thread of the output
 
   pw_buffer *input = pw_stream_dequeue_buffer( api->input );
 
