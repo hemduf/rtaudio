@@ -218,15 +218,14 @@ AS_CASE(["$systems"], [*" alsa "*], [
 ])
 
 AS_CASE(["$systems"], [*" pulse "*], [
-  AC_CHECK_LIB(pulse-simple, pa_simple_flush,
+  AC_CHECK_LIB(pulse, pa_threaded_mainloop_new,
     [api="$api -D__LINUX_PULSE__"
-     req="$req libpulse-simple"
+     req="$req libpulse"
      need_pthread=yes
      found="$found PulseAudio"
-     AC_CHECK_LIB(pulse, pa_strerror, [LIBS="$LIBS -lpulse"])
-     LIBS="-lpulse-simple $LIBS"],
+     LIBS="-lpulse $LIBS"],
     AS_CASE(["$required"], [*" pulse "*],
-      AC_MSG_ERROR([PulseAudio support requires the pulse-simple library!])))
+      AC_MSG_ERROR([PulseAudio support requires the pulse library!])))
 ])
 
 AS_CASE(["$systems"], [*" oss "*], [

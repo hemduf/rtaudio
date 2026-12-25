@@ -501,6 +501,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
   // This function is intended for internal use only.  It must be
   // public because it is called by the internal callback handler,
@@ -10507,7 +10508,6 @@ static void *alsaCallbackHandler( void *ptr )
 // Updated by Gary Scavone, 2021.
 
 #include <pulse/error.h>
-#include <pulse/simple.h>
 #include <cstdio>
 
 // A structure needed to pass variables for device probing.
@@ -10537,13 +10537,242 @@ static const rtaudio_pa_format_mapping_t supported_sampleformats[] = {
   {RTAUDIO_FLOAT32, PA_SAMPLE_FLOAT32LE},
   {0, PA_SAMPLE_INVALID}};
 
+// A stream with a connection of its own, whose functions wait until they are
+// done, like those of the simple API of PulseAudio. That API does not say
+// which frame its latency belongs to.
+class PulseStream {
+public:
+  // NULL if the server refuses the stream.
+  static PulseStream *open( const char *name, pa_stream_direction_t direction, const char *device,
+                            const char *streamName, const pa_sample_spec &spec, const pa_buffer_attr *attributes )
+  {
+    PulseStream *stream = new PulseStream( spec );
+    if ( stream->connect( name, direction, device, streamName, attributes ) ) return stream;
+    delete stream;
+    return NULL;
+  }
+
+  ~PulseStream()
+  {
+    // Nothing else touches the rest once the thread has ended.
+    if ( loop_ ) pa_threaded_mainloop_stop( loop_ );
+    if ( stream_ ) {
+      pa_stream_disconnect( stream_ );
+      pa_stream_unref( stream_ );
+    }
+    if ( context_ ) {
+      pa_context_disconnect( context_ );
+      pa_context_unref( context_ );
+    }
+    if ( loop_ ) pa_threaded_mainloop_free( loop_ );
+  }
+
+  // The functions return 0, or a negative value and the error.
+  int write( const void *data, size_t bytes, int *error )
+  {
+    Lock lock( loop_ );
+    const char *from = (const char *) data;
+    while ( bytes > 0 ) {
+      size_t space = 0;
+      while ( isGood( error ) && ( space = pa_stream_writable_size( stream_ ) ) == 0 ) pa_threaded_mainloop_wait( loop_ );
+      if ( !isGood( error ) || space == (size_t) -1 ) return failed( error );
+      if ( space > bytes ) space = bytes;
+      if ( pa_stream_write( stream_, from, space, NULL, 0, PA_SEEK_RELATIVE ) < 0 ) return failed( error );
+      from += space;
+      bytes -= space;
+    }
+    return 0;
+  }
+
+  // Without a call for a longer time, the oldest sound is lost.
+  int read( void *data, size_t bytes, int *error )
+  {
+    Lock lock( loop_ );
+    char *to = (char *) data;
+    for ( bool first = true; bytes > 0; first = false ) {
+      while ( isGood( error ) && kept_ == 0 ) pa_threaded_mainloop_wait( loop_ );
+      if ( !isGood( error ) ) return -1;
+      if ( first ) firstByte_ = received_ - (long long) kept_;
+      const size_t place = (size_t) ( ( received_ - (long long) kept_ ) % (long long) ring_.size() );
+      const size_t count = std::min( bytes, std::min( kept_, ring_.size() - place ) );
+      memcpy( to, &ring_[place], count );
+      to += count;
+      bytes -= count;
+      kept_ -= count;
+    }
+    return 0;
+  }
+
+  int drain( int *error ) { return finish( pa_stream_drain, error ); }
+  int flush( int *error ) { return finish( pa_stream_flush, error ); }
+
+  // The time when the next frame that is written is played, or when the
+  // first one of the last read() was recorded, or 0 if the server gives none.
+  // The library also has pa_stream_get_latency(), but it makes the values
+  // smooth, and that takes seconds after each change. The server says which
+  // frame is where at one moment, and the frames between follow from the
+  // sample rate.
+  unsigned long long time( void )
+  {
+    Lock lock( loop_ );
+    if ( !isGood( NULL ) || pa_stream_is_suspended( stream_ ) == 1 ) return 0;
+    const pa_timing_info *info = pa_stream_get_timing_info( stream_ );
+    if ( !info || info->read_index_corrupt || info->write_index_corrupt ) return 0;
+    // Before the start and after an underrun, nobody knows when it is played.
+    if ( direction_ == PA_STREAM_PLAYBACK && !( playing_ && info->playing ) ) return 0;
+
+    // The moment is given by the clock of the day, which can be set. The
+    // library asks the server at least every 1.5 s.
+    struct timeval day;
+    gettimeofday( &day, NULL );
+    const double age = 1e9 * ( (double) day.tv_sec - (double) info->timestamp.tv_sec ) + 1e3 * ( (double) day.tv_usec - (double) info->timestamp.tv_usec );
+    if ( age < -1e6 || age > 5e9 ) return 0;
+
+    double nanoseconds = -age;
+    const double perByte = 1e9 / (double) pa_bytes_per_second( &spec_ );
+    if ( direction_ == PA_STREAM_PLAYBACK )
+      nanoseconds += 1e3 * (double) info->sink_usec + (double) ( info->write_index - info->read_index ) * perByte;
+    else // the sink is that of a monitor, which gives the sound before it is played
+      nanoseconds += 1e3 * ( (double) info->sink_usec - (double) info->source_usec )
+        - (double) ( info->write_index - info->read_index + received_ - firstByte_ ) * perByte;
+    return steadyNanoseconds() + (unsigned long long) (long long) nanoseconds;
+  }
+
+private:
+  struct Lock {
+    pa_threaded_mainloop *loop;
+    explicit Lock( pa_threaded_mainloop *object ) : loop( object ) { pa_threaded_mainloop_lock( loop ); }
+    ~Lock() { pa_threaded_mainloop_unlock( loop ); }
+  };
+
+  explicit PulseStream( const pa_sample_spec &spec )
+    : loop_( NULL ), context_( NULL ), stream_( NULL ), spec_( spec ), direction_( PA_STREAM_NODIRECTION ),
+      playing_( false ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
+  PulseStream( const PulseStream & );
+  PulseStream &operator=( const PulseStream & );
+
+  bool connect( const char *name, pa_stream_direction_t direction, const char *device,
+                const char *streamName, const pa_buffer_attr *attributes )
+  {
+    direction_ = direction;
+    if ( !( loop_ = pa_threaded_mainloop_new() ) ) return false;
+    if ( !( context_ = pa_context_new( pa_threaded_mainloop_get_api( loop_ ), name ) ) ) return false;
+    pa_context_set_state_callback( context_, contextChanged, this );
+    if ( pa_context_connect( context_, NULL, PA_CONTEXT_NOFLAGS, NULL ) < 0 ) return false;
+
+    Lock lock( loop_ );
+    if ( pa_threaded_mainloop_start( loop_ ) < 0 ) return false;
+    while ( pa_context_get_state( context_ ) != PA_CONTEXT_READY ) {
+      if ( !PA_CONTEXT_IS_GOOD( pa_context_get_state( context_ ) ) ) return false;
+      pa_threaded_mainloop_wait( loop_ );
+    }
+
+    if ( !( stream_ = pa_stream_new( context_, streamName, &spec_, NULL ) ) ) return false;
+    pa_stream_set_state_callback( stream_, streamChanged, this );
+    pa_stream_set_write_callback( stream_, ready, this );
+    pa_stream_set_started_callback( stream_, started, this );
+    pa_stream_set_underflow_callback( stream_, stopped, this );
+    const pa_stream_flags_t flags = (pa_stream_flags_t) ( PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE );
+    if ( ( direction == PA_STREAM_PLAYBACK ? pa_stream_connect_playback( stream_, device, attributes, flags, NULL, NULL )
+                                           : pa_stream_connect_record( stream_, device, attributes, flags ) ) < 0 ) return false;
+    while ( pa_stream_get_state( stream_ ) != PA_STREAM_READY ) {
+      if ( !PA_STREAM_IS_GOOD( pa_stream_get_state( stream_ ) ) ) return false;
+      pa_threaded_mainloop_wait( loop_ );
+    }
+    if ( direction == PA_STREAM_RECORD ) {
+      // The server can send larger blocks than it was asked for.
+      const size_t frame = pa_frame_size( &spec_ );
+      const size_t bytes = std::max( (size_t) attributes->maxlength, 2 * (size_t) pa_stream_get_buffer_attr( stream_ )->fragsize );
+      ring_.resize( ( bytes / frame + 1 ) * frame );
+      pa_stream_set_read_callback( stream_, arrived, this );
+      take(); // what came until now
+    }
+    return true;
+  }
+
+  bool isGood( int *error )
+  {
+    const pa_context_state_t context = pa_context_get_state( context_ );
+    const pa_stream_state_t stream = pa_stream_get_state( stream_ );
+    if ( PA_CONTEXT_IS_GOOD( context ) && PA_STREAM_IS_GOOD( stream ) ) return true;
+    if ( error ) *error = context == PA_CONTEXT_FAILED || stream == PA_STREAM_FAILED ? pa_context_errno( context_ ) : (int) PA_ERR_BADSTATE;
+    return false;
+  }
+
+  int failed( int *error )
+  {
+    if ( isGood( error ) && error ) *error = pa_context_errno( context_ );
+    return -1;
+  }
+
+  // On the thread of the library. It takes each block at once, because the
+  // library throws away what does not fit into its own queue, and does not
+  // say so. The time of all that follows would then be wrong.
+  void take( void )
+  {
+    const void *data;
+    size_t length;
+    while ( pa_stream_peek( stream_, &data, &length ) == 0 && length > 0 ) {
+      const char *from = (const char *) data; // NULL for a hole
+      for ( size_t done = 0; done < length; ) {
+        const size_t place = (size_t) ( received_ % (long long) ring_.size() );
+        const size_t count = std::min( length - done, ring_.size() - place );
+        if ( from ) memcpy( &ring_[place], from + done, count );
+        else memset( &ring_[place], 0, count );
+        done += count;
+        received_ += (long long) count;
+        kept_ = std::min( kept_ + count, ring_.size() );
+      }
+      pa_stream_drop( stream_ );
+    }
+    signal();
+  }
+
+  int finish( pa_operation *( *function )( pa_stream *, pa_stream_success_cb_t, void * ), int *error )
+  {
+    Lock lock( loop_ );
+    done_ = 0;
+    pa_operation *operation = isGood( error ) ? function( stream_, succeeded, this ) : NULL;
+    if ( !operation ) return failed( error );
+    while ( pa_operation_get_state( operation ) == PA_OPERATION_RUNNING && isGood( error ) ) pa_threaded_mainloop_wait( loop_ );
+    pa_operation_unref( operation );
+    return isGood( error ) && done_ ? 0 : failed( error );
+  }
+
+  void signal( void ) { pa_threaded_mainloop_signal( loop_, 0 ); }
+  static void contextChanged( pa_context *, void *self ) { static_cast<PulseStream *>( self )->signal(); }
+  static void streamChanged( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->signal(); }
+  static void ready( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->signal(); }
+  static void arrived( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->take(); }
+  static void started( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->playing_ = true; }
+  static void stopped( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->playing_ = false; }
+  static void succeeded( pa_stream *, int success, void *self )
+  {
+    static_cast<PulseStream *>( self )->done_ = success;
+    static_cast<PulseStream *>( self )->signal();
+  }
+
+  pa_threaded_mainloop *loop_;
+  pa_context *context_;
+  pa_stream *stream_;
+  pa_sample_spec spec_;
+  pa_stream_direction_t direction_;
+  bool playing_;
+  int done_;
+  std::vector<char> ring_; // the input that read() has not given yet
+  size_t kept_;            // its bytes
+  long long received_;     // bytes from the server so far, also those that were lost
+  long long firstByte_;    // number of the first byte of the last read()
+};
+
 struct PulseAudioHandle {
-  pa_simple *s_play;
-  pa_simple *s_rec;
+  PulseStream *s_play;
+  PulseStream *s_rec;
+  bool inputRead; // the user buffer has the input of the last read
   pthread_t thread;
   pthread_cond_t runnable_cv;
   bool runnable;
-  PulseAudioHandle() : s_play(0), s_rec(0), runnable(false) { }
+  PulseAudioHandle() : s_play(0), s_rec(0), inputRead(false), runnable(false) { }
 };
 
 // The following 3 functions are called by the device probing
@@ -11052,7 +11281,6 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
   }
   pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
 
-  int error;
   if ( options && !options->streamName.empty() ) streamName = options->streamName;
   switch ( mode ) {
     pa_buffer_attr buffer_attr;
@@ -11063,8 +11291,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
     else
       buffer_attr.maxlength = bufferBytes * 4;
 
-    pah->s_rec = pa_simple_new( NULL, streamName.c_str(), PA_STREAM_RECORD,
-                                dev_input, "Record", &ss, NULL, &buffer_attr, &error );
+    pah->s_rec = PulseStream::open( streamName.c_str(), PA_STREAM_RECORD, dev_input, "Record", ss, &buffer_attr );
     if ( !pah->s_rec ) {
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting input to PulseAudio server.";
       goto error;
@@ -11086,8 +11313,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
       attr_ptr = nullptr;
     }
 
-    pah->s_play = pa_simple_new( NULL, streamName.c_str(), PA_STREAM_PLAYBACK,
-                                 dev_output, "Playback", &ss, NULL, attr_ptr, &error );
+    pah->s_play = PulseStream::open( streamName.c_str(), PA_STREAM_PLAYBACK, dev_output, "Playback", ss, attr_ptr );
     if ( !pah->s_play ) {
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting output to PulseAudio server.";
       goto error;
@@ -11179,8 +11405,8 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
       MUTEX_UNLOCK( &stream_.mutex );
       pthread_join( pah->thread, 0 );
     }
-    if ( pah->s_play ) pa_simple_free( pah->s_play );
-    if ( pah->s_rec ) pa_simple_free( pah->s_rec );
+    if ( pah->s_play ) delete pah->s_play;
+    if ( pah->s_rec ) delete pah->s_rec;
     pthread_cond_destroy( &pah->runnable_cv );
     delete pah;
     stream_.apiHandle = 0;
@@ -11219,11 +11445,11 @@ void RtApiPulse::closeStream( void )
 
     pthread_join( pah->thread, 0 );
     if ( pah->s_play ) {
-      pa_simple_flush( pah->s_play, NULL );
-      pa_simple_free( pah->s_play );
+      pah->s_play->flush( NULL );
+      delete pah->s_play;
     }
     if ( pah->s_rec )
-      pa_simple_free( pah->s_rec );
+      delete pah->s_rec;
 
     pthread_cond_destroy( &pah->runnable_cv );
     delete pah;
@@ -11256,6 +11482,15 @@ RtAudioErrorType RtApiPulse::streamFailed( int paError )
   return RTAUDIO_DEVICE_DISCONNECT;
 }
 
+RtAudio::StreamTimestamps RtApiPulse::getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
+    const PulseAudioHandle *pah = static_cast<const PulseAudioHandle *>( stream_.apiHandle );
+    if ( pah->s_play ) setTime( times.hasOutputTime, times.outputTime, pah->s_play->time(), 0 );
+    if ( pah->s_rec && pah->inputRead ) setTime( times.hasInputTime, times.inputTime, pah->s_rec->time(), 0 );
+  } );
+}
+
 void RtApiPulse::callbackEvent( void )
 {
   CallbackScope scope( *guard_ );
@@ -11283,9 +11518,13 @@ void RtApiPulse::callbackEvent( void )
   RtAudioCallback callback = stream_.callbackInfo.callback;
   double streamTime = getStreamTime();
   RtAudioStreamStatus status = 0;
-  int doStopStream = callback( stream_.userBuffer[OUTPUT], stream_.userBuffer[INPUT],
-                               stream_.bufferSize, streamTime, status,
-                               stream_.callbackInfo.userData );
+  int doStopStream;
+  {
+    TimesScope times( *guard_ );
+    doStopStream = callback( stream_.userBuffer[OUTPUT], stream_.userBuffer[INPUT],
+                             stream_.bufferSize, streamTime, status,
+                             stream_.callbackInfo.userData );
+  }
 
   if ( doStopStream == 2 ) {
     abortStream();
@@ -11312,7 +11551,7 @@ void RtApiPulse::callbackEvent( void )
         bytes = stream_.nUserChannels[OUTPUT] * stream_.bufferSize *
                 formatBytes( stream_.userFormat );
 
-    if ( pa_simple_write( pah->s_play, pulse_out, bytes, &pa_error ) < 0 ) {
+    if ( pah->s_play->write( pulse_out, bytes, &pa_error ) < 0 ) {
       if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio write error, " <<
         pa_strerror( pa_error ) << ".";
@@ -11329,7 +11568,9 @@ void RtApiPulse::callbackEvent( void )
       bytes = stream_.nUserChannels[INPUT] * stream_.bufferSize *
         formatBytes( stream_.userFormat );
             
-    if ( pa_simple_read( pah->s_rec, pulse_in, bytes, &pa_error ) < 0 ) {
+    pah->inputRead = true;
+    if ( pah->s_rec->read( pulse_in, bytes, &pa_error ) < 0 ) {
+      pah->inputRead = false;
       if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio read error, " <<
         pa_strerror( pa_error ) << ".";
@@ -11381,6 +11622,7 @@ RtAudioErrorType RtApiPulse::startStream( void )
   
   stream_.state = STREAM_RUNNING;
 
+  pah->inputRead = false;
   pah->runnable = true;
   pthread_cond_signal( &pah->runnable_cv );
   MUTEX_UNLOCK( &stream_.mutex );
@@ -11407,7 +11649,7 @@ RtAudioErrorType RtApiPulse::stopStream( void )
     pah->runnable = false;
     if ( pah->s_play ) {
       int pa_error;
-      if ( pa_simple_drain( pah->s_play, &pa_error ) < 0 ) {
+      if ( pah->s_play->drain( &pa_error ) < 0 ) {
         errorStream_ << "RtApiPulse::stopStream: error draining output device, " <<
           pa_strerror( pa_error ) << ".";
         errorText_ = errorStream_.str();
@@ -11442,7 +11684,7 @@ RtAudioErrorType RtApiPulse::abortStream( void )
     pah->runnable = false;
     if ( pah->s_play ) {
       int pa_error;
-      if ( pa_simple_flush( pah->s_play, &pa_error ) < 0 ) {
+      if ( pah->s_play->flush( &pa_error ) < 0 ) {
         errorStream_ << "RtApiPulse::abortStream: error flushing output device, " <<
           pa_strerror( pa_error ) << ".";
         errorText_ = errorStream_.str();
