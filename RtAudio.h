@@ -644,8 +644,18 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     the input and output latencies.  If a stream is not open, the
     returned value will be invalid.  If the API does not report
     latency, the return value will be zero.
+
+    With CoreAudio, the latency of each direction is the sum of the
+    buffer, the safety offset, the device latency and the stream latency.
+    It is read when the stream is opened and again when it is started.
   */
   long getStreamLatency( void );
+
+  //! Returns the output part of getStreamLatency(), or zero if there is none.
+  long getStreamOutputLatency( void );
+
+  //! Returns the input part of getStreamLatency(), or zero if there is none.
+  long getStreamInputLatency( void );
 
   //! Returns actual sample rate in use by the (open) stream.
   /*!
@@ -812,6 +822,8 @@ public:
   virtual RtAudioErrorType abortStream( void ) = 0;
   const std::string &getErrorText(void) const { return errorText_; }
   long getStreamLatency( void );
+  long getStreamOutputLatency( void ) const { return ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) ? (long) stream_.latency[0] : 0; }
+  long getStreamInputLatency( void ) const { return ( stream_.mode == INPUT || stream_.mode == DUPLEX ) ? (long) stream_.latency[1] : 0; }
   unsigned int getStreamSampleRate( void );
   virtual double getStreamTime( void ) const { return stream_.streamTime; }
   virtual void setStreamTime( double time );
@@ -967,6 +979,8 @@ inline const std::string &RtAudio::getErrorText(void) { return rtapi_->getErrorT
 inline bool RtAudio :: isStreamOpen( void ) const { return rtapi_->isStreamOpen(); }
 inline bool RtAudio :: isStreamRunning( void ) const { return rtapi_->isStreamRunning(); }
 inline long RtAudio :: getStreamLatency( void ) { return rtapi_->getStreamLatency(); }
+inline long RtAudio :: getStreamOutputLatency( void ) { return rtapi_->getStreamOutputLatency(); }
+inline long RtAudio :: getStreamInputLatency( void ) { return rtapi_->getStreamInputLatency(); }
 inline unsigned int RtAudio :: getStreamSampleRate( void ) { return rtapi_->getStreamSampleRate(); }
 inline double RtAudio :: getStreamTime( void ) { return rtapi_->getStreamTime(); }
 inline void RtAudio :: setStreamTime( double time ) { return rtapi_->setStreamTime( time ); }

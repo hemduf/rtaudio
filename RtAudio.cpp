@@ -159,6 +159,7 @@ public:
                         unsigned int firstChannel, unsigned int sampleRate,
                         RtAudioFormat format, unsigned int *bufferSize,
                         RtAudio::StreamOptions *options ) override;
+  void updateLatency( StreamMode mode );
   static const char* getErrorCode( OSStatus code );
   std::vector< AudioDeviceID > deviceIds_;
 };
@@ -1891,20 +1892,6 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
   } // done setting virtual/physical formats.
 
-  // Get the stream / device latency.
-  UInt32 latency;
-  dataSize = sizeof( UInt32 );
-  property.mSelector = kAudioDevicePropertyLatency;
-  if ( AudioObjectHasProperty( id, &property ) == true ) {
-    result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &latency );
-    if ( result == kAudioHardwareNoError ) stream_.latency[ mode ] = latency;
-    else {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting device latency for device (" << deviceId << ").";
-      errorText_ = errorStream_.str();
-      error( RTAUDIO_WARNING );
-    }
-  }
-
   // Byte-swapping: According to AudioHardware.h, the stream data will
   // always be presented in native-endian format, so we should never
   // need to byte swap.
@@ -1962,6 +1949,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   handle->iStream[mode] = firstStream;
   handle->nStreams[mode] = streamCount;
   handle->id[mode] = id;
+  updateLatency( mode );
 
   // Allocate necessary internal buffers.
   unsigned long bufferBytes;
@@ -2056,6 +2044,59 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
  error:
   closeStream(); // this should safely clear out procedures, listeners and memory, even for duplex stream
   return FAILURE;
+}
+
+// Reads one UInt32 property. A property that the object does not have
+// counts as 0; an error of the system does not.
+static OSStatus getUInt32Property( AudioObjectID id, AudioObjectPropertySelector selector,
+                                   AudioObjectPropertyScope scope, UInt32 &value )
+{
+  value = 0;
+  AudioObjectPropertyAddress property = { selector, scope, KAUDIOOBJECTPROPERTYELEMENT };
+  if ( !AudioObjectHasProperty( id, &property ) ) return noErr;
+  UInt32 dataSize = sizeof( value );
+  return AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &value );
+}
+
+// The latency of one direction is the sum of four parts: the buffer, the
+// safety offset (how far from the hardware the HAL reads or writes), the
+// device and the stream. If the system fails to give one of them, the
+// latency is 0, which means "not reported", and not a sum with a hole.
+void RtApiCore :: updateLatency( StreamMode mode )
+{
+  CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
+  AudioObjectPropertyScope scope = ( mode == INPUT ) ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput;
+  AudioDeviceID id = handle->id[mode];
+  UInt32 buffer, safetyOffset, device, streamMax = 0;
+
+  OSStatus result = getUInt32Property( id, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, buffer );
+  if ( result == noErr ) result = getUInt32Property( id, kAudioDevicePropertySafetyOffset, scope, safetyOffset );
+  if ( result == noErr ) result = getUInt32Property( id, kAudioDevicePropertyLatency, scope, device );
+
+  // Of the streams that we use, the slowest one counts.
+  std::vector<AudioStreamID> streams;
+  AudioObjectPropertyAddress property = { kAudioDevicePropertyStreams, scope, KAUDIOOBJECTPROPERTYELEMENT };
+  UInt32 dataSize = 0;
+  if ( result == noErr ) result = AudioObjectGetPropertyDataSize( id, &property, 0, NULL, &dataSize );
+  if ( result == noErr && dataSize >= sizeof( AudioStreamID ) ) {
+    streams.resize( dataSize / sizeof( AudioStreamID ) );
+    result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, streams.data() );
+    if ( result == noErr ) streams.resize( dataSize / sizeof( AudioStreamID ) );
+  }
+  for ( UInt32 i=handle->iStream[mode]; result == noErr && i<handle->iStream[mode]+handle->nStreams[mode] && i<streams.size(); i++ ) {
+    UInt32 latency;
+    result = getUInt32Property( streams[i], kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal, latency );
+    if ( latency > streamMax ) streamMax = latency;
+  }
+
+  if ( result == noErr )
+    stream_.latency[mode] = (unsigned long) buffer + safetyOffset + device + streamMax;
+  else {
+    stream_.latency[mode] = 0;
+    errorStream_ << "RtApiCore::updateLatency: system error (" << getErrorCode( result ) << ") getting the latency of device (" << stream_.deviceId[mode] << ").";
+    errorText_ = errorStream_.str();
+    error( RTAUDIO_WARNING );
+  }
 }
 
 void RtApiCore :: closeStream( void )
@@ -2181,6 +2222,11 @@ RtAudioErrorType RtApiCore :: startStream( void )
   gettimeofday( &stream_.lastTickTimestamp, NULL );
   #endif
   */
+
+  // The latency can change while the stream is stopped, for example with
+  // the data source of the device.
+  if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) updateLatency( OUTPUT );
+  if ( stream_.mode == INPUT || stream_.mode == DUPLEX ) updateLatency( INPUT );
 
   OSStatus result = noErr;
   CoreHandle *handle = (CoreHandle *) stream_.apiHandle;

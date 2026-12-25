@@ -319,6 +319,14 @@ RTAUDIOAPI void rtaudio_set_stream_time(rtaudio_t audio, double time);
 //! RtAudio::getStreamLatency().
 RTAUDIOAPI long rtaudio_get_stream_latency(rtaudio_t audio);
 
+//! Returns the output part of the stream latency.  See \ref
+//! RtAudio::getStreamOutputLatency().
+RTAUDIOAPI long rtaudio_get_stream_output_latency(rtaudio_t audio);
+
+//! Returns the input part of the stream latency.  See \ref
+//! RtAudio::getStreamInputLatency().
+RTAUDIOAPI long rtaudio_get_stream_input_latency(rtaudio_t audio);
+
 //! Returns actual sample rate in use by the stream.  See \ref
 //! RtAudio::getStreamSampleRate().
 RTAUDIOAPI unsigned int rtaudio_get_stream_sample_rate(rtaudio_t audio);

@@ -245,6 +245,16 @@ long rtaudio_get_stream_latency(rtaudio_t audio) {
   return audio->audio->getStreamLatency();
 }
 
+long rtaudio_get_stream_output_latency(rtaudio_t audio) {
+  audio->errtype = RTAUDIO_ERROR_NONE;
+  return audio->audio->getStreamOutputLatency();
+}
+
+long rtaudio_get_stream_input_latency(rtaudio_t audio) {
+  audio->errtype = RTAUDIO_ERROR_NONE;
+  return audio->audio->getStreamInputLatency();
+}
+
 unsigned int rtaudio_get_stream_sample_rate(rtaudio_t audio) {
   audio->errtype = RTAUDIO_ERROR_NONE;
   return audio->audio->getStreamSampleRate();
