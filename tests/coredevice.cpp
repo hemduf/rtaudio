@@ -21,6 +21,7 @@
 #include "RtAudio.h"
 #include "rtaudio_c.h"
 #include <CoreAudio/CoreAudio.h>
+#include <CoreAudio/HostTime.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <atomic>
 #include <chrono>
@@ -250,6 +251,8 @@ static void testIdentity()
     }
   }
   CHECK( found );
+  const rtaudio_stream_timestamps_t none = rtaudio_get_stream_timestamps( audio );
+  CHECK( !none.has_output_time && !none.has_input_time );
   rtaudio_destroy( audio );
 }
 
@@ -267,6 +270,89 @@ static void testLatency( const std::string &uid, bool input )
   CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
   CHECK( audio.getStreamLatency() == expected );
   std::cout << "  " << expected << " frames" << std::endl;
+}
+
+struct Times {
+  RtAudio *audio;
+  std::atomic<int> count;
+  RtAudio::StreamTimestamps stamps[200];
+  UInt64 now[200];
+};
+
+static int recordTimes( void *output, void *, unsigned int nFrames, double, RtAudioStreamStatus, void *user )
+{
+  Times *times = (Times *) user;
+  if ( output ) memset( output, 0, nFrames * 2 * sizeof( float ) );
+  const int i = times->count;
+  if ( i < 200 ) {
+    times->stamps[i] = times->audio->getStreamTimestamps();
+    times->now[i] = AudioConvertHostTimeToNanos( AudioGetCurrentHostTime() );
+    times->count = i + 1;
+  }
+  return 0;
+}
+
+// directions: 1 = output, 2 = input, 3 = both
+static void testTimestamps( const std::string &outputUid, const std::string &inputUid, int directions )
+{
+  std::cout << "time stamps, " << ( directions == 1 ? "output" : directions == 2 ? "input" : "duplex" ) << std::endl;
+  Events events;
+  RtAudio audio( RtAudio::MACOSX_CORE, events.errors() );
+  Times times;
+  times.audio = &audio;
+  times.count = 0;
+  RtAudio::StreamParameters output, input;
+  output.nChannels = 2;
+  input.nChannels = 1;
+  if ( directions & 1 ) output.deviceId = idOf( audio, outputUid );
+  if ( directions & 2 ) input.deviceId = idOf( audio, inputUid );
+  const unsigned int rate = audio.getDeviceInfo( directions & 1 ? output.deviceId : input.deviceId ).currentSampleRate;
+  if ( directions == 3 && audio.getDeviceInfo( input.deviceId ).currentSampleRate != rate ) {
+    // Take another input that has the rate already, the test changes no setting.
+    input.deviceId = 0;
+    for ( unsigned int id : audio.getDeviceIds() ) {
+      const RtAudio::DeviceInfo info = audio.getDeviceInfo( id );
+      if ( info.inputChannels > 0 && info.currentSampleRate == rate ) input.deviceId = id;
+    }
+    if ( input.deviceId == 0 ) {
+      std::cout << "  skipped: no input device has the sample rate of the output device" << std::endl;
+      return;
+    }
+  }
+  unsigned int frames = 512;
+  if ( !CHECK( audio.openStream( directions & 1 ? &output : NULL, directions & 2 ? &input : NULL, RTAUDIO_FLOAT32,
+                                 rate, &frames, &recordTimes, &times ) == RTAUDIO_NO_ERROR ) ) return;
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  CHECK( waitFor( [&] { return times.count >= 200; }, 10000 ) );
+  RtAudio::StreamTimestamps outside = audio.getStreamTimestamps();
+  CHECK( !outside.hasOutputTime && !outside.hasInputTime && outside.outputTime == 0 && outside.inputTime == 0 );
+  CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+
+  const double period = 1e9 * frames / rate;
+  bool present = true, order = true;
+  // The first callbacks are left out, because the clock of a device settles then.
+  for ( int i=50; i<200; i++ ) {
+    const RtAudio::StreamTimestamps &stamp = times.stamps[i];
+    // The input of the first callbacks of two devices can still be missing.
+    present = present && stamp.hasOutputTime == !!( directions & 1 ) && stamp.hasInputTime == !!( directions & 2 );
+    if ( directions & 1 ) order = order && stamp.outputTime > times.now[i] && stamp.outputTime < times.now[i] + 1000000000ull;
+    if ( directions & 2 ) order = order && stamp.inputTime < times.now[i] && stamp.inputTime + 1000000000ull > times.now[i];
+  }
+  CHECK( present );
+  CHECK( order );
+  const RtAudio::StreamTimestamps &a = times.stamps[50], &b = times.stamps[199];
+  if ( directions & 1 ) {
+    const double measured = double( b.outputTime - a.outputTime ) / 149;
+    CHECK( std::fabs( measured / period - 1 ) < 0.002 );
+    std::cout << "  output " << ( b.outputTime - times.now[199] ) / 1e6 << " ms ahead, " << measured / 1e6 << " ms apart, "
+              << period / 1e6 << " expected" << std::endl;
+  }
+  if ( directions & 2 ) {
+    const double measured = double( b.inputTime - a.inputTime ) / 149;
+    CHECK( std::fabs( measured / period - 1 ) < 0.01 );
+    std::cout << "  input " << ( times.now[199] - b.inputTime ) / 1e6 << " ms ago, " << measured / 1e6 << " ms apart, "
+              << period / 1e6 << " expected" << std::endl;
+  }
 }
 
 static void testOverload( const std::string &uid, bool input )
@@ -488,12 +574,15 @@ int main( int argc, char *argv[] )
 
   testIdentity();
   testLatency( uid, false );
+  testTimestamps( uid, "", 1 );
   testOverload( uid, false );
   if ( input ) {
     CFStringRef text = copyUid( getUInt32( kAudioObjectSystemObject, kAudioHardwarePropertyDefaultInputDevice ) );
     const std::string inputUid = toString( text );
     if ( text ) CFRelease( text );
     testLatency( inputUid, true );
+    testTimestamps( uid, inputUid, 2 );
+    testTimestamps( uid, inputUid, 3 );
     testOverload( inputUid, true );
   }
   testStops();

@@ -196,6 +196,7 @@ private:
 #if defined(__MACOSX_CORE__)
 
 #include <CoreAudio/AudioHardware.h>
+#include <CoreAudio/HostTime.h>
 
 class RtApiCore: public RtApi
 {
@@ -210,6 +211,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
   // This function is intended for internal use only.  It must be
   // public because it is called by an internal callback handler,
@@ -217,7 +219,9 @@ public:
   // will most likely produce highly undesirable results!
   bool callbackEvent( AudioDeviceID deviceId,
                       const AudioBufferList *inBufferList,
-                      const AudioBufferList *outBufferList );
+                      const AudioTimeStamp *inputTime,
+                      const AudioBufferList *outBufferList,
+                      const AudioTimeStamp *outputTime );
 
  private:
   void probeDevices( void ) override;
@@ -1308,6 +1312,7 @@ struct CoreHandle {
   std::atomic<int> drainCounter;   // Tracks callback counts when draining
   std::atomic<bool> internalDrain; // Indicates if stop is initiated from callback or not.
   std::atomic<bool> drainHandled;  // The end of the drain was signaled, by one of the callbacks
+  std::atomic<UInt64> hostTime[2]; // of the buffers of the current callback, 0 if the system gives none
   std::shared_ptr<CoreShared> shared;
   dispatch_queue_t queue; // runs the listeners, one at a time
   AudioObjectPropertyListenerBlock xrunListener[2];
@@ -1317,7 +1322,7 @@ struct CoreHandle {
     :deviceBuffer(0), drainCounter(0), internalDrain(false), drainHandled(false), shared(new CoreShared), queue(0)
   {
     for ( int i=0; i<2; i++ ) {
-      id[i] = 0; procId[i] = 0; iStream[i] = 0; nStreams[i] = 1; xrunListener[i] = 0; disconnectListener[i] = 0;
+      id[i] = 0; procId[i] = 0; hostTime[i] = 0; iStream[i] = 0; nStreams[i] = 1; xrunListener[i] = 0; disconnectListener[i] = 0;
     }
   }
 };
@@ -1764,12 +1769,12 @@ OSStatus RtApiCore :: addCallbacks( AudioDeviceID id, StreamMode mode )
   // Without a queue, the HAL runs the block on its IO thread, like an
   // AudioDeviceIOProc.
   OSStatus result = AudioDeviceCreateIOProcIDWithBlock( &handle->procId[mode], id, NULL,
-    ^( const AudioTimeStamp * /*inNow*/, const AudioBufferList *inInputData, const AudioTimeStamp * /*inInputTime*/,
-       AudioBufferList *outOutputData, const AudioTimeStamp * /*inOutputTime*/ ) {
+    ^( const AudioTimeStamp * /*inNow*/, const AudioBufferList *inInputData, const AudioTimeStamp *inInputTime,
+       AudioBufferList *outOutputData, const AudioTimeStamp *inOutputTime ) {
       shared->active++;
       if ( !shared->closing ) {
         CallbackScope scope( *guard, mode );
-        object->callbackEvent( id, inInputData, outOutputData );
+        object->callbackEvent( id, inInputData, inInputTime, outOutputData, inOutputTime );
       }
       shared->active--;
     } );
@@ -2415,6 +2420,8 @@ RtAudioErrorType RtApiCore :: startStream( void )
   handle->drainCounter = 0;
   handle->internalDrain = false;
   handle->drainHandled = false;
+  handle->hostTime[0] = 0; // no times from before the stop
+  handle->hostTime[1] = 0;
   {
     std::lock_guard<std::mutex> drainLock( handle->shared->mutex );
     handle->shared->drained = false;
@@ -2563,9 +2570,33 @@ void RtApiCore :: stopFromCallback( void )
   }
 }
 
+static UInt64 validHostTime( const AudioTimeStamp *time )
+{
+  return time && ( time->mFlags & kAudioTimeStampHostTimeValid ) ? time->mHostTime : 0;
+}
+
+RtAudio::StreamTimestamps RtApiCore :: getStreamTimestamps( void ) const
+{
+  RtAudio::StreamTimestamps times;
+  if ( !guard_->inCallback() ) return times;
+
+  const CoreHandle *handle = (const CoreHandle *) stream_.apiHandle;
+  if ( UInt64 time = handle->hostTime[0] ) {
+    times.hasOutputTime = true;
+    times.outputTime = AudioConvertHostTimeToNanos( time );
+  }
+  if ( UInt64 time = handle->hostTime[1] ) {
+    times.hasInputTime = true;
+    times.inputTime = AudioConvertHostTimeToNanos( time );
+  }
+  return times;
+}
+
 bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
                                  const AudioBufferList *inBufferList,
-                                 const AudioBufferList *outBufferList )
+                                 const AudioTimeStamp *inputTime,
+                                 const AudioBufferList *outBufferList,
+                                 const AudioTimeStamp *outputTime )
 {
   if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) return SUCCESS;
   if ( stream_.state == STREAM_CLOSED ) {
@@ -2587,6 +2618,13 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
 
   AudioDeviceID outputDevice = handle->id[0];
   AudioDeviceID inputDevice = handle->id[1];
+
+  // With two different devices, the input time stays with the input until
+  // the callback of the output device passes both on.
+  if ( stream_.mode == OUTPUT || ( stream_.mode == DUPLEX && deviceId == outputDevice ) )
+    handle->hostTime[0] = validHostTime( outputTime );
+  if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == inputDevice ) )
+    handle->hostTime[1] = validHostTime( inputTime );
 
   // Read the input before invoking the user callback, so that the
   // callback receives the input of the current cycle, not the input

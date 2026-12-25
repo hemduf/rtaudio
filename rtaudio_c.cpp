@@ -284,6 +284,16 @@ long rtaudio_get_stream_input_latency(rtaudio_t audio) {
   return audio->audio->getStreamInputLatency();
 }
 
+rtaudio_stream_timestamps_t rtaudio_get_stream_timestamps(rtaudio_t audio) {
+  const RtAudio::StreamTimestamps times = audio->audio->getStreamTimestamps();
+  rtaudio_stream_timestamps_t result;
+  result.has_output_time = times.hasOutputTime;
+  result.output_time = times.outputTime;
+  result.has_input_time = times.hasInputTime;
+  result.input_time = times.inputTime;
+  return result;
+}
+
 unsigned int rtaudio_get_stream_sample_rate(rtaudio_t audio) {
   audio->errtype = RTAUDIO_ERROR_NONE;
   return audio->audio->getStreamSampleRate();

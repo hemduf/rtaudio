@@ -332,6 +332,20 @@ RTAUDIOAPI long rtaudio_get_stream_output_latency(rtaudio_t audio);
 //! RtAudio::getStreamInputLatency().
 RTAUDIOAPI long rtaudio_get_stream_input_latency(rtaudio_t audio);
 
+//! The times of the buffers of one callback, in nanoseconds.  See \ref
+//! RtAudio::StreamTimestamps.
+typedef struct rtaudio_stream_timestamps {
+  int has_output_time;            //!< 1 if output_time is valid.
+  unsigned long long output_time; //!< See \ref RtAudio::StreamTimestamps::outputTime.
+  int has_input_time;             //!< 1 if input_time is valid.
+  unsigned long long input_time;  //!< See \ref RtAudio::StreamTimestamps::inputTime.
+} rtaudio_stream_timestamps_t;
+
+//! Returns the times of the buffers of the current callback.  To be
+//! called from within the callback function.  See \ref
+//! RtAudio::getStreamTimestamps().
+RTAUDIOAPI rtaudio_stream_timestamps_t rtaudio_get_stream_timestamps(rtaudio_t audio);
+
 //! Returns actual sample rate in use by the stream.  See \ref
 //! RtAudio::getStreamSampleRate().
 RTAUDIOAPI unsigned int rtaudio_get_stream_sample_rate(rtaudio_t audio);

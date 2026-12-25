@@ -301,6 +301,21 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     NUM_APIS        /*!< Number of values in this enum. */
   };
 
+  //! The times at which the system moves the buffers of one callback.
+  /*!
+    Each value is in nanoseconds and comes from the system. If the system
+    or the API gives none, its "has" member is false and the value is 0.
+    With CoreAudio the clock is the host clock of the system, the one of
+    mach_absolute_time() and CLOCK_UPTIME_RAW. The other APIs give no
+    values yet.
+  */
+  struct StreamTimestamps {
+    bool hasOutputTime{false};        /*!< true if outputTime is valid. */
+    unsigned long long outputTime{0}; /*!< When the device takes the first frame of the output buffer. The latency of the device itself comes after that. */
+    bool hasInputTime{false};         /*!< true if inputTime is valid. */
+    unsigned long long inputTime{0};  /*!< When the device delivered the first frame of the input buffer. The latency of the device itself came before that. */
+  };
+
   //! The public device information structure for returning queried values.
   /*!
     The \c ID member is a number that is only valid for one instance of
@@ -666,6 +681,14 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   //! Returns the input part of getStreamLatency(), or zero if there is none.
   long getStreamInputLatency( void );
 
+  //! Returns the times of the buffers of the current callback.
+  /*!
+    To be called from within the callback function, on its thread.  All
+    values are absent if it is called from elsewhere.  The function does
+    not lock, wait or allocate.
+  */
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const;
+
   //! Returns actual sample rate in use by the (open) stream.
   /*!
     On some systems, the sample rate used may be slightly different
@@ -844,6 +867,7 @@ public:
   long getStreamLatency( void );
   long getStreamOutputLatency( void ) const { return ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) ? (long) stream_.latency[0] : 0; }
   long getStreamInputLatency( void ) const { return ( stream_.mode == INPUT || stream_.mode == DUPLEX ) ? (long) stream_.latency[1] : 0; }
+  virtual RtAudio::StreamTimestamps getStreamTimestamps( void ) const { return RtAudio::StreamTimestamps(); }
   unsigned int getStreamSampleRate( void );
   virtual double getStreamTime( void ) const { return stream_.streamTime; }
   virtual void setStreamTime( double time );
@@ -1014,6 +1038,7 @@ inline bool RtAudio :: isStreamRunning( void ) const { return rtapi_->isStreamRu
 inline long RtAudio :: getStreamLatency( void ) { return rtapi_->getStreamLatency(); }
 inline long RtAudio :: getStreamOutputLatency( void ) { return rtapi_->getStreamOutputLatency(); }
 inline long RtAudio :: getStreamInputLatency( void ) { return rtapi_->getStreamInputLatency(); }
+inline RtAudio::StreamTimestamps RtAudio :: getStreamTimestamps( void ) const { return rtapi_->getStreamTimestamps(); }
 inline unsigned int RtAudio :: getStreamSampleRate( void ) { return rtapi_->getStreamSampleRate(); }
 inline double RtAudio :: getStreamTime( void ) { return rtapi_->getStreamTime(); }
 inline void RtAudio :: setStreamTime( double time ) { return rtapi_->setStreamTime( time ); }
