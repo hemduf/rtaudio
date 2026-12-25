@@ -10640,12 +10640,18 @@ public:
     const pa_timing_info *info = pa_stream_get_timing_info( stream_ );
     if ( !info || info->read_index_corrupt || info->write_index_corrupt ) return 0;
     // Before the start and after an underrun, nobody knows when it is played.
-    if ( direction_ == PA_STREAM_PLAYBACK && !( playing_ && info->playing ) ) return 0;
+    if ( direction_ == PA_STREAM_PLAYBACK && !( informed_ && info->playing ) ) return 0;
 
     // The moment is given by the clock of the day, which can be set. The
     // library asks the server at least every 1.5 s.
     struct timeval day;
-    gettimeofday( &day, NULL );
+    unsigned long long before, after;
+    int tries = 0;
+    do { // again if something else ran in between
+      before = steadyNanoseconds();
+      gettimeofday( &day, NULL );
+      after = steadyNanoseconds();
+    } while ( after - before > 20000 && ++tries < 4 );
     const double age = 1e9 * ( (double) day.tv_sec - (double) info->timestamp.tv_sec ) + 1e3 * ( (double) day.tv_usec - (double) info->timestamp.tv_usec );
     if ( age < -1e6 || age > 5e9 ) return 0;
 
@@ -10656,7 +10662,7 @@ public:
     else // the sink is that of a monitor, which gives the sound before it is played
       nanoseconds += 1e3 * ( (double) info->sink_usec - (double) info->source_usec )
         - (double) ( info->write_index - info->read_index + received_ - firstByte_ ) * perByte;
-    return steadyNanoseconds() + (unsigned long long) (long long) nanoseconds;
+    return before + ( after - before ) / 2 + (unsigned long long) (long long) nanoseconds;
   }
 
 private:
@@ -10668,7 +10674,7 @@ private:
 
   explicit PulseStream( const pa_sample_spec &spec )
     : loop_( NULL ), context_( NULL ), stream_( NULL ), spec_( spec ), direction_( PA_STREAM_NODIRECTION ),
-      playing_( false ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
+      informed_( false ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
   PulseStream( const PulseStream & );
   PulseStream &operator=( const PulseStream & );
 
@@ -10691,8 +10697,8 @@ private:
     if ( !( stream_ = pa_stream_new( context_, streamName, &spec_, NULL ) ) ) return false;
     pa_stream_set_state_callback( stream_, streamChanged, this );
     pa_stream_set_write_callback( stream_, ready, this );
-    pa_stream_set_started_callback( stream_, started, this );
     pa_stream_set_underflow_callback( stream_, stopped, this );
+    pa_stream_set_latency_update_callback( stream_, informed, this );
     const pa_stream_flags_t flags = (pa_stream_flags_t) ( PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE );
     if ( ( direction == PA_STREAM_PLAYBACK ? pa_stream_connect_playback( stream_, device, attributes, flags, NULL, NULL )
                                            : pa_stream_connect_record( stream_, device, attributes, flags ) ) < 0 ) return false;
@@ -10765,11 +10771,12 @@ private:
   static void streamChanged( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->signal(); }
   static void ready( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->signal(); }
   static void arrived( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->take(); }
-  static void started( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->playing_ = true; }
-  static void stopped( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->playing_ = false; }
+  static void stopped( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = false; }
+  static void informed( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = true; }
   static void succeeded( pa_stream *, int success, void *self )
   {
     static_cast<PulseStream *>( self )->done_ = success;
+    static_cast<PulseStream *>( self )->informed_ = false; // the server does not always say that the stream has run empty
     static_cast<PulseStream *>( self )->signal();
   }
 
@@ -10778,7 +10785,7 @@ private:
   pa_stream *stream_;
   pa_sample_spec spec_;
   pa_stream_direction_t direction_;
-  bool playing_;
+  bool informed_;          // the timing info is newer than the last stop
   int done_;
   std::vector<char> ring_; // the input that read() has not given yet
   size_t kept_;            // its bytes
@@ -10929,7 +10936,7 @@ static void rt_pa_context_state_callback( pa_context *context, void *userdata )
 }
 
 // The server moves the stream of a device that is gone to another device
-// and tells the simple API nothing.  This connection of its own gets the
+// and tells that stream nothing.  This connection of its own gets the
 // notice that the device was removed.  Its functions run on the thread of
 // its main loop, which closeStream() stops.
 struct RtApiPulse::DeviceWatch {
@@ -11344,7 +11351,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
   }
   case DUPLEX:
     /* Note: We could add DUPLEX by synchronizing multiple streams,
-       but it would mean moving from Simple API to Asynchronous API:
+       with functions of the library that PulseStream does not use yet:
        https://freedesktop.org/software/pulseaudio/doxygen/streams.html#sync_streams */
     errorText_ = "RtApiPulse::probeDeviceOpen: duplex not supported for PulseAudio.";
     goto error;
@@ -11507,6 +11514,7 @@ RtAudio::StreamTimestamps RtApiPulse::getStreamTimestamps( void ) const
 {
   return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
     const PulseAudioHandle *pah = static_cast<const PulseAudioHandle *>( stream_.apiHandle );
+    if ( !pah ) return; // closed by this callback
     if ( pah->s_play ) setTime( times.hasOutputTime, times.outputTime, pah->s_play->time(), 0 );
     if ( pah->s_rec && pah->inputRead ) setTime( times.hasInputTime, times.inputTime, pah->s_rec->time(), 0 );
   } );
