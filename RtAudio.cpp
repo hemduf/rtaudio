@@ -528,6 +528,8 @@ private:
   static void processInput( void *data );
   static void processOutput( void *data );
 
+  RtAudioErrorType deactivate( bool flush );
+
   void probeDevices( void ) override;
   bool probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels, 
                         unsigned int firstChannel, unsigned int sampleRate,
@@ -570,6 +572,27 @@ private:
   pw_link *link = nullptr;
 
   void *inputBuffer = nullptr;
+
+  // tell when the device or the server goes away.
+  static void globalFound( void *data, uint32_t id, uint32_t permissions,
+                           const char *type, uint32_t version, const spa_dict *props );
+  static void registryDone( void *data, uint32_t id, int seq );
+  static void globalRemoved( void *data, uint32_t id );
+  static void coreError( void *data, uint32_t id, int seq, int result, const char *message );
+
+  pw_registry *registry = nullptr;
+
+  spa_hook registryListener = {};
+  spa_hook coreListener = {};
+
+  pw_registry_events registryEvents = { 0 };
+  pw_core_events coreEvents = { 0 };
+
+  // the devices of the stream that the registry has listed, and the number of
+  // the request whose answer comes after the whole list.
+  bool found[2] = { false, false };
+  std::string openedUid[2];
+  int registrySync = 0;
 
 };
 
@@ -12044,17 +12067,27 @@ RtApiPipe :: RtApiPipe()
   outputEvents.version = PW_VERSION_STREAM_EVENTS;
   outputEvents.process = processOutput;
 
+  registryEvents.version = PW_VERSION_REGISTRY_EVENTS;
+  registryEvents.global = globalFound;
+  registryEvents.global_remove = globalRemoved;
+
+  coreEvents.version = PW_VERSION_CORE_EVENTS;
+  coreEvents.done = registryDone;
+  coreEvents.error = coreError;
+
   pw_init( nullptr, nullptr );
 }
 
 RtApiPipe :: ~RtApiPipe()
 {
+  detachGuard();
+
   if ( stream_.state == STREAM_RUNNING )
   {
     stopStream();
   }
 
-  if ( stream_.state == STREAM_STOPPED )
+  if ( stream_.state != STREAM_CLOSED )
   {
     closeStream();
   }
@@ -12062,8 +12095,71 @@ RtApiPipe :: ~RtApiPipe()
   pw_deinit();
 }
 
+// these two run on the thread of the main loop, which closeStream() stops. the
+// streams of a removed device are not of use any more, even if the session
+// manager links them to another device.
+void RtApiPipe :: globalFound( void *data, uint32_t id, uint32_t /*permissions*/,
+                               const char *type, uint32_t /*version*/, const spa_dict *props )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  // the server gives the number of a removed object to the next new one.
+  const char *name = props ? spa_dict_lookup( props, PW_KEY_DEVICE_NAME ) : nullptr;
+
+  if ( strcmp( type, PW_TYPE_INTERFACE_Device ) )
+  {
+    return;
+  }
+
+  for ( int i = 0; i < 2; i++ )
+  {
+    if ( id == api->stream_.deviceId[i] && api->openedUid[i] == ( name ? name : "" ) )
+    {
+      api->found[i] = true;
+    }
+  }
+}
+
+// the server answers only when the main loop runs. a device that was removed
+// between openStream() and the first startStream() is not in its list, and
+// there is no notice for it.
+void RtApiPipe :: registryDone( void *data, uint32_t id, int seq )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  if ( id == PW_ID_CORE && seq == api->registrySync &&
+       ( ( api->output && !api->found[0] ) || ( api->input && !api->found[1] ) ) )
+  {
+    reportLostDevice( api->guard_, api->guard_->stream );
+  }
+}
+
+void RtApiPipe :: globalRemoved( void *data, uint32_t id )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  if ( ( api->output && id == api->stream_.deviceId[0] ) ||
+       ( api->input && id == api->stream_.deviceId[1] ) )
+  {
+    reportLostDevice( api->guard_, api->guard_->stream );
+  }
+}
+
+void RtApiPipe :: coreError( void *data, uint32_t id, int /*seq*/, int result, const char * /*message*/ )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  // the connection to the server is gone, and the streams with it.
+  if ( id == PW_ID_CORE && result == -EPIPE )
+  {
+    reportLostDevice( api->guard_, api->guard_->stream );
+  }
+}
+
 void RtApiPipe :: closeStream( void )
 {
+  StreamLock lock( guard_ );
+
   if ( stream_.state == STREAM_CLOSED )
   {
     errorText_ = "RtApiPipe::closeStream(): no open stream to close!";
@@ -12073,7 +12169,9 @@ void RtApiPipe :: closeStream( void )
     return;
   }
 
-  pw_thread_loop_lock( loop );
+  // the main loop thread must not run any more, and must not be locked while
+  // it is stopped. a stream that failed to open has only some of these.
+  pw_thread_loop_stop( loop );
 
   if ( input )
   {
@@ -12090,9 +12188,23 @@ void RtApiPipe :: closeStream( void )
     pw_proxy_destroy( (pw_proxy *)link );
   }
 
-  pw_thread_loop_unlock( loop );
-  pw_core_disconnect( core );
-  pw_context_destroy( context );
+  if ( registry )
+  {
+    spa_hook_remove( &registryListener );
+    pw_proxy_destroy( (pw_proxy *)registry );
+  }
+
+  if ( core )
+  {
+    spa_hook_remove( &coreListener );
+    pw_core_disconnect( core );
+  }
+
+  if ( context )
+  {
+    pw_context_destroy( context );
+  }
+
   pw_thread_loop_destroy( loop );
 
   free( inputBuffer );
@@ -12102,15 +12214,18 @@ void RtApiPipe :: closeStream( void )
   input = nullptr;
   output = nullptr;
   link = nullptr;
+  registry = nullptr;
   core = nullptr;
   context = nullptr;
   loop = nullptr;
 
-  stream_.state = STREAM_CLOSED;
-};
+  clearStreamInfo();
+}
 
 RtAudioErrorType RtApiPipe :: startStream( void )
 {
+  StreamLock lock( guard_ );
+
   if ( stream_.state != STREAM_STOPPED )
   {
     if ( stream_.state == STREAM_RUNNING )
@@ -12126,106 +12241,65 @@ RtAudioErrorType RtApiPipe :: startStream( void )
     return error( RTAUDIO_WARNING );
   }
 
-  if ( input )
+  pw_thread_loop_lock( loop );
+
+  int result = 0;
+
+  if ( input && ( result = pw_stream_set_active( input, true ) ) )
   {
-    if ( const int result = pw_stream_set_active( input, true ) )
-    {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::startStream: failed to activate input stream: " + std::string( spa_strerror( result ) );
-
-      return error( RTAUDIO_SYSTEM_ERROR );
-    }
+    errorText_ = "RtApiPipe::startStream: failed to activate input stream: " + std::string( spa_strerror( result ) );
   }
 
-  if ( output )
+  else if ( output && ( result = pw_stream_set_active( output, true ) ) )
   {
-    if ( const int result = pw_stream_set_active( output, true ) )
-    {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::startStream: failed to activate output stream: " + std::string( spa_strerror( result ) );
-
-      return error( RTAUDIO_SYSTEM_ERROR );
-    }
+    errorText_ = "RtApiPipe::startStream: failed to activate output stream: " + std::string( spa_strerror( result ) );
   }
 
-  stream_.callbackInfo.isRunning = true;
-
-  if ( const int result = pw_thread_loop_start( loop ) )
+  else
   {
-    pw_thread_loop_unlock( loop );
+    stream_.state = STREAM_RUNNING;
+    stream_.callbackInfo.isRunning = true;
 
-    errorText_ = "RtApiPipe::startStream: failed to start main loop: " + std::string( spa_strerror( result ) );
+    if ( ( result = pw_thread_loop_start( loop ) ) )
+    {
+      stream_.state = STREAM_STOPPED;
+      stream_.callbackInfo.isRunning = false;
 
-    return error( RTAUDIO_SYSTEM_ERROR );
+      errorText_ = "RtApiPipe::startStream: failed to start main loop: " + std::string( spa_strerror( result ) );
+    }
   }
 
   pw_thread_loop_unlock( loop );
 
-  return RTAUDIO_NO_ERROR;
+  return result ? error( RTAUDIO_SYSTEM_ERROR ) : RTAUDIO_NO_ERROR;
 }
 
 RtAudioErrorType RtApiPipe :: stopStream( void )
 {
-  stream_.state = STREAM_STOPPING;
+  StreamLock lock( guard_ );
 
-  pw_thread_loop_lock( loop );
-
-  if ( input )
+  if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING )
   {
-    if ( const int result = pw_stream_set_active( input, false ) )
+    if ( stream_.state == STREAM_STOPPED )
     {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to deactivate input stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
+      errorText_ = "RtApiPipe::stopStream(): the stream is already stopped!";
     }
 
-    if ( const int result = pw_stream_flush( input, false ) )
+    else if ( stream_.state == STREAM_CLOSED )
     {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to flush input stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
+      errorText_ = "RtApiPipe::stopStream(): the stream is closed!";
     }
+
+    return error( RTAUDIO_WARNING );
   }
 
-  if ( output )
-  {
-    if ( const int result = pw_stream_set_active( output, false ) )
-    {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to deactivate output stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
-    }
-
-    if ( const int result = pw_stream_flush( output, false ) )
-    {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to flush output stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
-    }
-  }
-
-  pw_thread_loop_unlock( loop );
-  pw_thread_loop_stop( loop );
-  pw_thread_loop_lock( loop );
-
-  stream_.state = STREAM_STOPPED;
-  stream_.callbackInfo.isRunning = false;
-
-  return RTAUDIO_NO_ERROR;
+  return deactivate( true );
 }
 
 RtAudioErrorType RtApiPipe :: abortStream( void )
 {
+  StreamLock lock( guard_ );
+
   if ( stream_.state != STREAM_RUNNING )
   {
     if ( stream_.state == STREAM_STOPPED )
@@ -12241,35 +12315,46 @@ RtAudioErrorType RtApiPipe :: abortStream( void )
     return error( RTAUDIO_WARNING );
   }
 
+  return deactivate( false );
+}
+
+// stops the streams, and the main loop with them.
+RtAudioErrorType RtApiPipe :: deactivate( bool flush )
+{
+  stream_.state = STREAM_STOPPING;
+
   pw_thread_loop_lock( loop );
 
-  if ( input )
+  int result = 0;
+
+  for ( pw_stream *stream : { input, output } )
   {
-    if ( const int result = pw_stream_set_active( input, false ) )
+    const std::string name = stream == input ? "input" : "output";
+
+    if ( !stream || result )
     {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to deactivate input stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
+      continue;
     }
-  }
 
-  if ( output )
-  {
-    if ( const int result = pw_stream_set_active( output, false ) )
+    if ( ( result = pw_stream_set_active( stream, false ) ) )
     {
-      pw_thread_loop_unlock( loop );
+      errorText_ = "RtApiPipe::stopStream: failed to deactivate " + name + " stream: " + std::string( spa_strerror( result ) );
+    }
 
-      errorText_ = "RtApiPipe::stopStream: failed to deactivate output stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
+    else if ( flush && ( result = pw_stream_flush( stream, false ) ) )
+    {
+      errorText_ = "RtApiPipe::stopStream: failed to flush " + name + " stream: " + std::string( spa_strerror( result ) );
     }
   }
 
   pw_thread_loop_unlock( loop );
+
+  if ( result )
+  {
+    return RTAUDIO_SYSTEM_ERROR;
+  }
+
   pw_thread_loop_stop( loop );
-  pw_thread_loop_lock( loop );
 
   stream_.state = STREAM_STOPPED;
   stream_.callbackInfo.isRunning = false;
@@ -12345,6 +12430,8 @@ void RtApiPipe :: processInput( void *data )
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
+  CallbackScope scope( *api->guard_ );
+
   pw_buffer *input = pw_stream_dequeue_buffer( api->input );
 
   if ( api->output )
@@ -12391,6 +12478,8 @@ void RtApiPipe :: processInput( void *data )
 void RtApiPipe :: processOutput( void *data )
 {
   RtApiPipe *api = (RtApiPipe *)data;
+
+  CallbackScope scope( *api->guard_ );
 
   pw_buffer *output = pw_stream_dequeue_buffer( api->output );
 
@@ -12569,7 +12658,8 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       return FAILURE;
     }
 
-    pw_thread_loop_lock( loop );
+    // from here on there is something to close if a later step fails.
+    stream_.state = STREAM_STOPPED;
 
     context = pw_context_new( pw_thread_loop_get_loop( loop ), nullptr, 0 );
 
@@ -12587,6 +12677,30 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       errorText_ = "RtApiPipe::probeDeviceOpen: failed to connect to context.";
 
       return FAILURE;
+    }
+
+    pw_core_add_listener( core, &coreListener, &coreEvents, this );
+
+    registry = pw_core_get_registry( core, PW_VERSION_REGISTRY, 0 );
+
+    if ( !registry )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: failed to get registry.";
+
+      return FAILURE;
+    }
+
+    pw_registry_add_listener( registry, &registryListener, &registryEvents, this );
+
+    found[0] = found[1] = false;
+    registrySync = pw_core_sync( core, PW_ID_CORE, 0 );
+  }
+
+  for ( const RtAudio::DeviceInfo& info : deviceList_ )
+  {
+    if ( info.ID == deviceId )
+    {
+      openedUid[mode] = info.uid;
     }
   }
 
