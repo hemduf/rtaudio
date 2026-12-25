@@ -569,6 +569,7 @@ public:
 
 #if defined(__LINUX_PIPE__)
 
+#include <map>
 #include <unordered_map>
 
 #include <pipewire/extensions/metadata.h>
@@ -595,9 +596,6 @@ public:
   RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
 private:
-  static void inputStateChanged( void *data, pw_stream_state old,
-                                 pw_stream_state state, const char *error );
-
   static void inputAddBuffer( void *data, pw_buffer *buffer );
   static void outputAddBuffer( void *data, pw_buffer *buffer );
 
@@ -616,7 +614,7 @@ private:
   {
     { RTAUDIO_SINT8, SPA_AUDIO_FORMAT_S8P },
     { RTAUDIO_SINT16, SPA_AUDIO_FORMAT_S16P },
-    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24P },
+    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24_32P },
     { RTAUDIO_SINT32, SPA_AUDIO_FORMAT_S32P },
     { RTAUDIO_FLOAT32, SPA_AUDIO_FORMAT_F32P },
     { RTAUDIO_FLOAT64, SPA_AUDIO_FORMAT_F64P }
@@ -626,7 +624,7 @@ private:
   {
     { RTAUDIO_SINT8, SPA_AUDIO_FORMAT_S8 },
     { RTAUDIO_SINT16, SPA_AUDIO_FORMAT_S16 },
-    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24 },
+    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24_32 },
     { RTAUDIO_SINT32, SPA_AUDIO_FORMAT_S32 },
     { RTAUDIO_FLOAT32, SPA_AUDIO_FORMAT_F32 },
     { RTAUDIO_FLOAT64, SPA_AUDIO_FORMAT_F64 }
@@ -645,8 +643,6 @@ private:
   pw_stream_events inputEvents = { 0 };
   pw_stream_events outputEvents = { 0 };
 
-  pw_link *link = nullptr;
-
   // the buffers for the user's callback where those of PipeWire do not fit:
   // the input of a duplex stream, which the output callback needs, and
   // non-interleaved channels, which PipeWire has in a buffer for each.
@@ -663,8 +659,42 @@ private:
   };
 
   Staging staging[2];
-  size_t inputFrames = 0;
-  pw_time inputTime = {}; // of these frames
+
+  // the input of a duplex stream on its way to the output callback. one thread
+  // puts frames in, and perhaps another one takes them. nobody waits.
+  struct Fifo
+  {
+    // the time of a frame: that of the graph and the nanoseconds after it.
+    struct Mark
+    {
+      size_t frame;
+      long long time;
+      double offset;
+    };
+
+    std::vector<char> data;     // the ring, and one after the other if planar
+    std::vector<char> block;    // what the callback gets
+    size_t capacity = 0;        // frames of each
+    size_t size = 0;            // bytes of a sample
+    size_t channels = 0;
+    bool planar = false;
+    std::atomic<size_t> written { 0 }, read { 0 }; // frames since the start
+    std::atomic<size_t> last { 0 };                // frames that came at once
+    bool begun = false;                            // some were taken
+    Mark marks[64];
+    std::atomic<size_t> marked { 0 };
+
+    void setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved );
+    void clear();
+    void push( const spa_buffer &source, size_t frames, const pw_time &time, double offset );
+    Mark pull( size_t frames, unsigned int sampleRate );
+
+  private:
+    void copy( char *to, size_t toFrames, size_t toPlace, const char *from, size_t fromFrames, size_t fromPlace, size_t frames );
+  };
+
+  Fifo fifo;
+  Fifo::Mark inputMark = { 0, 0, 0 }; // of the input that the callback gets
 
   // cycles of silence to play before the stream stops, so that the last buffer
   // of the callback is heard; -1 if the callback did not ask for the end.
@@ -675,7 +705,6 @@ private:
 
   bool finished();
   void handleResult( int result );
-  void fitInput( size_t &frames );
 
   // tell when the device or the server goes away.
   static void globalFound( void *data, uint32_t id, uint32_t permissions,
@@ -697,6 +726,9 @@ private:
   bool found[2] = { false, false };
   std::string openedUid[2];
   int registrySync = 0;
+
+  // the names of the sink and of the source of each device, by its identifier.
+  std::map<std::string, std::string> nodes[2];
 
 };
 
@@ -3469,7 +3501,15 @@ struct JackHandle {
   jack_client_t *client;
   jack_port_t **ports[2];
   std::string deviceName[2];
-  jack_time_t inputTime;     // of the cycle whose input the user buffer has, or 0; only for the process thread
+  // Only for the process thread. The server can get another buffer size while
+  // the stream is open, and the stream keeps its own. So the samples pass
+  // through one block for each direction, which are the buffers of the stream.
+  // Nothing is lost or repeated.
+  unsigned int cycle;        // frames of the last cycle of the server
+  bool resized;              // that was not always the size of the stream
+  unsigned int fill[2];      // output: frames still to be played, input: frames that wait
+  double blockTime[2];       // frames from the start of the cycle to the first one of the block of the callback
+  char *blocks[2];           // non-interleaved, as the ports: in the user buffer, or in the device buffer
   std::atomic<bool> xrun[2]; // set by the JACK xrun callback, read and cleared by callbackEvent()
   pthread_cond_t condition;
   std::atomic<int> drainCounter; // Tracks callback counts when draining; shared with the JACK process thread
@@ -3485,7 +3525,7 @@ struct JackHandle {
   pthread_mutex_t *mutex; // stream_.mutex
 
   JackHandle()
-    :client(0), inputTime(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), notices(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
+    :client(0), cycle(0), resized(false), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), notices(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; fill[0] = fill[1] = 0; blockTime[0] = blockTime[1] = 0; blocks[0] = blocks[1] = 0; }
 };
 
 std::string escapeJackPortRegex(std::string &str)
@@ -3854,7 +3894,9 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pthread_condattr_t conditionAttr;
     pthread_condattr_init( &conditionAttr );
+#if !defined( __APPLE__ ) // which waits for a time from now instead
     pthread_condattr_setclock( &conditionAttr, CLOCK_MONOTONIC ); // stopStream() waits with a timeout
+#endif
     int conditionError = pthread_cond_init( &handle->condition, &conditionAttr );
     pthread_condattr_destroy( &conditionAttr );
     if ( conditionError ) {
@@ -3874,28 +3916,20 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     goto error;
   }
 
+  handle->blocks[mode] = stream_.userBuffer[mode];
   if ( stream_.doConvertBuffer[mode] ) {
-
-    bool makeBuffer = true;
-    if ( mode == OUTPUT )
-      bufferBytes = stream_.nDeviceChannels[0] * formatBytes( stream_.deviceFormat[0] );
-    else { // mode == INPUT
-      bufferBytes = stream_.nDeviceChannels[1] * formatBytes( stream_.deviceFormat[1] );
-      if ( stream_.mode == OUTPUT && stream_.deviceBuffer ) {
-        unsigned long bytesOut = stream_.nDeviceChannels[0] * formatBytes(stream_.deviceFormat[0]);
-        if ( bufferBytes < bytesOut ) makeBuffer = false;
-      }
+    // A duplex stream has a part for each direction, the output first.
+    const bool second = mode == INPUT && stream_.mode == OUTPUT && stream_.doConvertBuffer[0];
+    const size_t blockBytes = (size_t) *bufferSize * sizeof( jack_default_audio_sample_t );
+    const size_t outputBytes = second ? stream_.nDeviceChannels[0] * blockBytes : 0;
+    if ( stream_.deviceBuffer ) free( stream_.deviceBuffer );
+    stream_.deviceBuffer = (char *) calloc( outputBytes + stream_.nDeviceChannels[mode] * blockBytes, 1 );
+    if ( stream_.deviceBuffer == NULL ) {
+      errorText_ = "RtApiJack::probeDeviceOpen: error allocating device buffer memory.";
+      goto error;
     }
-
-    if ( makeBuffer ) {
-      bufferBytes *= *bufferSize;
-      if ( stream_.deviceBuffer ) free( stream_.deviceBuffer );
-      stream_.deviceBuffer = (char *) calloc( bufferBytes, 1 );
-      if ( stream_.deviceBuffer == NULL ) {
-        errorText_ = "RtApiJack::probeDeviceOpen: error allocating device buffer memory.";
-        goto error;
-      }
-    }
+    if ( second ) handle->blocks[0] = stream_.deviceBuffer;
+    handle->blocks[mode] = stream_.deviceBuffer + outputBytes;
   }
 
   // Allocate memory for the Jack ports (channels) identifiers.
@@ -4086,7 +4120,7 @@ RtAudioErrorType RtApiJack :: startStream( void )
   // never sees these being written concurrently.
   handle->drainCounter = 0;
   handle->internalDrain = false;
-  handle->inputTime = 0;
+  handle->cycle = handle->fill[0] = handle->fill[1] = 0;
   handle->closing = false;
   MUTEX_LOCK( &stream_.mutex );
   handle->drained = false;
@@ -4208,7 +4242,16 @@ RtAudioErrorType  RtApiJack :: stopStream( void )
       deadline.tv_nsec += (long) ( ( seconds - (time_t) seconds ) * 1e9 );
       if ( deadline.tv_nsec >= 1000000000L ) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
       while ( !handle->drained && !handle->lost ) {
+#if defined( __APPLE__ )
+        struct timespec now;
+        clock_gettime( CLOCK_MONOTONIC, &now );
+        now.tv_sec = deadline.tv_sec - now.tv_sec;
+        now.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+        if ( now.tv_nsec < 0 ) { now.tv_sec--; now.tv_nsec += 1000000000L; }
+        if ( now.tv_sec < 0 || pthread_cond_timedwait_relative_np( &handle->condition, &stream_.mutex, &now ) != 0 )
+#else
         if ( pthread_cond_timedwait( &handle->condition, &stream_.mutex, &deadline ) != 0 )
+#endif
           break; // timed out (or failed): deactivate anyway
       }
     }
@@ -4292,18 +4335,37 @@ RtAudio::StreamTimestamps RtApiJack :: getStreamTimestamps( void ) const
     const bool same = jack + 1000 > before && jack <= after;
     const double offset = same ? 0 : (double) (long long) ( before - jack ) + 0.5 * (double) ( after - before );
 
+    const jack_time_t begin = jackCycle( handle->client );
+    const double frame = 1e9 / stream_.sampleRate;
     jack_latency_range_t latency;
     if ( stream_.mode != INPUT ) {
       jack_port_get_latency_range( handle->ports[0][0], JackPlaybackLatency, &latency );
-      setTime( times.hasOutputTime, times.outputTime, jackCycle( handle->client ) * 1000ull,
-               offset + latency.max * 1e9 / stream_.sampleRate );
+      setTime( times.hasOutputTime, times.outputTime, begin * 1000ull,
+               offset + ( latency.max + handle->blockTime[0] ) * frame );
     }
     if ( stream_.mode != OUTPUT ) {
       jack_port_get_latency_range( handle->ports[1][0], JackCaptureLatency, &latency );
-      setTime( times.hasInputTime, times.inputTime, handle->inputTime * 1000ull,
-               offset - latency.max * 1e9 / stream_.sampleRate );
+      setTime( times.hasInputTime, times.inputTime, begin * 1000ull,
+               offset - ( latency.max - handle->blockTime[1] ) * frame );
     }
   } );
+}
+
+static jack_default_audio_sample_t *jackPort( JackHandle *handle, int side, unsigned int channel, unsigned int nframes )
+{
+  return (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[side][channel], nframes );
+}
+
+// Copies frames from the block of the output to its ports, or from the ports of the input to its block.
+static void jackCopy( JackHandle *handle, int side, unsigned int channels, unsigned int size, unsigned int blockOffset,
+                      unsigned int nframes, unsigned int offset, unsigned int frames )
+{
+  for ( unsigned int i=0; frames && i<channels; i++ ) {
+    jack_default_audio_sample_t *block = (jack_default_audio_sample_t *) handle->blocks[side] + (size_t) i * size + blockOffset;
+    jack_default_audio_sample_t *port = jackPort( handle, side, i, nframes ) + offset;
+    if ( side == 0 ) memcpy( port, block, frames * sizeof( *block ) );
+    else memcpy( block, port, frames * sizeof( *block ) );
+  }
 }
 
 // "written" becomes true when the output ports have got their samples.
@@ -4315,12 +4377,6 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
     error( RTAUDIO_WARNING );
     return FAILURE;
   }
-  if ( stream_.bufferSize != nframes ) {
-    errorText_ = "RtApiJack::callbackEvent(): the JACK buffer size has changed ... cannot process!";
-    error( RTAUDIO_WARNING );
-    return FAILURE;
-  }
-
   CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
 
@@ -4337,8 +4393,66 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
     return SUCCESS;
   }
 
-  // Invoke user callback first, to get fresh output data.
-  if ( handle->drainCounter == 0 ) {
+  const bool hasOutput = stream_.mode != INPUT, hasInput = stream_.mode != OUTPUT;
+  const unsigned int size = stream_.bufferSize, count = (unsigned int) nframes;
+  unsigned int *fill = handle->fill;
+  if ( count != handle->cycle ) {
+    handle->cycle = count;
+    if ( hasInput && hasOutput ) {
+      // With this reserve, a whole block of input is there each time when the
+      // output needs one. It is always less than one block, and none if the
+      // server has the buffer size of the stream.
+      unsigned int step = size, other = count;
+      while ( other ) { const unsigned int rest = step % other; step = other; other = rest; }
+      const unsigned int reserve = size - step + fill[0] % step;
+      if ( fill[0] + fill[1] < reserve ) {
+        // Silence, in front, so that the time of the block fits every frame that waits.
+        const unsigned int missing = reserve - fill[0] - fill[1];
+        for ( unsigned int i=0; i<stream_.nDeviceChannels[1]; i++ ) {
+          jack_default_audio_sample_t *block = (jack_default_audio_sample_t *) handle->blocks[1] + (size_t) i * size;
+          memmove( block + missing, block, fill[1] * sizeof( *block ) );
+          memset( block, 0, missing * sizeof( *block ) );
+        }
+        fill[1] += missing;
+      }
+    }
+  }
+  if ( count != size ) handle->resized = true;
+  if ( handle->resized ) { // so the latency is not the one of openStream() any more
+    jack_latency_range_t latency;
+    if ( hasInput ) {
+      jack_port_get_latency_range( handle->ports[1][0], JackCaptureLatency, &latency );
+      stream_.latency[1] = latency.max;
+    }
+    if ( hasOutput ) {
+      jack_port_get_latency_range( handle->ports[0][0], JackPlaybackLatency, &latency );
+      stream_.latency[0] = latency.max + ( hasInput ? fill[0] + fill[1] : 0 );
+    }
+  }
+
+  unsigned int in = 0, out = 0; // frames of this cycle that are done
+  bool called = false;
+  for ( ;; ) {
+    if ( hasInput && handle->drainCounter == 0 ) { // don't bother draining input
+      const unsigned int frames = std::min( count - in, size - fill[1] );
+      jackCopy( handle, 1, stream_.nDeviceChannels[1], size, fill[1], count, in, frames );
+      in += frames;
+      fill[1] += frames;
+    }
+    if ( hasOutput ) {
+      const unsigned int frames = std::min( count - out, fill[0] );
+      jackCopy( handle, 0, stream_.nDeviceChannels[0], size, size - fill[0], count, out, frames );
+      out += frames;
+      fill[0] -= frames;
+    }
+    if ( handle->drainCounter != 0 || ( hasInput ? fill[1] < size : out == count ) ) break;
+
+    // A block of the input is full, and the one of the output is played.
+    if ( hasInput && stream_.doConvertBuffer[1] )
+      convertBuffer( stream_.userBuffer[1], handle->blocks[1], stream_.convertInfo[1] );
+    handle->blockTime[0] = out;
+    handle->blockTime[1] = (double) in - size;
+
     RtAudioCallback callback = info->callback;
     double streamTime = getStreamTime();
     RtAudioStreamStatus status = 0;
@@ -4356,6 +4470,8 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
       cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                 stream_.bufferSize, streamTime, status, info->userData );
     }
+    called = true;
+    fill[1] = 0;
     if ( cbReturnValue == 2 ) {
       // If an external stopStream() started a drain meanwhile, it is
       // waiting; we are aborting, so wake it now.
@@ -4370,64 +4486,25 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
       if ( handle->drainCounter.compare_exchange_strong( expected, 1 ) )
         handle->internalDrain = true;
     }
+    if ( hasOutput ) {
+      if ( stream_.doConvertBuffer[0] )
+        convertBuffer( handle->blocks[0], stream_.userBuffer[0], stream_.convertInfo[0] );
+      fill[0] = size;
+    }
+    RtApi::tickStreamTime();
   }
 
-  jack_default_audio_sample_t *jackbuffer;
-  unsigned long bufferBytes = nframes * sizeof( jack_default_audio_sample_t );
-  if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
-
-    if ( handle->drainCounter > 1 ) { // write zeros to the output stream
-
-      for ( unsigned int i=0; i<stream_.nDeviceChannels[0]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[0][i], (jack_nframes_t) nframes );
-        memset( jackbuffer, 0, bufferBytes );
-      }
-
-    }
-    else if ( stream_.doConvertBuffer[0] ) {
-
-      convertBuffer( stream_.deviceBuffer, stream_.userBuffer[0], stream_.convertInfo[0] );
-
-      for ( unsigned int i=0; i<stream_.nDeviceChannels[0]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[0][i], (jack_nframes_t) nframes );
-        memcpy( jackbuffer, &stream_.deviceBuffer[i*bufferBytes], bufferBytes );
-      }
-    }
-    else { // no buffer conversion
-      for ( unsigned int i=0; i<stream_.nUserChannels[0]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[0][i], (jack_nframes_t) nframes );
-        memcpy( jackbuffer, &stream_.userBuffer[0][i*bufferBytes], bufferBytes );
-      }
-    }
+  if ( hasOutput ) { // and silence for the rest
+    for ( unsigned int i=0; out<count && i<stream_.nDeviceChannels[0]; i++ )
+      memset( jackPort( handle, 0, i, count ) + out, 0, ( count - out ) * sizeof( jack_default_audio_sample_t ) );
     written = true;
   }
 
-  // Don't bother draining input
-  if ( handle->drainCounter ) {
+  // The drain goes on when all output of the callback is played.
+  if ( handle->drainCounter && fill[0] == 0 ) {
     handle->drainCounter++;
-    goto unlock;
+    if ( !called ) RtApi::tickStreamTime();
   }
-
-  if ( stream_.mode == INPUT || stream_.mode == DUPLEX ) {
-
-    if ( stream_.doConvertBuffer[1] ) {
-      for ( unsigned int i=0; i<stream_.nDeviceChannels[1]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[1][i], (jack_nframes_t) nframes );
-        memcpy( &stream_.deviceBuffer[i*bufferBytes], jackbuffer, bufferBytes );
-      }
-      convertBuffer( stream_.userBuffer[1], stream_.deviceBuffer, stream_.convertInfo[1] );
-    }
-    else { // no buffer conversion
-      for ( unsigned int i=0; i<stream_.nUserChannels[1]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[1][i], (jack_nframes_t) nframes );
-        memcpy( &stream_.userBuffer[1][i*bufferBytes], jackbuffer, bufferBytes );
-      }
-    }
-    handle->inputTime = jackCycle( handle->client ); // the next callback gets this input
-  }
-
- unlock:
-  RtApi::tickStreamTime();
   return SUCCESS;
 }
   //******************** End of __UNIX_JACK__ *********************//
@@ -9403,17 +9480,19 @@ struct AlsaHandle {
   // snd_pcm_writen), one array per mode. Sized in probeDeviceOpen() so the
   // callback thread never allocates.
   std::vector<void *> channelBuffers[2];
+  std::vector<char> silence; // one buffer of the output of a duplex stream
   bool synchronized;
   bool xrun[2];
   pthread_cond_t runnable_cv;
   bool runnable;
   bool inputRead; // the user buffer has the input of the last read, and nothing was read after it
+  bool outputBegun; // the output of a duplex stream has got its silence ahead
 
   AlsaHandle()
 #if _cplusplus >= 201103L
-    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false) { xrun[0] = false; xrun[1] = false; }
+    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false), outputBegun(false) { xrun[0] = false; xrun[1] = false; }
 #else 
-    : synchronized(false), runnable(false), inputRead(false) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
+    : synchronized(false), runnable(false), inputRead(false), outputBegun(false) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
 #endif
 };
 
@@ -10196,6 +10275,14 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   if ( stream_.mode == OUTPUT && mode == INPUT ) {
     // We had already set up an output stream.
     stream_.mode = DUPLEX;
+    try {
+      apiInfo->silence.assign( (size_t) stream_.bufferSize * apiInfo->channelBuffers[0].size() *
+                               std::max( formatBytes( stream_.userFormat ), formatBytes( stream_.deviceFormat[0] ) ), 0 );
+    }
+    catch ( std::bad_alloc& ) {
+      errorText_ = "RtApiAlsa::probeDeviceOpen: error allocating buffer memory.";
+      goto error;
+    }
     // Link the streams if possible.
     apiInfo->synchronized = false;
     if ( snd_pcm_link( apiInfo->handles[0], apiInfo->handles[1] ) == 0 )
@@ -10314,6 +10401,12 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
 void RtApiAlsa :: closeStream()
 {
+  if ( guard_->inCallback() ) { // this thread would wait for its own end
+    errorText_ = "RtApiAlsa::closeStream(): the stream cannot be closed by its own callback.";
+    error( RTAUDIO_WARNING );
+    return;
+  }
+
   StreamLock lock( guard_ );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiAlsa::closeStream(): no open stream to close!";
@@ -10424,6 +10517,7 @@ RtAudioErrorType RtApiAlsa :: startStream()
 
   stream_.state = STREAM_RUNNING;
   apiInfo->inputRead = false;
+  apiInfo->outputBegun = false;
   apiInfo->runnable = true;
   pthread_cond_signal( &apiInfo->runnable_cv );
 
@@ -10586,17 +10680,9 @@ RtAudio::StreamTimestamps RtApiAlsa :: getStreamTimestamps( void ) const
     if ( stream_.mode != OUTPUT ) input = alsaPlace( apiInfo->handles[1] );
     if ( stream_.mode != INPUT ) {
       AlsaPlace output = alsaPlace( apiInfo->handles[0] );
-      // A duplex stream writes the output only after the next input has come.
-      // The device does not stop when it has overtaken the application by
-      // then, which is the usual state. It plays what is written when it
-      // comes to this place of its buffer again. Further behind, and for an
-      // output alone, the callbacks that catch up overwrite it before that.
-      const snd_pcm_sframes_t until = stream_.mode == DUPLEX ? std::max( frames - input.ahead, (snd_pcm_sframes_t) 0 ) : 0;
-      if ( stream_.mode == DUPLEX && input.time == 0 ) output.time = 0;
-      if ( output.ahead < until ) {
-        output.ahead += output.buffer;
-        if ( stream_.mode == OUTPUT || output.ahead < until ) output.time = 0;
-      }
+      // The device does not stop when it has overtaken the application. The
+      // callbacks that catch up overwrite this output before it is played.
+      if ( output.ahead < 0 ) output.time = 0;
       setTime( times.hasOutputTime, times.outputTime, output.time, ( output.ahead + output.extra ) * 1e9 / stream_.sampleRate );
     }
     if ( stream_.mode != OUTPUT && apiInfo->inputRead ) {
@@ -10629,22 +10715,28 @@ void RtApiAlsa :: callbackEvent()
     return;
   }
 
+  // Two devices that are not linked begin at different times. So take the
+  // first input before the output begins, and before the first callback.
+  const bool inputOnly = stream_.mode == DUPLEX && !apiInfo->synchronized && !apiInfo->outputBegun && !apiInfo->inputRead;
+
   int doStopStream = 0;
-  RtAudioCallback callback = stream_.callbackInfo.callback;
-  double streamTime = getStreamTime();
-  RtAudioStreamStatus status = 0;
-  if ( stream_.mode != INPUT && apiInfo->xrun[0] == true ) {
-    status |= RTAUDIO_OUTPUT_UNDERFLOW;
-    apiInfo->xrun[0] = false;
-  }
-  if ( stream_.mode != OUTPUT && apiInfo->xrun[1] == true ) {
-    status |= RTAUDIO_INPUT_OVERFLOW;
-    apiInfo->xrun[1] = false;
-  }
-  {
-    TimesScope times( *guard_ );
-    doStopStream = callback( stream_.userBuffer[0], stream_.userBuffer[1],
-                             stream_.bufferSize, streamTime, status, stream_.callbackInfo.userData );
+  if ( !inputOnly ) {
+    RtAudioCallback callback = stream_.callbackInfo.callback;
+    double streamTime = getStreamTime();
+    RtAudioStreamStatus status = 0;
+    if ( stream_.mode != INPUT && apiInfo->xrun[0] == true ) {
+      status |= RTAUDIO_OUTPUT_UNDERFLOW;
+      apiInfo->xrun[0] = false;
+    }
+    if ( stream_.mode != OUTPUT && apiInfo->xrun[1] == true ) {
+      status |= RTAUDIO_INPUT_OVERFLOW;
+      apiInfo->xrun[1] = false;
+    }
+    {
+      TimesScope times( *guard_ );
+      doStopStream = callback( stream_.userBuffer[0], stream_.userBuffer[1],
+                               stream_.bufferSize, streamTime, status, stream_.callbackInfo.userData );
+    }
   }
 
   if ( doStopStream == 2 ) {
@@ -10665,6 +10757,83 @@ void RtApiAlsa :: callbackEvent()
   RtAudioFormat format;
   handle = (snd_pcm_t **) apiInfo->handles;
 
+  if ( !inputOnly && ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) ) {
+
+    // Setup parameters and do buffer conversion if necessary.
+    if ( stream_.doConvertBuffer[0] ) {
+      buffer = stream_.deviceBuffer;
+      convertBuffer( buffer, stream_.userBuffer[0], stream_.convertInfo[0] );
+      channels = stream_.nDeviceChannels[0];
+      format = stream_.deviceFormat[0];
+    }
+    else {
+      buffer = stream_.userBuffer[0];
+      channels = stream_.nUserChannels[0];
+      format = stream_.userFormat;
+    }
+
+    // Do byte swapping if necessary.
+    if ( stream_.doByteSwap[0] )
+      byteSwapBuffer(buffer, stream_.bufferSize * channels, format);
+
+    // The output of a duplex stream is ready one buffer after its input has
+    // begun, and needs some time to get here. So one buffer of silence goes
+    // ahead of the first one, and the output is heard two buffers after the
+    // input. Linked devices begin together with this, and the first callback
+    // has no input.
+    // Write samples to device in interleaved/non-interleaved format.
+    for ( ;; ) {
+      const bool begin = stream_.mode == DUPLEX && !apiInfo->outputBegun;
+      char *samples = begin ? apiInfo->silence.data() : buffer;
+      if ( stream_.deviceInterleaved[0] )
+        result = snd_pcm_writei( handle[0], samples, stream_.bufferSize );
+      else {
+        void **bufs = apiInfo->channelBuffers[0].data();
+        size_t offset = stream_.bufferSize * formatBytes( format );
+        for ( int i=0; i<channels; i++ )
+          bufs[i] = (void *) (samples + (i * offset));
+        result = snd_pcm_writen( handle[0], bufs, stream_.bufferSize );
+      }
+      if ( !begin || result < (int) stream_.bufferSize ) break;
+      apiInfo->outputBegun = true;
+    }
+
+    if ( result < (int) stream_.bufferSize ) {
+      if ( alsaDeviceIsLost( handle[0], result ) ) goto lost;
+      // Either an error or underrun occurred.
+      if ( result == -EPIPE ) {
+        snd_pcm_state_t state = snd_pcm_state( handle[0] );
+        if ( state == SND_PCM_STATE_XRUN ) {
+          apiInfo->xrun[0] = true;
+          result = snd_pcm_prepare( handle[0] );
+          apiInfo->outputBegun = false;
+          if ( result < 0 ) {
+            errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after underrun, " << snd_strerror( result ) << ".";
+            errorText_ = errorStream_.str();
+          }
+          else
+            errorText_ =  "RtApiAlsa::callbackEvent: audio write error, underrun.";
+        }
+        else {
+          errorStream_ << "RtApiAlsa::callbackEvent: error, current state is " << snd_pcm_state_name( state ) << ", " << snd_strerror( result ) << ".";
+          errorText_ = errorStream_.str();
+        }
+      }
+      else {
+        errorStream_ << "RtApiAlsa::callbackEvent: audio write error, " << snd_strerror( result ) << ".";
+        errorText_ = errorStream_.str();
+      }
+      error( RTAUDIO_WARNING );
+      goto readInput;
+    }
+
+    // Check stream latency
+    result = snd_pcm_delay( handle[0], &frames );
+    if ( result == 0 && frames > 0 ) stream_.latency[0] = frames;
+  }
+
+ readInput:
+
   if ( stream_.mode == INPUT || stream_.mode == DUPLEX ) {
 
     // Setup parameters.
@@ -10681,14 +10850,24 @@ void RtApiAlsa :: callbackEvent()
 
     // Read samples from device in interleaved/non-interleaved format.
     apiInfo->inputRead = false;
-    if ( stream_.deviceInterleaved[1] )
-      result = snd_pcm_readi( handle[1], buffer, stream_.bufferSize );
-    else {
-      void **bufs = apiInfo->channelBuffers[1].data();
-      size_t offset = stream_.bufferSize * formatBytes( format );
-      for ( int i=0; i<channels; i++ )
-        bufs[i] = (void *) (buffer + (i * offset));
-      result = snd_pcm_readn( handle[1], bufs, stream_.bufferSize );
+    snd_pcm_uframes_t wanted = stream_.bufferSize;
+    for ( ;; ) {
+      if ( stream_.deviceInterleaved[1] )
+        result = snd_pcm_readi( handle[1], buffer, wanted );
+      else {
+        void **bufs = apiInfo->channelBuffers[1].data();
+        size_t offset = stream_.bufferSize * formatBytes( format );
+        for ( int i=0; i<channels; i++ )
+          bufs[i] = (void *) (buffer + (i * offset));
+        result = snd_pcm_readn( handle[1], bufs, wanted );
+      }
+      if ( !inputOnly || result < (int) wanted ) break;
+
+      // More can wait already, up to a whole buffer, and would make the way
+      // from the input to the output longer for good. So begin after it.
+      frames = snd_pcm_avail( handle[1] );
+      if ( frames <= 0 && wanted == stream_.bufferSize ) break;
+      wanted = frames <= 0 ? stream_.bufferSize : std::min( (snd_pcm_uframes_t) frames, (snd_pcm_uframes_t) stream_.bufferSize );
     }
 
     if ( result < (int) stream_.bufferSize ) {
@@ -10714,7 +10893,7 @@ void RtApiAlsa :: callbackEvent()
         errorText_ = errorStream_.str();
       }
       error( RTAUDIO_WARNING );
-      goto tryOutput;
+      goto unlock;
     }
 
     // Do byte swapping if necessary.
@@ -10732,75 +10911,10 @@ void RtApiAlsa :: callbackEvent()
     if ( result == 0 && frames > 0 ) stream_.latency[1] = frames;
   }
 
- tryOutput:
-
-  if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
-
-    // Setup parameters and do buffer conversion if necessary.
-    if ( stream_.doConvertBuffer[0] ) {
-      buffer = stream_.deviceBuffer;
-      convertBuffer( buffer, stream_.userBuffer[0], stream_.convertInfo[0] );
-      channels = stream_.nDeviceChannels[0];
-      format = stream_.deviceFormat[0];
-    }
-    else {
-      buffer = stream_.userBuffer[0];
-      channels = stream_.nUserChannels[0];
-      format = stream_.userFormat;
-    }
-
-    // Do byte swapping if necessary.
-    if ( stream_.doByteSwap[0] )
-      byteSwapBuffer(buffer, stream_.bufferSize * channels, format);
-
-    // Write samples to device in interleaved/non-interleaved format.
-    if ( stream_.deviceInterleaved[0] )
-      result = snd_pcm_writei( handle[0], buffer, stream_.bufferSize );
-    else {
-      void **bufs = apiInfo->channelBuffers[0].data();
-      size_t offset = stream_.bufferSize * formatBytes( format );
-      for ( int i=0; i<channels; i++ )
-        bufs[i] = (void *) (buffer + (i * offset));
-      result = snd_pcm_writen( handle[0], bufs, stream_.bufferSize );
-    }
-
-    if ( result < (int) stream_.bufferSize ) {
-      if ( alsaDeviceIsLost( handle[0], result ) ) goto lost;
-      // Either an error or underrun occurred.
-      if ( result == -EPIPE ) {
-        snd_pcm_state_t state = snd_pcm_state( handle[0] );
-        if ( state == SND_PCM_STATE_XRUN ) {
-          apiInfo->xrun[0] = true;
-          result = snd_pcm_prepare( handle[0] );
-          if ( result < 0 ) {
-            errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after underrun, " << snd_strerror( result ) << ".";
-            errorText_ = errorStream_.str();
-          }
-          else
-            errorText_ =  "RtApiAlsa::callbackEvent: audio write error, underrun.";
-        }
-        else {
-          errorStream_ << "RtApiAlsa::callbackEvent: error, current state is " << snd_pcm_state_name( state ) << ", " << snd_strerror( result ) << ".";
-          errorText_ = errorStream_.str();
-        }
-      }
-      else {
-        errorStream_ << "RtApiAlsa::callbackEvent: audio write error, " << snd_strerror( result ) << ".";
-        errorText_ = errorStream_.str();
-      }
-      error( RTAUDIO_WARNING );
-      goto unlock;
-    }
-
-    // Check stream latency
-    result = snd_pcm_delay( handle[0], &frames );
-    if ( result == 0 && frames > 0 ) stream_.latency[0] = frames;
-  }
-
  unlock:
   MUTEX_UNLOCK( &stream_.mutex );
 
-  RtApi::tickStreamTime();
+  if ( !inputOnly ) RtApi::tickStreamTime();
   if ( doStopStream == 1 ) this->stopStream();
   return;
 
@@ -10866,7 +10980,7 @@ struct rtaudio_pa_format_mapping_t {
 
 static const rtaudio_pa_format_mapping_t supported_sampleformats[] = {
   {RTAUDIO_SINT16, PA_SAMPLE_S16LE},
-  {RTAUDIO_SINT24, PA_SAMPLE_S24LE},
+  {RTAUDIO_SINT24, PA_SAMPLE_S24_32LE},
   {RTAUDIO_SINT32, PA_SAMPLE_S32LE},
   {RTAUDIO_FLOAT32, PA_SAMPLE_FLOAT32LE},
   {0, PA_SAMPLE_INVALID}};
@@ -11793,6 +11907,12 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
 
 void RtApiPulse::closeStream( void )
 {
+  if ( guard_->inCallback() ) { // this thread would wait for its own end
+    errorText_ = "RtApiPulse::closeStream(): the stream cannot be closed by its own callback.";
+    error( RTAUDIO_WARNING );
+    return;
+  }
+
   StreamLock lock( guard_ );
   stopWatching();
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
@@ -13095,6 +13215,16 @@ struct EventData : public CallbackData
   std::vector<RtAudio::DeviceInfo> oldInfos;
   std::vector<RtAudio::DeviceInfo> newInfos;
 
+  // the sinks and the sources.
+  struct Node
+  {
+    std::string name;
+    uint32_t device;
+    int priority;
+  };
+
+  std::vector<Node> nodes[2];
+
   int seq = 0;
 
 private:
@@ -13392,6 +13522,25 @@ void nodeInfo( void *data, const pw_node_info *info )
   nodeData->name = strdup( spa_dict_lookup( info->props, PW_KEY_NODE_NAME ) );
   nodeData->device = strtoul( device, nullptr, 10 );
 
+  if ( const char *media = spa_dict_lookup( info->props, PW_KEY_MEDIA_CLASS ) )
+  {
+    const char *priority = spa_dict_lookup( info->props, PW_KEY_PRIORITY_SESSION );
+
+    const EventData::Node node = { nodeData->name, nodeData->device, priority ? atoi( priority ) : 0 };
+
+    const std::string kind = media;
+
+    if ( kind == "Audio/Sink" || kind == "Audio/Duplex" )
+    {
+      nodeData->eventData->nodes[0].push_back( node );
+    }
+
+    if ( kind == "Audio/Source" || kind == "Audio/Source/Virtual" || kind == "Audio/Duplex" )
+    {
+      nodeData->eventData->nodes[1].push_back( node );
+    }
+  }
+
   pw_node_enum_params( nodeData->node, nodeData->eventData->seq,
                        SPA_PARAM_EnumFormat, 0, -1, nullptr );
 
@@ -13487,7 +13636,6 @@ RtApiPipe :: RtApiPipe()
 
   inputEvents.version = PW_VERSION_STREAM_EVENTS;
   inputEvents.process = processInput;
-  inputEvents.state_changed = inputStateChanged;
   inputEvents.add_buffer = inputAddBuffer;
   
   outputEvents.version = PW_VERSION_STREAM_EVENTS;
@@ -13619,11 +13767,6 @@ void RtApiPipe :: closeStream( void )
     pw_stream_destroy( output );
   }
 
-  if ( link )
-  {
-    pw_proxy_destroy( (pw_proxy *)link );
-  }
-
   if ( registry )
   {
     spa_hook_remove( &registryListener );
@@ -13645,11 +13788,10 @@ void RtApiPipe :: closeStream( void )
 
   staging[0].clear();
   staging[1].clear();
-  inputFrames = 0;
+  fifo.setup( 0, 0, 0, false );
 
   input = nullptr;
   output = nullptr;
-  link = nullptr;
   registry = nullptr;
   core = nullptr;
   context = nullptr;
@@ -13684,6 +13826,8 @@ RtAudioErrorType RtApiPipe :: startStream( void )
 
   int result = 0;
 
+  fifo.clear(); // before a callback can run
+
   if ( input && ( result = pw_stream_set_active( input, true ) ) )
   {
     errorText_ = "RtApiPipe::startStream: failed to activate input stream: " + std::string( spa_strerror( result ) );
@@ -13698,8 +13842,6 @@ RtAudioErrorType RtApiPipe :: startStream( void )
   {
     finishing = -1;
     asked = 0;
-    inputFrames = 0;
-    inputTime = {};
     stream_.state = STREAM_RUNNING;
     stream_.callbackInfo.isRunning = true;
 
@@ -13819,56 +13961,6 @@ RtAudioErrorType RtApiPipe :: deactivate( bool flush )
   return RTAUDIO_NO_ERROR;
 }
 
-// this callback runs before the input stream (if created) begins streaming. if
-// an output stream has already been connected, meaning that the user requested
-// a duplex stream, this callback links the two streams so that their buffers
-// and callbacks are synchronized.
-void RtApiPipe :: inputStateChanged( void *data, pw_stream_state old,
-                                     pw_stream_state state, const char *error )
-{
-  RtApiPipe *api = (RtApiPipe *)data;
-
-  if ( state == PW_STREAM_STATE_PAUSED && api->output &&
-       pw_stream_get_state(api->output, nullptr) == PW_STREAM_STATE_PAUSED )
-  {
-    if ( !pw_context_load_module( api->context, "libpipewire-module-link-factory",
-                                  nullptr, nullptr ) )
-    {
-      api->errorText_ = "RtApiPipe::inputStateChanged: failed to load link factory module.";
-
-      api->error( RTAUDIO_SYSTEM_ERROR );
-
-      return;
-    }
-
-    char inputId[11];
-    char outputId[11];
-
-    snprintf( inputId, 11, "%u", pw_stream_get_node_id( api->input ) );
-    snprintf( outputId, 11, "%u", pw_stream_get_node_id( api->output ) );
-
-    pw_properties *linkProps = pw_properties_new
-    (
-      PW_KEY_LINK_INPUT_NODE, inputId,
-      PW_KEY_LINK_OUTPUT_NODE, outputId,
-      nullptr
-    );
-
-    api->link = (pw_link *)pw_core_create_object( api->core, "link-factory",
-                                                  PW_TYPE_INTERFACE_Link, PW_VERSION_LINK,
-                                                  &linkProps->dict, 0 );
-
-    if ( !api->link )
-    {
-      api->errorText_ = "RtApiPipe::inputStateChanged: failed to link input and output streams.";
-
-      api->error( RTAUDIO_SYSTEM_ERROR );
-    }
-
-    pw_properties_free( linkProps );
-  }
-}
-
 void RtApiPipe :: Staging :: reserve( size_t size )
 {
   if ( size <= capacity )
@@ -13914,7 +14006,7 @@ void RtApiPipe :: inputAddBuffer( void *data, pw_buffer *buffer )
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
-  if ( api->output || !api->stream_.deviceInterleaved[1] )
+  if ( !api->output && !api->stream_.deviceInterleaved[1] )
   {
     api->staging[1].reserve( (size_t)buffer->buffer->datas[0].maxsize * buffer->buffer->n_datas );
   }
@@ -13984,14 +14076,147 @@ RtAudio::StreamTimestamps RtApiPipe :: getStreamTimestamps( void ) const
       setTime( times.hasOutputTime, times.outputTime, time.now, pipeDelay( time, stream_.sampleRate ) );
     }
 
-    time = inputTime;
-
     // the input of a duplex stream was taken before this callback.
-    if ( input && ( output ? inputFrames > 0 : pw_stream_get_time_n( input, &time, sizeof( time ) ) == 0 ) && time.now > 0 )
+    if ( input && output )
+    {
+      setTime( times.hasInputTime, times.inputTime, inputMark.time, inputMark.offset );
+    }
+
+    else if ( input && pw_stream_get_time_n( input, &time, sizeof( time ) ) == 0 && time.now > 0 )
     {
       setTime( times.hasInputTime, times.inputTime, time.now, -pipeDelay( time, stream_.sampleRate ) );
     }
   } );
+}
+
+// not while the callbacks run.
+void RtApiPipe :: Fifo :: setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved )
+{
+  capacity = frames;
+  size = sampleSize;
+  channels = count;
+  planar = noninterleaved;
+  data.assign( frames * size * channels, 0 );
+  block.assign( frames * size * channels, 0 );
+  clear();
+}
+
+void RtApiPipe :: Fifo :: clear()
+{
+  written = read = last = marked = 0;
+  begun = false;
+}
+
+void RtApiPipe :: Fifo :: copy( char *to, size_t toFrames, size_t toPlace, const char *from, size_t fromFrames, size_t fromPlace, size_t frames )
+{
+  const size_t step = planar ? size : size * channels;
+
+  for ( size_t i = 0; frames && i < ( planar ? channels : 1 ); i++ )
+  {
+    memcpy( to + ( i * toFrames + toPlace ) * step, from + ( i * fromFrames + fromPlace ) * step, frames * step );
+  }
+}
+
+// what has no room is lost. that can only be when nobody has taken any for
+// long, and pull() leaves it out then.
+void RtApiPipe :: Fifo :: push( const spa_buffer &source, size_t frames, const pw_time &time, double offset )
+{
+  const size_t begin = written;
+
+  frames = std::min( frames, capacity - ( begin - read ) );
+
+  if ( !frames )
+  {
+    return;
+  }
+
+  const size_t place = begin % capacity, first = std::min( frames, capacity - place );
+  const size_t step = planar ? size : size * channels;
+
+  for ( size_t i = 0; i < ( planar ? channels : 1 ); i++ )
+  {
+    char *target = data.data() + i * capacity * step;
+
+    if ( i < source.n_datas && source.datas[i].data )
+    {
+      const char *samples = (const char *)source.datas[i].data;
+
+      memcpy( target + place * step, samples, first * step );
+      memcpy( target, samples + first * step, ( frames - first ) * step );
+    }
+
+    else
+    {
+      memset( target + place * step, 0, first * step );
+      memset( target, 0, ( frames - first ) * step );
+    }
+  }
+
+  const size_t count = marked;
+
+  marks[count % 64] = { begin, time.now, offset };
+  marked = count + 1;
+  last = frames;
+  written = begin + frames;
+}
+
+// puts the next frames into the block, and returns the time of the first one.
+// PipeWire does not say which direction runs first in a cycle, and another
+// sample rate changes the number of frames from one cycle to the next. if there
+// are not enough, silence comes first, and then as much always waits.
+RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, unsigned int sampleRate )
+{
+  size_t begin = read;
+  const size_t waiting = written - begin;
+
+  // the output stood still, or the server has changed the length of the cycles.
+  if ( waiting > frames + 2 * std::max( frames, last.load() ) )
+  {
+    begin += waiting - frames - last;
+  }
+
+  // what came before the first output is late already.
+  else if ( !begun && waiting > frames )
+  {
+    begin += waiting - frames;
+  }
+
+  begun = begun || waiting > 0;
+
+  const size_t given = std::min( frames, written - begin ), missing = frames - given;
+  const size_t step = planar ? size : size * channels;
+
+  for ( size_t i = 0; i < ( planar ? channels : 1 ); i++ )
+  {
+    memset( block.data() + i * frames * step, 0, missing * step );
+  }
+
+  const size_t place = capacity ? begin % capacity : 0, first = std::min( given, capacity - place );
+
+  copy( block.data(), frames, missing, data.data(), capacity, place, first );
+  copy( block.data(), frames, missing + first, data.data(), capacity, 0, given - first );
+
+  Mark result = { 0, 0, 0 };
+
+  // the last one that is not after these frames. an old one can be written
+  // over, but not one of frames that still wait.
+  const size_t count = marked;
+
+  for ( size_t i = count; given && i > 0 && i + 32 > count; i-- )
+  {
+    const Mark &mark = marks[( i - 1 ) % 64];
+
+    if ( mark.frame <= begin )
+    {
+      result = mark;
+      result.offset += ( (double)( begin - mark.frame ) - (double)missing ) * 1e9 / sampleRate;
+      break;
+    }
+  }
+
+  read = begin + given;
+
+  return result;
 }
 
 // this is the audio callback for input streams. if an output stream exists,
@@ -14021,26 +14246,18 @@ void RtApiPipe :: processInput( void *data )
   size_t frames = source.datas[0].data ? source.datas[0].chunk->size / ( planar ? size : stride ) : 0;
   void *samples = source.datas[0].data;
 
-  if ( api->output || planar )
+  if ( !api->output && planar )
   {
     // in this order: a larger buffer can come at any moment.
     frames = std::min( frames, staging.capacity / stride );
     char *target = staging.data;
     samples = target;
 
-    if ( planar )
-    {
-      const size_t channels = std::min<size_t>( source.n_datas, api->stream_.nDeviceChannels[1] );
+    const size_t channels = std::min<size_t>( source.n_datas, api->stream_.nDeviceChannels[1] );
 
-      for ( size_t i = 0; frames && i < channels; i++ )
-      {
-        memcpy( target + i * frames * size, source.datas[i].data, frames * size );
-      }
-    }
-
-    else if ( frames )
+    for ( size_t i = 0; frames && i < channels; i++ )
     {
-      memcpy( target, source.datas[0].data, frames * stride );
+      memcpy( target + i * frames * size, source.datas[i].data, frames * size );
     }
   }
 
@@ -14048,11 +14265,14 @@ void RtApiPipe :: processInput( void *data )
 
   if ( api->output )
   {
-    api->inputFrames = frames;
-    if ( frames == 0 || pw_stream_get_time_n( api->input, &api->inputTime, sizeof( api->inputTime ) ) != 0 )
+    pw_time time = {};
+
+    if ( pw_stream_get_time_n( api->input, &time, sizeof( time ) ) != 0 )
     {
-      api->inputTime = {};
+      time = {};
     }
+
+    api->fifo.push( source, frames, time, -pipeDelay( time, api->stream_.sampleRate ) );
   }
 
   else if ( frames && !api->finished() )
@@ -14062,8 +14282,11 @@ void RtApiPipe :: processInput( void *data )
     TimesScope times( *api->guard_ );
 
     result = info.callback( nullptr, samples, frames,
-                            input->time, api->stream_.streamTime,
+                            api->getStreamTime(), 0,
                             info.userData );
+
+    // the server decides about the number of frames.
+    api->stream_.streamTime += (double)frames / api->stream_.sampleRate;
   }
 
   pw_stream_queue_buffer( api->input, input );
@@ -14118,7 +14341,9 @@ void RtApiPipe :: processOutput( void *data )
 
   if ( api->input )
   {
-    api->fitInput( frames );
+    frames = std::min( frames, api->fifo.capacity );
+
+    api->inputMark = api->fifo.pull( frames, api->stream_.sampleRate );
   }
 
   int result = 0;
@@ -14134,9 +14359,12 @@ void RtApiPipe :: processOutput( void *data )
 
     TimesScope times( *api->guard_ );
 
-    result = info.callback( samples, api->input ? api->staging[1].data.load() : nullptr, frames,
-                            output->time, api->stream_.streamTime,
+    result = info.callback( samples, api->input ? api->fifo.block.data() : nullptr, frames,
+                            api->getStreamTime(), 0,
                             info.userData );
+
+    // the server decides about the number of frames.
+    api->stream_.streamTime += (double)frames / api->stream_.sampleRate;
   }
 
   for ( size_t i = 0; i < target.n_datas; i++ )
@@ -14156,48 +14384,6 @@ void RtApiPipe :: processOutput( void *data )
   pw_stream_queue_buffer( api->output, output );
 
   api->handleResult( result );
-}
-
-// gives the output callback as many frames of input as it has frames of
-// output. what the input did not deliver is silent.
-void RtApiPipe :: fitInput( size_t &frames )
-{
-  const size_t size = formatBytes( stream_.deviceFormat[1] );
-  const size_t channels = stream_.nDeviceChannels[1];
-  const size_t stride = size * channels;
-
-  frames = std::min( frames, staging[1].capacity / stride );
-
-  char *buffer = staging[1].data;
-
-  if ( frames == inputFrames || !frames )
-  {
-    return;
-  }
-
-  const size_t given = std::min( frames, inputFrames );
-
-  if ( stream_.deviceInterleaved[1] )
-  {
-    memset( buffer + given * stride, 0, ( frames - given ) * stride );
-  }
-
-  else
-  {
-    // move the channels to their new places, without writing over one that is
-    // still to be moved.
-    const bool larger = frames > inputFrames;
-
-    for ( size_t n = 0; n < channels; n++ )
-    {
-      const size_t i = larger ? channels - 1 - n : n;
-
-      memmove( buffer + i * frames * size, buffer + i * inputFrames * size, given * size );
-      memset( buffer + ( i * frames + given ) * size, 0, ( frames - given ) * size );
-    }
-  }
-
-  inputFrames = frames;
 }
 
 void RtApiPipe :: probeDevices( void )
@@ -14309,6 +14495,31 @@ void RtApiPipe :: probeDevices( void )
   pw_main_loop_destroy( loop );
 
   deviceList_.clear();
+
+  for ( int i = 0; i < 2; i++ )
+  {
+    const std::string &standard = i == 0 ? eventData.defaultOutput : eventData.defaultInput;
+
+    nodes[i].clear();
+
+    for ( const RtAudio::DeviceInfo &info : eventData.newInfos )
+    {
+      const EventData::Node *best = nullptr;
+
+      for ( const EventData::Node &node : eventData.nodes[i] )
+      {
+        if ( node.device == info.ID && ( !best || node.name == standard || ( best->name != standard && node.priority > best->priority ) ) )
+        {
+          best = &node;
+        }
+      }
+
+      if ( best )
+      {
+        nodes[i][info.uid] = best->name;
+      }
+    }
+  }
 
   for ( RtAudio::DeviceInfo& info : eventData.newInfos )
   {
@@ -14424,6 +14635,14 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     spa_format_audio_raw_build( &builder, SPA_PARAM_EnumFormat, &info )
   };
 
+  // a device can have a sink and a source, and the sink has an output for its
+  // monitor as well. so name the one that is meant.
+  const auto node = nodes[mode].find( openedUid[mode] );
+  const std::string target = node != nodes[mode].end() ? node->second : "";
+
+  // both directions of a duplex stream must run in the same cycles.
+  const std::string group = "rtaudio-" + std::to_string( getpid() ) + "-" + std::to_string( (uintptr_t)this );
+
   if ( mode == INPUT )
   {
     pw_properties *inputProps = pw_properties_new
@@ -14451,6 +14670,13 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       pw_properties_add(inputProps, &dict);
     }
 
+    pw_properties_set( inputProps, PW_KEY_NODE_GROUP, group.c_str() );
+
+    if ( !target.empty() )
+    {
+      pw_properties_set( inputProps, PW_KEY_TARGET_OBJECT, target.c_str() );
+    }
+
     input = pw_stream_new( core, "rtaudio-input", inputProps );
 
     if ( !input )
@@ -14462,7 +14688,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pw_stream_add_listener( input, &inputListener, &inputEvents, this );
     
-    if ( const int result = pw_stream_connect( input, PW_DIRECTION_INPUT, deviceId,
+    if ( const int result = pw_stream_connect( input, PW_DIRECTION_INPUT, target.empty() ? deviceId : PW_ID_ANY,
                                                (pw_stream_flags)flags, streamParams, 1 ) )
     {
       errorText_ = "RtApiPipe::probeDeviceOpen: error connecting stream.";
@@ -14507,6 +14733,13 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       pw_properties_add(outputProps, &dict);
     }
 
+    pw_properties_set( outputProps, PW_KEY_NODE_GROUP, group.c_str() );
+
+    if ( !target.empty() )
+    {
+      pw_properties_set( outputProps, PW_KEY_TARGET_OBJECT, target.c_str() );
+    }
+
     output = pw_stream_new( core, "rtaudio-output", outputProps );
 
     if ( !output )
@@ -14518,7 +14751,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pw_stream_add_listener( output, &outputListener, &outputEvents, this );
     
-    if ( const int result = pw_stream_connect( output, PW_DIRECTION_OUTPUT, deviceId,
+    if ( const int result = pw_stream_connect( output, PW_DIRECTION_OUTPUT, target.empty() ? deviceId : PW_ID_ANY,
                                                (pw_stream_flags)flags, streamParams, 1 ) )
     {
       errorText_ = "RtApiPipe::probeDeviceOpen: error connecting stream.";
@@ -14548,6 +14781,20 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   else
   {
+    try
+    {
+      // four times the longest cycle of the server.
+      fifo.setup( 4 * (size_t)8192 * ( ( std::max( sampleRate, 48000u ) + 47999 ) / 48000 ), formatBytes( format ),
+                  stream_.nDeviceChannels[1], !interleaved );
+    }
+
+    catch ( std::bad_alloc & )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: error allocating buffer memory.";
+
+      return FAILURE;
+    }
+
     stream_.mode = DUPLEX;
   }
 
