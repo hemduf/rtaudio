@@ -1665,8 +1665,9 @@ struct CoreQueue {
     least = std::min( least, waiting );
     if ( ++count >= period ) {
       reserve = most; // less than before, if a device has a smaller buffer again
-      // The period of a change does not say how much waits after it.
-      if ( least > 2 * reserve + 2 && most == before ) tail += least - reserve;
+      // The period in which a device gets a larger buffer does not say how
+      // much waits after it.
+      if ( least > 2 * reserve + 2 && most <= before ) tail += least - reserve;
       before = most;
       most = 0;
       least = mask;
