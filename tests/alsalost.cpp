@@ -14,6 +14,8 @@
 
 #include <alsa/asoundlib.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <sys/resource.h>
 
 #include <atomic>
 #include <chrono>
@@ -26,6 +28,8 @@
 static std::atomic<bool> gone( false );
 static std::atomic<bool> noInput( false );
 static std::atomic<bool> slowOpen( false );
+static std::atomic<bool> badDevice( false );
+static std::atomic<bool> noThreads( false );
 static std::atomic<int> opened( 0 );
 
 template <typename Function> static Function next( const char *name )
@@ -72,9 +76,17 @@ static snd_pcm_sframes_t transfer( snd_pcm_uframes_t frames )
 snd_pcm_sframes_t snd_pcm_writei( snd_pcm_t *, const void *, snd_pcm_uframes_t frames ) { return transfer( frames ); }
 snd_pcm_sframes_t snd_pcm_readi( snd_pcm_t *, void *, snd_pcm_uframes_t frames ) { return transfer( frames ); }
 
+int pthread_create( pthread_t *thread, const pthread_attr_t *attributes, void *( *function )( void * ), void *data )
+{
+  if ( noThreads ) return EAGAIN;
+  static auto original = next<int ( * )( pthread_t *, const pthread_attr_t *, void *( * )( void * ), void * )>( "pthread_create" );
+  return original( thread, attributes, function, data );
+}
+
 int snd_pcm_prepare( snd_pcm_t *pcm )
 {
   if ( gone ) return -ENODEV;
+  if ( badDevice ) return -EINVAL;
   static auto original = next<int ( * )( snd_pcm_t * )>( "snd_pcm_prepare" );
   return original( pcm );
 }
@@ -164,6 +176,62 @@ static void checkLost( RtAudio &audio, Events &events )
   CHECK( events.lost == 1 );
   CHECK( opened == 0 );
   gone = false;
+}
+
+static double cpuSeconds()
+{
+  struct rusage usage;
+  getrusage( RUSAGE_SELF, &usage );
+  return usage.ru_utime.tv_sec + usage.ru_stime.tv_sec + ( usage.ru_utime.tv_usec + usage.ru_stime.tv_usec ) / 1e6;
+}
+
+// The thread that reports a loss is there before it is needed.
+static void testNoThreads()
+{
+  std::cout << "no more threads" << std::endl;
+  for ( int directions = OUTPUT; directions <= ( OUTPUT | INPUT ); directions++ ) {
+    Events events;
+    RtAudio audio( RtAudio::LINUX_ALSA, events.errors() );
+    audio.getDeviceIds();
+    noThreads = true;
+    CHECK( open( audio, events, directions ) == RTAUDIO_THREAD_ERROR );
+    CHECK( !audio.isStreamOpen() );
+    CHECK( opened == 0 );
+    noThreads = false;
+    CHECK( open( audio, events, directions ) == RTAUDIO_NO_ERROR );
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return events.callbacks > 5; } ) );
+    events.others = 0;
+    noThreads = true;
+    gone = true;
+    checkLost( audio, events );
+    noThreads = false;
+  }
+}
+
+static void testFailedStart()
+{
+  std::cout << "a start that fails" << std::endl;
+  Events events;
+  RtAudio audio( RtAudio::LINUX_ALSA, events.errors() );
+  CHECK( open( audio, events, OUTPUT ) == RTAUDIO_NO_ERROR );
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+  // The start of a stream that was stopped prepares the device.
+  badDevice = true;
+  const RtAudioErrorType result = audio.startStream();
+  badDevice = false;
+  CHECK( result == RTAUDIO_SYSTEM_ERROR );
+  CHECK( !audio.isStreamRunning() );
+  CHECK( audio.isStreamOpen() );
+  const double before = cpuSeconds();
+  sleepMs( 300 );
+  const double used = cpuSeconds() - before;
+  std::cout << "  " << used * 1000 << " ms of CPU time in 300 ms" << std::endl;
+  CHECK( used < 0.05 );
+  const int callbacks = events.callbacks;
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  CHECK( waitFor( [&] { return events.callbacks > callbacks + 5; } ) );
 }
 
 static int cCallback( void *, void *, unsigned int, double, rtaudio_stream_status_t, void * ) { return 0; }
@@ -280,6 +348,8 @@ int main()
     gone = false;
   }
 
+  testNoThreads();
+  testFailedStart();
   testC();
 
   std::cout << "loss while a duplex stream opens" << std::endl;

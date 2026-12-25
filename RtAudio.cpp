@@ -9703,10 +9703,10 @@ RtAudioErrorType RtApiAlsa :: startStream()
   }
 
   stream_.state = STREAM_RUNNING;
-
- unlock:
   apiInfo->runnable = true;
   pthread_cond_signal( &apiInfo->runnable_cv );
+
+ unlock:
   MUTEX_UNLOCK( &stream_.mutex );
 
   if ( result < 0 ) return streamFailed( result );
