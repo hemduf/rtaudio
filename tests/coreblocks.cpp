@@ -249,10 +249,11 @@ struct TwoDevices {
   bool inOrder, timed, exact;
   bool whole;                   // the frames of a block follow each other, and are newer than those before
   long newest;                  // the largest number so far, also when some are lost
+  int gaps;                     // places where input is missing
   long silent;                  // callbacks without input
 
   TwoDevices( UInt32 blockFrames, UInt32 largest )
-    : frames( blockFrames ), user( blockFrames ), recorded( 0 ), produced( 0 ), last( 0 ), inOrder( true ), timed( true ), exact( true ), whole( true ), newest( 0 ), silent( 0 )
+    : frames( blockFrames ), user( blockFrames ), recorded( 0 ), produced( 0 ), last( 0 ), inOrder( true ), timed( true ), exact( true ), whole( true ), newest( 0 ), gaps( 0 ), silent( 0 )
   {
     const std::vector<UInt32> one( 1, 1 );
     for ( int side=0; side<2; side++ ) blocks[side].setup( side, 0, one, frames, 48000 );
@@ -301,9 +302,14 @@ struct TwoDevices {
         if ( fromQueue ) timed = timed && std::fabs( (double) hostTime - ( block[0] - 1 + 1e6 ) * blocks[0].ticks ) <= 2;
         const long first = (long) block[0];
         whole = whole && first > newest;
+        if ( first != last + 1 ) {
+          ++gaps;
+          inOrder = false;
+          last = first - 1;
+        }
         for ( UInt32 k=0; k<frames; k++ ) whole = whole && block[k] == (Float32) ( first + (long) k );
         newest = first + frames - 1;
-        for ( UInt32 k=0; k<frames; k++ ) inOrder = inOrder && block[k] == (Float32) ++last;
+        for ( UInt32 k=0; k<frames; k++ ) inOrder = block[k] == (Float32) ++last && inOrder;
       }
       if ( fromQueue ) queue.taken();
       return CoreBlocks::NEXT;
@@ -325,13 +331,15 @@ static void testTwoDevices( std::mt19937 &random )
   UInt32 size[2] = { frames, frames };
   UInt32 recording = frames;
   long next[2] = { frames / 2, 0 }; // the output comes in the middle between two inputs
-  int changes = 0;
+  int changes = 0, smaller = 0;
   long silentBefore = 0;
   bool silentOnlyAfterChange = true;
   int quiet = 0;                    // cycles since the last change
   for ( int step=0; step<600; step++ ) {
     if ( random() % 100 == 0 && step > 4 ) {
+      const UInt32 before = size[0] + size[1];
       size[random() % 2] = SIZES[random() % 9];
+      if ( size[0] + size[1] < before ) ++smaller;
       ++changes;
       quiet = 0;
     }
@@ -344,12 +352,14 @@ static void testTwoDevices( std::mt19937 &random )
     if ( ++quiet > 300 ) silentOnlyAfterChange = silentOnlyAfterChange && stream.silent == silentBefore;
     silentBefore = stream.silent;
   }
-  CHECK( stream.inOrder );
+  // Input is only lost to make the delay shorter again, once for each time.
+  CHECK( stream.whole );
+  CHECK( stream.gaps <= smaller );
   CHECK( stream.timed );
   CHECK( stream.exact );
   CHECK( silentOnlyAfterChange );
   CHECK( changes > 0 || stream.silent == 0 );
-  if ( !stream.inOrder ) std::cout << "  block " << frames << ", last sizes " << size[0] << " and " << size[1] << std::endl;
+  if ( !stream.whole || stream.gaps > smaller ) std::cout << "  block " << frames << ", last sizes " << size[0] << " and " << size[1] << std::endl;
 }
 
 // An output device that begins late does not make the input late.
@@ -375,7 +385,6 @@ static void testLateOutput()
   }
 }
 
-// The same with a thread for each device, whose clocks are not in step.
 // The output device pauses when it gets a larger buffer. The input of this
 // time must not stay in the queue until the stream stops.
 static void testPausedOutput()
@@ -394,9 +403,16 @@ static void testPausedOutput()
     for ( int k=0; k<8; k++ ) stream.input( 512 );
     stream.output( 4096 );
     CHECK( stream.silent == before );
+
+    // The old size again: the delay of the large one must not stay.
+    for ( int i=0; i<400; i++ ) { stream.input( 512 ); stream.output( 512 ); }
+    CHECK( stream.whole );
+    CHECK( stream.silent == before );
+    CHECK( stream.queue.head - stream.queue.tail <= 2 * CoreQueue::needed( 256, 512, 512 ) + 2 );
   }
 }
 
+// The same with a thread for each device, whose clocks are not in step.
 static void testThreads()
 {
   TwoDevices stream( 128, 4096 );

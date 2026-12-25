@@ -1606,14 +1606,16 @@ struct CoreQueue {
   std::atomic<UInt64> directTime; // of the block in the buffer of the user
   // The rest is only for the output device.
   UInt32 reserve;                 // blocks that must wait before a cycle, 0 at the start
+  UInt32 last;                    // the need for the block before
   UInt32 least;                   // blocks that waited at least, in this period
   UInt32 count, period;           // blocks of this period so far, and of a whole one, about a second
+  bool settling;                  // a device has got another size in this period
   bool filling;                   // the callback gets silence until the reserve waits
   bool given;                     // the callback has got a block since the start
 
   CoreQueue() : mask( 0 ), blockBytes( 0 ), period( 0 ) { cycle[0] = cycle[1] = 0; reset(); }
 
-  void reset( void ) { used = direct = given = false; head = tail = 0; directTime = 0; reserve = least = count = 0; filling = false; }
+  void reset( void ) { used = direct = given = false; head = tail = 0; directTime = 0; reserve = last = least = count = 0; settling = filling = false; }
 
   // Throws std::bad_alloc. The device can have cycles of up to "largest" frames.
   void setup( size_t bytes, UInt32 frames, UInt32 largest )
@@ -1649,11 +1651,14 @@ struct CoreQueue {
       tail += waiting - keep;
       waiting = keep;
     }
+    if ( need != last ) {
+      last = need;
+      settling = true;
+      count = 0;
+    }
     if ( waiting == 0 || need > reserve ) {
       filling = waiting < need;
       reserve = need;
-      least = waiting;
-      count = 0;
     }
     if ( filling && waiting < need ) {
       time = 0;
@@ -1664,7 +1669,9 @@ struct CoreQueue {
     // all the time, the output device has paused, or its clock is slower.
     least = std::min( least, waiting );
     if ( ++count >= period ) {
-      if ( least > 2 * reserve + 2 ) tail += least - reserve;
+      reserve = need; // less than before, if a device has a smaller buffer again
+      if ( least > 2 * reserve + 2 && !settling ) tail += least - reserve;
+      settling = false; // the period of a change says nothing
       least = mask;
       count = 0;
     }
