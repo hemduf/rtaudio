@@ -5924,6 +5924,158 @@ private:
 
 //-----------------------------------------------------------------------------
 
+// Says when an output plays its next frame. The clock of the output knows it as
+// long as its buffer never ran empty. When WASAPI had not enough frames, it has
+// played silence, and nobody knows how much of that its clock counts. Then
+// there is no time until the client starts again.
+class WasapiOutputClock
+{
+public:
+  // WASAPI takes so many frames at once. With 0 it is the default of the device.
+  void open( IAudioClient *client, unsigned int rate, unsigned int period )
+  {
+    client_ = client;
+    clock_.Reset();
+    // Without it, there are no time stamps.
+    client->GetService( __uuidof( IAudioClock ), ( void** ) &clock_ );
+    if ( clock_ && ( clock_->GetFrequency( &frequency_ ) != S_OK || frequency_ == 0 ) ) clock_.Reset();
+    LARGE_INTEGER counts;
+    QueryPerformanceFrequency( &counts );
+    countsPerSecond_ = ( double ) counts.QuadPart;
+    rate_ = rate;
+    period_ = period;
+    REFERENCE_TIME length = 0;
+    if ( period_ == 0 && client->GetDevicePeriod( &length, NULL ) == S_OK )
+      period_ = ( unsigned int ) ( ( length * rate + 5000000 ) / 10000000 );
+    // The buffer is a little longer than two periods. If it is not, it runs
+    // empty in normal use, and that does not show if there was silence.
+    UINT32 size = 0;
+    if ( client->GetBufferSize( &size ) != S_OK || size <= 2 * period_ ) clock_.Reset();
+  }
+
+  // Starts the client from the beginning. Its buffer must be empty.
+  HRESULT restart( HANDLE event )
+  {
+    HRESULT hr = client_->Stop();
+    if ( SUCCEEDED( hr ) ) hr = client_->Reset();
+    ResetEvent( event );
+    if ( SUCCEEDED( hr ) ) hr = client_->Start();
+    if ( SUCCEEDED( hr ) ) begin();
+    return hr;
+  }
+
+  void begin()
+  {
+    released_ = 0;
+    padding_ = phase_ = 0;
+    checkTime_ = now();
+    emptyTime_ = silenceTime_ = 0;
+    gap_ = silent_ = ranEmpty_ = false;
+  }
+
+  // Gives the frames that WASAPI has not yet taken. Call this in each cycle.
+  HRESULT check( UINT32 &padding )
+  {
+    // Windows can stop this thread at any place, so take the time that is on
+    // the safe side: this one for what comes later, the other one for a gap.
+    const double before = now();
+    HRESULT hr = client_->GetCurrentPadding( &padding );
+    if ( FAILED( hr ) ) return hr;
+    const double time = now();
+    checkTime_ = before;
+    padding_ = padding;
+    if ( padding > 0 ) silent_ = false;
+    if ( released_ == 0 ) return hr;
+    // WASAPI takes whole periods. If it got less, it has filled the period with
+    // silence, and we see it here also if the buffer is full again.
+    const unsigned int phase = period_ ? ( unsigned int ) ( ( released_ - padding ) % period_ ) : 0;
+    const bool filled = phase != phase_;
+    phase_ = phase;
+    // Without that, there can be silence since the one time, and there surely
+    // is since the other one.
+    if ( filled || ( padding == 0 && time > emptyTime_ ) ) gap_ = true;
+    if ( padding == 0 && ( ( filled && !ranEmpty_ ) || before > silenceTime_ ) ) silent_ = true;
+    ranEmpty_ = false;
+    return hr;
+  }
+
+  // Call this after check(), when more frames are released.
+  void release( unsigned int frames )
+  {
+    const double time = now();
+    // The buffer may have run empty since check(). Then the next one sees a
+    // silence that is over.
+    ranEmpty_ = released_ > 0 && time > std::max( emptyTime_, checkTime_ + playTime( padding_ ) - margin() );
+    if ( ranEmpty_ ) gap_ = true;
+    released_ += frames;
+    emptyTime_ = checkTime_ + playTime( padding_ + frames ) - margin();
+    silenceTime_ = time + playTime( padding_ + frames + period_ ) + margin();
+    silent_ = false;
+  }
+
+  // True if there is no time until the client starts again, somebody has asked
+  // for it, and silence is surely being played now, so that a start makes no
+  // new gap.
+  bool lost() const { return clock_ && used_ && gap_ && silent_; }
+
+  // A time in nanoseconds, or zero, and the seconds from then until the next
+  // frame that is released is played.
+  unsigned long long time( double &seconds )
+  {
+    used_ = true;
+    if ( !clock_ ) return 0;
+    UINT64 value = 0, counter = 0;
+    // S_FALSE says that the position is not exact.
+    if ( clock_->GetPosition( &value, &counter ) != S_OK || value == 0 ) return 0;
+    // Afterwards, so that no gap before the position is missed.
+    UINT32 padding;
+    if ( check( padding ) != S_OK || gap_ ) return 0;
+    // The clock stands still before the first frame, and after the last one
+    // that it got. Nobody knows then when the next one is played.
+    const double position = ( double ) value / frequency_ * rate_;
+    if ( position >= released_ ) return 0;
+    seconds = ( released_ - position ) / rate_;
+    return counter * 100;
+  }
+
+private:
+  double now() const
+  {
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter( &counter );
+    return counter.QuadPart / countsPerSecond_;
+  }
+
+  // WASAPI takes so many frames in the next periods and fills the last one.
+  // A whole period of silence follows no sooner than after this time, and at
+  // most a period later.
+  double playTime( unsigned int frames ) const
+  {
+    return period_ ? ( ( frames + period_ - 1 ) / period_ ) * ( double ) period_ / rate_ : 0;
+  }
+
+  // For the error of its timer.
+  double margin() const { return std::min( 0.002, period_ / 4. / rate_ ); }
+
+  IAudioClient *client_ = NULL;
+  ComPtr<IAudioClock> clock_;
+  UINT64 frequency_ = 0;
+  double countsPerSecond_ = 1;
+  unsigned int rate_ = 1, period_ = 0;
+  unsigned long long released_ = 0; // frames given to WASAPI
+  unsigned int padding_ = 0;        // those that it had not yet taken
+  unsigned int phase_ = 0;          // of the frames that are taken, in a period
+  double checkTime_ = 0;            // when these were read, in seconds
+  double emptyTime_ = 0;            // the soonest time of a whole period of silence
+  double silenceTime_ = 0;          // the latest one
+  bool gap_ = false;                // there was silence after the first frame, or can have been
+  bool silent_ = false;             // silence is surely being played
+  bool ranEmpty_ = false;           // and maybe was before the last frames were released
+  bool used_ = false;               // somebody has asked for the time
+};
+
+//-----------------------------------------------------------------------------
+
 // A structure to hold various information related to the WASAPI implementation.
 struct WasapiHandle
 {
@@ -5940,8 +6092,7 @@ struct WasapiHandle
     double frame;                // number of a frame of the input
     unsigned long long time;     // when it was recorded, in nanoseconds, or 0
   };
-  ComPtr<IAudioClock> renderClock;
-  unsigned long long released;   // frames of the output given to WASAPI
+  WasapiOutputClock outputClock;
   double waiting;                // frames of the output that wait in our buffer, before those of the callback
   unsigned int deviceRate[2];
   Anchor anchor, beforeGap;      // of the last packet, and of the last one before the input had a gap
@@ -5955,8 +6106,6 @@ struct WasapiHandle
     renderClient( NULL ),
     captureEvent( NULL ),
     renderEvent( NULL ),
-    renderClock( NULL ),
-    released( 0 ),
     waiting( 0 )
   {
     deviceRate[0] = deviceRate[1] = 0;
@@ -6809,19 +6958,11 @@ DWORD WINAPI RtApiWasapi::runWasapiThread( void* wasapiPtr )
 RtAudio::StreamTimestamps RtApiWasapi::getStreamTimestamps( void ) const
 {
   return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
-    const WasapiHandle *handle = ( const WasapiHandle* ) stream_.apiHandle;
-    if ( stream_.mode != INPUT && handle->renderClock ) {
-      UINT64 frequency = 0, position = 0, counter = 0;
-      // S_FALSE says that the position is not exact.
-      if ( handle->renderClock->GetFrequency( &frequency ) == S_OK && frequency > 0 &&
-           handle->renderClock->GetPosition( &position, &counter ) == S_OK ) {
-        const double played = ( double ) position / frequency; // seconds
-        const double given = ( double ) handle->released / handle->deviceRate[0];
-        // The clock stands still before the first frame, and after the last
-        // one that it got. Nobody knows then when the next one is played.
-        if ( position > 0 && played < given )
-          setTime( times.hasOutputTime, times.outputTime, counter * 100, ( given - played + handle->waiting / handle->deviceRate[0] ) * 1e9 );
-      }
+    WasapiHandle *handle = ( WasapiHandle* ) stream_.apiHandle;
+    if ( stream_.mode != INPUT ) {
+      double seconds = 0;
+      const unsigned long long time = handle->outputClock.time( seconds );
+      setTime( times.hasOutputTime, times.outputTime, time, ( seconds + handle->waiting / handle->deviceRate[0] ) * 1e9 );
     }
     if ( stream_.mode != OUTPUT ) {
       const WasapiHandle::Anchor &anchor = handle->inputFrame < handle->gap ? handle->beforeGap : handle->anchor;
@@ -7022,12 +7163,12 @@ void RtApiWasapi::wasapiThread()
     renderSrRatio = ( ( float ) renderFormat->nSamplesPerSec / stream_.sampleRate );
 
     if ( !renderClient ) {
+      UINT32 MinPeriodInFrames = 0;
       ComPtr<IAudioClient3> renderAudioClient3 = nullptr;
       renderAudioClient->QueryInterface( __uuidof( IAudioClient3 ), ( void** ) &renderAudioClient3 );
       if ( renderAudioClient3 )
       {
         UINT32 Ignore;
-        UINT32 MinPeriodInFrames;
         hr = renderAudioClient3->GetSharedModeEnginePeriod( renderFormat,
                                                             &Ignore,
                                                             &Ignore,
@@ -7096,9 +7237,20 @@ void RtApiWasapi::wasapiThread()
         goto Exit;
       }
 
-      // Without it, there are no time stamps.
-      renderAudioClient->GetService( __uuidof( IAudioClock ), ( void** ) &handle->renderClock );
-      handle->released = 0;
+      handle->outputClock.open( renderAudioClient.Get(), renderFormat->nSamplesPerSec, MinPeriodInFrames );
+      handle->outputClock.begin();
+    }
+    else {
+      // The client goes on while the stream is stopped, and mostly runs empty.
+      // Then its clock is wrong, but nothing is played, so it can start again.
+      UINT32 padding = 0;
+      if ( FAILED( handle->outputClock.check( padding ) ) || padding == 0 ) {
+        hr = handle->outputClock.restart( renderEvent );
+        if ( FAILED( hr ) ) {
+          errorText = "RtApiWasapi::wasapiThread: Unable to restart render stream.";
+          goto Exit;
+        }
+      }
     }
     handle->deviceRate[OUTPUT] = renderFormat->nSamplesPerSec;
 
@@ -7388,7 +7540,7 @@ void RtApiWasapi::wasapiThread()
         goto Exit;
       }
 
-      hr = renderAudioClient->GetCurrentPadding( &numFramesPadding );
+      hr = handle->outputClock.check( numFramesPadding );
       if ( FAILED( hr ) ) {
         errorText = "RtApiWasapi::wasapiThread: Unable to retrieve render buffer padding.";
         goto Exit;
@@ -7399,6 +7551,15 @@ void RtApiWasapi::wasapiThread()
       if ( renderEnd && renderReleased >= renderEnd + numFramesPadding ) {
         stream_.state = STREAM_STOPPING; // the last buffer has been played
         break;
+      }
+
+      if ( handle->outputClock.lost() ) {
+        // The sound has a gap already, and there would be no time stamps later.
+        hr = handle->outputClock.restart( renderEvent );
+        if ( FAILED( hr ) ) {
+          errorText = "RtApiWasapi::wasapiThread: Unable to restart render stream.";
+          goto Exit;
+        }
       }
 
       if ( bufferFrameCount != 0 ) {
@@ -7421,7 +7582,7 @@ void RtApiWasapi::wasapiThread()
             goto Exit;
           }
           renderReleased += bufferFrameCount;
-          handle->released += bufferFrameCount;
+          handle->outputClock.release( bufferFrameCount );
         }
         else
         {
