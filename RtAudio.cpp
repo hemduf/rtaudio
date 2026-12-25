@@ -1058,6 +1058,7 @@ unsigned int RtApi :: getStreamSampleRate( void )
 #if defined(__MACOSX_CORE__)
 
 #include <unistd.h>
+#include <atomic>
 
 // The OS X CoreAudio API is designed to use a separate callback
 // procedure for each of its audio devices.  A single RtAudio duplex
@@ -1083,7 +1084,7 @@ struct CoreHandle {
 #endif
   UInt32 iStream[2];      // device stream index (or first if using multiple)
   UInt32 nStreams[2];     // number of streams to use
-  bool xrun[2];
+  std::atomic<bool> xrun[2]; // set by the overload listener, read and cleared by callbackEvent()
   char *deviceBuffer;
   pthread_cond_t condition;
   int drainCounter;       // Tracks callback counts when draining
@@ -1537,7 +1538,7 @@ static OSStatus callbackHandler( AudioDeviceID inDevice,
     return kAudioHardwareNoError;
 }
 
-static OSStatus xrunListener( AudioObjectID /*inDevice*/,
+static OSStatus xrunListener( AudioObjectID inDevice,
                               UInt32 nAddresses,
                               const AudioObjectPropertyAddress properties[],
                               void* handlePointer )
@@ -1545,10 +1546,10 @@ static OSStatus xrunListener( AudioObjectID /*inDevice*/,
   CoreHandle *handle = (CoreHandle *) handlePointer;
   for ( UInt32 i=0; i<nAddresses; i++ ) {
     if ( properties[i].mSelector == kAudioDeviceProcessorOverload ) {
-      if ( properties[i].mScope == kAudioDevicePropertyScopeInput )
-        handle->xrun[1] = true;
-      else
-        handle->xrun[0] = true;
+      // The notice has the global scope: it is about the whole device, so
+      // it concerns each direction that the stream uses on that device.
+      if ( inDevice == handle->id[0] ) handle->xrun[0] = true;
+      if ( inDevice == handle->id[1] ) handle->xrun[1] = true;
     }
   }
 
@@ -2425,14 +2426,11 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     RtAudioCallback callback = info->callback;
     double streamTime = getStreamTime();
     RtAudioStreamStatus status = 0;
-    if ( stream_.mode != INPUT && handle->xrun[0] == true ) {
+    // Read and clear in one step, so that a notice in between is not lost.
+    if ( stream_.mode != INPUT && handle->xrun[0].exchange( false ) )
       status |= RTAUDIO_OUTPUT_UNDERFLOW;
-      handle->xrun[0] = false;
-    }
-    if ( stream_.mode != OUTPUT && handle->xrun[1] == true ) {
+    if ( stream_.mode != OUTPUT && handle->xrun[1].exchange( false ) )
       status |= RTAUDIO_INPUT_OVERFLOW;
-      handle->xrun[1] = false;
-    }
 
     int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                   stream_.bufferSize, streamTime, status, info->userData );
