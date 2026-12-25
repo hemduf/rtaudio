@@ -332,11 +332,27 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     - PipeWire: pw_stream_get_time_n(), with the clock of the graph.
     - DirectSound, ASIO, OSS and Web Audio give no values.
 
-    The values follow the clock of the device, and with it the drivers and
-    the server that read it. So the distance between two callbacks is the
-    length of the buffer on average, but not each time: it has been seen up
-    to 1 ms off. To place an event on an exact frame, count the frames, and
-    use the times of many callbacks to find the frame of a time.
+    Frame i of a buffer has the time of the buffer plus i / rate. This is
+    exact enough to compare two streams, but one value alone is not exact
+    to a frame with every API, because the drivers and servers read the
+    clock of the device at moments of their own. Seen on test machines, as
+    the distance from the best line through 400 callbacks: CoreAudio
+    20 us, JACK and PulseAudio 0.15 ms, ALSA 0.2 ms, WASAPI 0.8 ms;
+    PipeWire computes its values, so they show none.
+
+    To place an event on an exact frame, count the frames of the callbacks
+    and fit a line, time against frame, through the values of many
+    callbacks. An event at the time t belongs to the frame at which the
+    line has the value t. Note that:
+
+    - The slope is not exactly 1 / sampleRate. The clock of a device is
+      often some 10 ppm off, and 100 ppm are 1 ms after 10 seconds.
+    - The count has a gap where the system has lost or added sound, and
+      few APIs report that in the status of the callback. So compare each
+      value with the line, and begin a new line after a step, an absent
+      value, a status that is not 0, or another start.
+    - An average removes only what changes. A latency that the system does
+      not know, as that of a converter or a virtual cable, stays.
   */
   struct StreamTimestamps {
     bool hasOutputTime{false};        /*!< true if outputTime is valid. */
