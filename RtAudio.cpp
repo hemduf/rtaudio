@@ -233,6 +233,12 @@ public:
   // public because it is called by an internal callback handler,
   // which is not a member of RtAudio.  External use of this function
   // will most likely produce highly undesirable results!
+  void cycleEvent( AudioDeviceID deviceId,
+                   const AudioBufferList *inBufferList,
+                   const AudioTimeStamp *inputTime,
+                   const AudioBufferList *outBufferList,
+                   const AudioTimeStamp *outputTime );
+
   bool callbackEvent( AudioDeviceID deviceId,
                       const AudioBufferList *inBufferList,
                       const AudioTimeStamp *inputTime,
@@ -1363,6 +1369,191 @@ struct CoreShared {
   }
 };
 
+// Cuts the cycles of a device into blocks of the size of the stream.
+//
+// Other code in the same process can change the buffer size of the device
+// while the stream is open, and the streams of a device can get another
+// number of channels. Our buffers and the callback of the user keep the
+// size they have from openStream(), so the samples pass through one block
+// for each direction then. Nothing is lost or repeated. A duplex stream on
+// one device needs some frames in reserve: they are silence, put into the
+// input once after the size has changed.
+struct CoreBlocks {
+  enum Result { NEXT, PAUSE, CLOSED };
+
+  UInt32 frames;                 // of one block
+  double ticks;                  // of the host clock for one frame
+  UInt32 cycle;                  // frames of the last cycle of the device
+  UInt32 first[2];               // stream of the device
+  std::vector<UInt32> channels[2];              // of each stream that is used
+  std::vector< std::vector<Float32> > data[2];  // one block for each of them
+  std::vector<char> list[2];                    // the AudioBufferList of the block
+  UInt32 fill[2];                // output: frames still to be played, input: frames that wait
+
+  CoreBlocks() : frames( 0 ), ticks( 0 ), cycle( 0 ) { first[0] = first[1] = fill[0] = fill[1] = 0; }
+
+  // Throws std::bad_alloc.
+  void setup( int side, UInt32 firstStream, const std::vector<UInt32> &streamChannels, UInt32 blockFrames, double sampleRate )
+  {
+    frames = blockFrames;
+    ticks = AudioGetHostClockFrequency() / sampleRate;
+    first[side] = firstStream;
+    channels[side] = streamChannels;
+    const size_t count = streamChannels.size();
+    data[side].resize( count );
+    list[side].assign( sizeof( AudioBufferList ) + ( firstStream + count ) * sizeof( AudioBuffer ), 0 );
+    buffers( side )->mNumberBuffers = (UInt32) ( firstStream + count );
+    for ( size_t i=0; i<count; i++ ) {
+      data[side][i].assign( (size_t) blockFrames * streamChannels[i], 0.0f );
+      AudioBuffer &buffer = buffers( side )->mBuffers[firstStream+i];
+      buffer.mNumberChannels = streamChannels[i];
+      buffer.mDataByteSize = (UInt32) ( data[side][i].size() * sizeof( Float32 ) );
+      buffer.mData = data[side][i].data();
+    }
+  }
+
+  void reset( void ) { cycle = fill[0] = fill[1] = 0; }
+
+  AudioBufferList *buffers( int side ) { return (AudioBufferList *) list[side].data(); }
+
+  // The frames that the device gives for one of our streams.
+  UInt32 available( const AudioBufferList *device, int side, size_t i ) const
+  {
+    if ( !device || first[side] + i >= device->mNumberBuffers ) return 0;
+    const AudioBuffer &buffer = device->mBuffers[first[side]+i];
+    if ( !buffer.mData || buffer.mNumberChannels == 0 ) return 0;
+    return buffer.mDataByteSize / ( buffer.mNumberChannels * (UInt32) sizeof( Float32 ) );
+  }
+
+  UInt32 available( const AudioBufferList *device, int side ) const
+  {
+    UInt32 most = 0;
+    for ( size_t i=0; i<channels[side].size(); i++ ) most = std::max( most, available( device, side, i ) );
+    return most;
+  }
+
+  // True if the buffers of the device can be used as they are.
+  bool fits( const AudioBufferList *device, int side ) const
+  {
+    if ( fill[side] ) return false;
+    for ( size_t i=0; i<channels[side].size(); i++ ) {
+      if ( available( device, side, i ) != frames || device->mBuffers[first[side]+i].mNumberChannels != channels[side][i] ) return false;
+    }
+    return true;
+  }
+
+  // The device has set its output to zero already.
+  void write( const AudioBufferList *device, UInt32 offset, UInt32 count )
+  {
+    for ( size_t i=0; i<channels[0].size(); i++ ) {
+      const UInt32 there = available( device, 0, i );
+      if ( there <= offset ) continue;
+      const AudioBuffer &buffer = device->mBuffers[first[0]+i];
+      copy( (Float32 *) buffer.mData + (size_t) offset * buffer.mNumberChannels, buffer.mNumberChannels,
+            &data[0][i][(size_t) ( frames - fill[0] ) * channels[0][i]], channels[0][i], std::min( count, there - offset ) );
+    }
+  }
+
+  // What the device does not give is silence.
+  void read( const AudioBufferList *device, UInt32 offset, UInt32 count )
+  {
+    for ( size_t i=0; i<channels[1].size(); i++ ) {
+      if ( count == 0 ) return;
+      Float32 *block = &data[1][i][(size_t) fill[1] * channels[1][i]];
+      memset( block, 0, (size_t) count * channels[1][i] * sizeof( Float32 ) );
+      const UInt32 there = available( device, 1, i );
+      if ( there <= offset ) continue;
+      const AudioBuffer &buffer = device->mBuffers[first[1]+i];
+      copy( block, channels[1][i], (const Float32 *) buffer.mData + (size_t) offset * buffer.mNumberChannels,
+            buffer.mNumberChannels, std::min( count, there - offset ) );
+    }
+  }
+
+  static void copy( Float32 *to, UInt32 toChannels, const Float32 *from, UInt32 fromChannels, UInt32 count )
+  {
+    const size_t bytes = std::min( toChannels, fromChannels ) * sizeof( Float32 );
+    if ( toChannels == fromChannels ) memcpy( to, from, bytes * count );
+    else for ( UInt32 i=0; i<count; i++ ) memcpy( to + (size_t) i * toChannels, from + (size_t) i * fromChannels, bytes );
+  }
+
+  AudioTimeStamp shifted( const AudioTimeStamp *time, double offset ) const
+  {
+    AudioTimeStamp result;
+    memset( &result, 0, sizeof( result ) );
+    if ( !time ) return result;
+    result = *time;
+    const double scale = ( time->mFlags & kAudioTimeStampRateScalarValid ) ? time->mRateScalar : 1.0;
+    if ( time->mFlags & kAudioTimeStampHostTimeValid ) result.mHostTime += (UInt64) (SInt64) llround( offset * ticks * scale );
+    if ( time->mFlags & kAudioTimeStampSampleTimeValid ) result.mSampleTime += offset;
+    return result;
+  }
+
+  // One cycle of the device. The function is called for each block with
+  // the time of its first frame.
+  template<typename Function>
+  void run( const AudioBufferList *input, const AudioTimeStamp *inputTime,
+            const AudioBufferList *output, const AudioTimeStamp *outputTime,
+            bool hasInput, bool hasOutput, Function function )
+  {
+    const UInt32 count = hasOutput ? available( output, 0 ) : available( input, 1 );
+    if ( count == 0 ) return;
+
+    if ( hasInput && hasOutput && count != cycle ) {
+      // With this reserve, a whole block of input is there each time when
+      // the output needs one. It is always less than one block.
+      UInt32 a = frames, b = count;
+      while ( b ) { const UInt32 rest = a % b; a = b; b = rest; }
+      const UInt32 reserve = frames - a + fill[0] % a;
+      if ( fill[0] + fill[1] < reserve ) {
+        // In front, so that the time of the block fits every frame that waits.
+        const UInt32 missing = reserve - fill[0] - fill[1];
+        for ( size_t i=0; i<channels[1].size(); i++ ) {
+          Float32 *block = data[1][i].data();
+          memmove( block + (size_t) missing * channels[1][i], block, (size_t) fill[1] * channels[1][i] * sizeof( Float32 ) );
+          memset( block, 0, (size_t) missing * channels[1][i] * sizeof( Float32 ) );
+        }
+        fill[1] += missing;
+      }
+    }
+    cycle = count;
+
+    UInt32 written = 0, taken = 0;
+    bool pause = false;
+    for ( ;; ) {
+      if ( hasOutput ) {
+        const UInt32 now = std::min( fill[0], count - written );
+        if ( now ) write( output, written, now );
+        fill[0] -= now;
+        written += now;
+        if ( pause || written == count ) break;
+      }
+      else if ( pause || fill[1] + ( count - taken ) < frames ) break;
+
+      if ( hasInput ) {
+        const UInt32 now = frames - fill[1];
+        read( input, taken, now );
+        taken += now;
+        fill[1] = 0;
+      }
+      if ( hasOutput ) {
+        for ( size_t i=0; i<data[0].size(); i++ ) std::fill( data[0][i].begin(), data[0][i].end(), 0.0f );
+      }
+      const AudioTimeStamp in = shifted( hasInput ? inputTime : NULL, (double) taken - frames );
+      const AudioTimeStamp out = shifted( hasOutput ? outputTime : NULL, written );
+      const Result result = function( hasInput ? buffers( 1 ) : NULL, &in, hasOutput ? buffers( 0 ) : NULL, &out );
+      if ( result == CLOSED ) return; // this object is gone
+      pause = result == PAUSE;
+      if ( hasOutput ) fill[0] = frames;
+    }
+
+    if ( hasInput && !pause && taken < count ) {
+      const UInt32 rest = std::min( count - taken, frames - fill[1] );
+      read( input, taken, rest );
+      fill[1] += rest;
+    }
+  }
+};
+
 // A structure to hold various information related to the CoreAudio API
 // implementation.
 struct CoreHandle {
@@ -1376,6 +1567,7 @@ struct CoreHandle {
   std::atomic<bool> drainHandled;  // The end of the drain was signaled, by one of the callbacks
   std::atomic<UInt64> hostTime[2]; // of the buffers of the current callback, 0 if the system gives none
   std::shared_ptr<CoreShared> shared;
+  CoreBlocks blocks;      // used when the device has another buffer size than the stream
   dispatch_queue_t queue; // runs the listeners, one at a time
   AudioObjectPropertyListenerBlock xrunListener[2];
   AudioObjectPropertyListenerBlock disconnectListener[2];
@@ -1837,7 +2029,7 @@ OSStatus RtApiCore :: addCallbacks( AudioDeviceID id, StreamMode mode )
       shared->active++;
       if ( !shared->closing ) {
         CallbackScope scope( *guard, mode );
-        object->callbackEvent( id, inInputData, inInputTime, outOutputData, inOutputTime );
+        object->cycleEvent( id, inInputData, inInputTime, outOutputData, inOutputTime );
       }
       shared->active--;
     } );
@@ -1997,6 +2189,9 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
   }
 
+  std::vector<UInt32> streamSizes;
+  for ( UInt32 i=0; i<streamCount; i++ )
+    streamSizes.push_back( bufferList->mBuffers[firstStream+i].mNumberChannels );
   free( bufferList );
 
   // Determine the buffer size.
@@ -2256,6 +2451,13 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   handle->nStreams[mode] = streamCount;
   handle->id[mode] = id;
   updateLatency( mode );
+  try {
+    handle->blocks.setup( mode == INPUT ? 1 : 0, firstStream, streamSizes, *bufferSize, sampleRate );
+  }
+  catch ( std::bad_alloc& ) {
+    errorText_ = "RtApiCore::probeDeviceOpen: error allocating block memory.";
+    goto error;
+  }
 
   // Allocate necessary internal buffers.
   unsigned long bufferBytes;
@@ -2485,6 +2687,7 @@ RtAudioErrorType RtApiCore :: startStream( void )
   handle->drainHandled = false;
   handle->hostTime[0] = 0; // no times from before the stop
   handle->hostTime[1] = 0;
+  handle->blocks.reset();
   {
     std::lock_guard<std::mutex> drainLock( handle->shared->mutex );
     handle->shared->drained = false;
@@ -2631,6 +2834,31 @@ RtAudio::StreamTimestamps RtApiCore :: getStreamTimestamps( void ) const
   return times;
 }
 
+// One cycle of a device. Nearly always it is one buffer of the stream.
+void RtApiCore :: cycleEvent( AudioDeviceID deviceId,
+                              const AudioBufferList *inBufferList,
+                              const AudioTimeStamp *inputTime,
+                              const AudioBufferList *outBufferList,
+                              const AudioTimeStamp *outputTime )
+{
+  CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
+  const bool hasOutput = stream_.mode == OUTPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[0] );
+  const bool hasInput = stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[1] );
+  if ( ( !hasOutput || handle->blocks.fits( outBufferList, 0 ) ) && ( !hasInput || handle->blocks.fits( inBufferList, 1 ) ) ) {
+    callbackEvent( deviceId, inBufferList, inputTime, outBufferList, outputTime );
+    return;
+  }
+
+  handle->blocks.run( inBufferList, inputTime, outBufferList, outputTime, hasInput, hasOutput,
+    [&]( const AudioBufferList *in, const AudioTimeStamp *inTime, const AudioBufferList *out, const AudioTimeStamp *outTime ) {
+      callbackEvent( deviceId, in, inTime, out, outTime );
+      if ( stream_.apiHandle != handle ) return CoreBlocks::CLOSED; // closed by the callback of the user
+      // The end of the sound is counted in cycles of the device, because
+      // the device plays the last one while it asks for the next.
+      return handle->drainCounter > 1 ? CoreBlocks::PAUSE : CoreBlocks::NEXT;
+    } );
+}
+
 bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
                                  const AudioBufferList *inBufferList,
                                  const AudioTimeStamp *inputTime,
@@ -2775,6 +3003,7 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
 
     int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                   stream_.bufferSize, streamTime, status, info->userData );
+    if ( stream_.apiHandle != handle ) return SUCCESS; // the callback has closed the stream
     if ( cbReturnValue == 2 ) {
       // If an external stopStream() started a drain meanwhile, it is
       // waiting; we are aborting, so wake it now.

@@ -355,6 +355,64 @@ static void testTimestamps( const std::string &outputUid, const std::string &inp
   }
 }
 
+// Other code of the process gives the device another buffer size while the
+// stream runs. The callback goes on with its own size, and without a gap.
+static void testBufferSize()
+{
+  std::cout << "another buffer size of the device" << std::endl;
+  Aggregate device;
+  Events events;
+  RtAudio audio( RtAudio::MACOSX_CORE, events.errors() );
+  const AudioObjectID id = device.id;
+  const UInt32 before = getUInt32( id, kAudioDevicePropertyBufferFrameSize );
+  auto setSize = [id]( UInt32 frames ) {
+    AudioObjectPropertyAddress address = { kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectSetPropertyData( id, &address, 0, NULL, sizeof( frames ), &frames );
+    return waitFor( [=] { return getUInt32( id, kAudioDevicePropertyBufferFrameSize ) == frames; } );
+  };
+  RtAudio::StreamParameters parameters;
+  parameters.deviceId = idOf( audio, AGGREGATE_UID );
+  parameters.nChannels = 2;
+  const unsigned int rate = audio.getDeviceInfo( parameters.deviceId ).currentSampleRate;
+  unsigned int frames = 256;
+  static Times times;
+  times.audio = &audio;
+  if ( !CHECK( audio.openStream( &parameters, NULL, RTAUDIO_FLOAT32, rate, &frames, &recordTimes, &times ) == RTAUDIO_NO_ERROR ) ) return;
+  if ( !CHECK( frames == 256 ) ) return;
+  times.count = 200;
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  const double period = 1e9 * frames / rate;
+  for ( UInt32 size : { 1024u, 128u, 480u, 100u, 256u } ) {
+    if ( !CHECK( setSize( size ) ) ) continue;
+    sleepMs( 200 );
+    double worst = 0;
+    // On a busy machine the HAL misses a cycle, or corrects its clock by
+    // more than a frame. So one of several series must be exact.
+    for ( int attempt=0; attempt<6 && ( attempt == 0 || worst >= 1e9 / rate ); attempt++ ) {
+      times.count = 0;
+      if ( !CHECK( waitFor( [&] { return times.count >= 200; } ) ) ) break;
+      worst = 0;
+      for ( int i=1; i<200; i++ ) {
+        const double apart = (double) times.stamps[i].outputTime - (double) times.stamps[i-1].outputTime;
+        worst = std::max( worst, std::fabs( apart - period ) );
+      }
+    }
+    const double measured = double( times.stamps[199].outputTime - times.stamps[0].outputTime ) / 199;
+    CHECK( std::fabs( measured / period - 1 ) < 0.002 );
+    CHECK( worst < 1e9 / rate ); // each block follows the one before it to the frame
+    std::cout << "  " << size << ": " << measured / 1e6 << " ms apart, " << period / 1e6 << " expected, at most "
+              << worst / 1e3 << " us off" << std::endl;
+  }
+  // The end of a stream with another size, and the start of the next.
+  CHECK( setSize( 1024 ) );
+  CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+  times.count = 0;
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  CHECK( waitFor( [&] { return times.count >= 20; } ) );
+  CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+  setSize( before );
+}
+
 static void testOverload( const std::string &uid, bool input )
 {
   std::cout << "lost samples, " << ( input ? "input" : "output" ) << std::endl;
@@ -603,7 +661,7 @@ int main( int argc, char *argv[] )
 {
   const double seconds = argc > 1 ? atof( argv[1] ) : 5.0;
   const bool input = argc > 2 && atoi( argv[2] ) != 0;
-  alarm( (unsigned int) seconds + 30 ); // a hang is a failure
+  alarm( (unsigned int) seconds + 50 ); // a hang is a failure
 
   AudioObjectID output = getUInt32( kAudioObjectSystemObject, kAudioHardwarePropertyDefaultSystemOutputDevice );
   CFStringRef outputUid = output ? copyUid( output ) : NULL;
@@ -627,6 +685,7 @@ int main( int argc, char *argv[] )
     testTimestamps( uid, inputUid, 3 );
     testOverload( inputUid, true );
   }
+  testBufferSize();
   testStops();
   testLoss();
   testLossWhileOpening();

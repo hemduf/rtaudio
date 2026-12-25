@@ -10,4 +10,8 @@ CoreAudio and PulseAudio report the loss at once, whether the stream runs or not
 
 The PulseAudio server moves the streams of a device that is gone to another device. RtAudio closes the stream nevertheless, because it is no longer on the device that the application chose.
 
+\section bufferSizeChange Another Buffer Size of the Device
+
+With CoreAudio, other code in the same process can change the buffer size of the device while a stream is open. The callback still gets the number of frames that RtAudio::openStream() has given, and no sample is lost or repeated. A duplex stream on one device then gets a short silence in its input once, less than one buffer, and its input is later by the same time. The time stamps of RtAudio::getStreamTimestamps() include this.
+
 */

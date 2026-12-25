@@ -1,0 +1,248 @@
+/******************************************/
+/*
+  coreblocks.cpp
+
+  Tests how RtAudio cuts the cycles of a CoreAudio
+  device into the blocks of a stream, when the
+  device has another buffer size than the stream.
+  No device is used: the test plays the part of
+  the device, with sizes that change at random.
+  The class is not in the interface of the library,
+  so the source of the library is included here.
+
+  usage: coreblocks <rounds>
+    rounds = number of random streams (default = 300)
+*/
+/******************************************/
+
+#include "../RtAudio.cpp"
+#include <cstdlib>
+#include <iostream>
+#include <random>
+
+static int failures = 0;
+
+#define CHECK( condition ) check( ( condition ), #condition, __LINE__ )
+
+static bool check( bool ok, const char *text, int line )
+{
+  if ( !ok && ++failures < 20 ) std::cout << "FAILED, line " << line << ": " << text << std::endl;
+  return ok;
+}
+
+// The buffers of the device for one cycle, each exactly as long as it must be.
+struct Cycle {
+  std::vector<char> memory;
+  std::vector< std::vector<Float32> > data;
+
+  Cycle( UInt32 first, const std::vector<UInt32> &channels, UInt32 frames )
+    : memory( sizeof( AudioBufferList ) + ( first + channels.size() ) * sizeof( AudioBuffer ), 0 ), data( channels.size() )
+  {
+    list()->mNumberBuffers = (UInt32) ( first + channels.size() );
+    for ( size_t i=0; i<channels.size(); i++ ) {
+      data[i].assign( frames * channels[i], 0.0f );
+      AudioBuffer &buffer = list()->mBuffers[first+i];
+      buffer.mNumberChannels = channels[i];
+      buffer.mDataByteSize = (UInt32) ( data[i].size() * sizeof( Float32 ) );
+      buffer.mData = data[i].data();
+    }
+  }
+  AudioBufferList *list() { return (AudioBufferList *) memory.data(); }
+};
+
+static AudioTimeStamp stampAt( double frame, double ticks )
+{
+  AudioTimeStamp time;
+  memset( &time, 0, sizeof( time ) );
+  time.mFlags = kAudioTimeStampSampleHostTimeValid;
+  time.mSampleTime = frame;
+  time.mHostTime = (UInt64) llround( ( frame + 1e6 ) * ticks );
+  return time;
+}
+
+// Every sample is the number of its frame, plus a part for the channel.
+// The numbers stay below 2^20, so a float has them exactly.
+static Float32 sample( long frame, size_t stream, UInt32 channel )
+{
+  return (Float32) ( frame + 1 ) + 0.25f * (Float32) stream + 0.0625f * (Float32) channel;
+}
+
+static void testRandom( std::mt19937 &random )
+{
+  static const UInt32 SIZES[] = { 1, 15, 64, 100, 128, 256, 441, 480, 512, 1000, 1024, 2048, 4096 };
+  const UInt32 frames = SIZES[2 + random() % 9];
+  const int directions = 1 + random() % 3; // 1 = output, 2 = input, 3 = both
+  const double rate = 48000;
+  std::vector<UInt32> channels[2];
+  UInt32 first[2];
+  CoreBlocks blocks;
+  for ( int side=0; side<2; side++ ) {
+    first[side] = random() % 3;
+    channels[side].resize( 1 + random() % 3 );
+    for ( UInt32 &count : channels[side] ) count = 1 + random() % 3;
+    if ( directions & ( side + 1 ) ) blocks.setup( side, first[side], channels[side], frames, rate );
+  }
+  const bool hasOutput = directions & 1, hasInput = directions & 2;
+  const double outputDelay = 700; // frames from the input of a cycle to its output
+
+  long position = 0;         // of the device, in frames
+  long produced = 0;         // frames of the output that the stream has made
+  long played = 0;           // frames of it that the device has got
+  long lastInput = 0;        // the last frame of the input that the stream has got
+  bool exact = true, inOrder = true, timed = true, sized = true, late = false;
+  UInt32 count = frames;
+  for ( int cycle=0; cycle<60; cycle++ ) {
+    if ( random() % 6 == 0 ) count = SIZES[random() % 13];
+    Cycle input( first[1], channels[1], count ), output( first[0], channels[0], count );
+    for ( size_t i=0; i<channels[1].size(); i++ )
+      for ( UInt32 k=0; k<count*channels[1][i]; k++ ) input.data[i][k] = sample( position + k / channels[1][i], i, k % channels[1][i] );
+    const AudioTimeStamp inputTime = stampAt( position, blocks.ticks ), outputTime = stampAt( position + outputDelay, blocks.ticks );
+    const bool direct = ( !hasOutput || blocks.fits( output.list(), 0 ) ) && ( !hasInput || blocks.fits( input.list(), 1 ) );
+    if ( direct ) CHECK( count == frames );
+
+    auto stream = [&]( const AudioBufferList *in, const AudioTimeStamp *inTime, const AudioBufferList *out, const AudioTimeStamp *outTime ) {
+      if ( hasInput ) {
+        for ( size_t i=0; i<channels[1].size(); i++ ) {
+          const AudioBuffer &buffer = in->mBuffers[first[1]+i];
+          const Float32 *data = (const Float32 *) buffer.mData;
+          sized = sized && buffer.mDataByteSize == frames * channels[1][i] * sizeof( Float32 );
+          long next = lastInput;
+          for ( UInt32 k=0; k<frames*channels[1][i]; k++ ) {
+            const UInt32 channel = k % channels[1][i], frame = k / channels[1][i];
+            if ( channel == 0 && data[k] != 0 ) {
+              ++next; // no frame is lost and none comes twice
+              // The time belongs to the first frame of the block.
+              const double expected = next - 1 - (double) frame;
+              timed = timed && std::fabs( inTime->mSampleTime - expected ) < 1e-6
+                && std::fabs( (double) inTime->mHostTime - ( expected + 1e6 ) * blocks.ticks ) <= 2;
+            }
+            if ( data[k] != 0 ) inOrder = inOrder && data[k] == sample( next - 1, i, channel );
+          }
+          if ( i + 1 == channels[1].size() ) lastInput = next;
+        }
+      }
+      if ( hasOutput ) {
+        const double expected = position + outputDelay + ( produced - played );
+        // What is produced now follows all that is still to be played.
+        timed = timed && std::fabs( outTime->mSampleTime - expected ) < 1e-6
+          && std::fabs( (double) outTime->mHostTime - ( expected + 1e6 ) * blocks.ticks ) <= 2;
+        for ( size_t i=0; i<channels[0].size(); i++ ) {
+          const AudioBuffer &buffer = out->mBuffers[first[0]+i];
+          sized = sized && buffer.mDataByteSize == frames * channels[0][i] * sizeof( Float32 );
+          for ( UInt32 k=0; k<frames*channels[0][i]; k++ )
+            ( (Float32 *) buffer.mData )[k] = sample( produced + k / channels[0][i], i, k % channels[0][i] );
+        }
+        produced += frames;
+      }
+      return CoreBlocks::NEXT;
+    };
+    if ( direct ) stream( input.list(), &inputTime, output.list(), &outputTime );
+    else blocks.run( input.list(), &inputTime, output.list(), &outputTime, hasInput, hasOutput, stream );
+
+    if ( hasOutput ) {
+      for ( size_t i=0; i<channels[0].size(); i++ )
+        for ( UInt32 k=0; k<count*channels[0][i]; k++ )
+          exact = exact && output.data[i][k] == sample( played + k / channels[0][i], i, k % channels[0][i] );
+      played += count;
+      late = late || produced < played || produced - played >= (long) frames;
+    }
+    position += count;
+    if ( hasInput ) late = late || position - lastInput >= (long) frames;
+  }
+  CHECK( exact );
+  CHECK( inOrder );
+  CHECK( timed );
+  CHECK( sized );
+  CHECK( !late );
+  if ( !exact || !inOrder || !timed || !sized || late ) std::cout << "  block " << frames << ", directions " << directions << std::endl;
+}
+
+// A device that gives other streams than at the start: nothing is touched
+// that is not there, and what is there goes on.
+static void testLayout()
+{
+  std::vector<UInt32> two( 1, 2 ), eight( 1, 8 ), one( 1, 1 );
+  CoreBlocks blocks;
+  blocks.setup( 0, 1, two, 64, 48000 );
+  blocks.setup( 1, 0, two, 64, 48000 );
+  int calls = 0;
+  Float32 heard = 0;
+  auto stream = [&]( const AudioBufferList *in, const AudioTimeStamp *, const AudioBufferList *out, const AudioTimeStamp * ) {
+    ++calls;
+    heard = ( (Float32 *) in->mBuffers[0].mData )[1];
+    for ( int k=0; k<128; k++ ) ( (Float32 *) out->mBuffers[1].mData )[k] = (Float32) ( 1 + k % 2 );
+    return CoreBlocks::NEXT;
+  };
+  AudioTimeStamp time = stampAt( 0, blocks.ticks );
+  const std::vector<UInt32> layouts[] = { eight, one };
+  for ( const std::vector<UInt32> &layout : layouts ) {
+    Cycle input( 0, layout, 64 ), output( 1, layout, 64 );
+    std::fill( input.data[0].begin(), input.data[0].end(), 0.5f );
+    CHECK( !blocks.fits( output.list(), 0 ) );
+    blocks.run( input.list(), &time, output.list(), &time, true, true, stream );
+    CHECK( heard == ( layout[0] > 1 ? 0.5f : 0.0f ) );
+    for ( UInt32 k=0; k<64*layout[0]; k++ ) {
+      const UInt32 channel = k % layout[0];
+      CHECK( output.data[0][k] == ( channel < 2 ? (Float32) ( 1 + channel ) : 0.0f ) );
+    }
+  }
+  CHECK( calls == 2 );
+
+  Cycle input( 0, two, 64 ), output( 1, two, 64 );
+  input.list()->mBuffers[0].mData = NULL; // the device gives no input
+  blocks.run( input.list(), &time, output.list(), &time, true, true, stream );
+  CHECK( calls == 3 && heard == 0 && output.data[0][127] == 2 );
+  blocks.run( NULL, &time, output.list(), NULL, true, true, stream );
+  CHECK( calls == 4 );
+  output.list()->mNumberBuffers = 1; // the stream has disappeared
+  blocks.run( input.list(), &time, output.list(), &time, true, true, stream );
+  CHECK( calls == 4 );
+}
+
+// The end of the sound: one more block, then silence until the device stops.
+static void testEnd()
+{
+  const std::vector<UInt32> one( 1, 1 );
+  for ( UInt32 count : { 50u, 100u, 250u, 1000u } ) {
+    CoreBlocks blocks;
+    blocks.setup( 0, 0, one, 100, 48000 );
+    int calls = 0;
+    long sounding = 0;
+    const AudioTimeStamp time = stampAt( 0, blocks.ticks );
+    for ( int cycle=0; cycle<8; cycle++ ) {
+      Cycle output( 0, one, count );
+      blocks.run( NULL, NULL, output.list(), &time, false, true,
+        [&]( const AudioBufferList *, const AudioTimeStamp *, const AudioBufferList *out, const AudioTimeStamp * ) {
+          if ( ++calls == 1 ) std::fill_n( (Float32 *) out->mBuffers[0].mData, 100, 1.0f );
+          return CoreBlocks::PAUSE;
+        } );
+      for ( Float32 value : output.data[0] ) sounding += value == 1.0f;
+      CHECK( calls <= cycle + 1 );
+    }
+    CHECK( sounding == 100 );
+  }
+  // The stream is closed by the callback: the object is not touched again.
+  std::unique_ptr<CoreBlocks> blocks( new CoreBlocks );
+  blocks->setup( 0, 0, one, 100, 48000 );
+  const AudioTimeStamp time = stampAt( 0, blocks->ticks );
+  Cycle output( 0, one, 1000 );
+  int calls = 0;
+  blocks->run( NULL, NULL, output.list(), &time, false, true,
+    [&]( const AudioBufferList *, const AudioTimeStamp *, const AudioBufferList *, const AudioTimeStamp * ) {
+      ++calls;
+      blocks.reset();
+      return CoreBlocks::CLOSED;
+    } );
+  CHECK( calls == 1 );
+}
+
+int main( int argc, char *argv[] )
+{
+  std::mt19937 random( 1822 );
+  const int rounds = argc > 1 ? atoi( argv[1] ) : 300;
+  for ( int i=0; i<rounds; i++ ) testRandom( random );
+  testLayout();
+  testEnd();
+  std::cout << rounds << " streams, " << ( failures ? "FAILED" : "passed" ) << std::endl;
+  return failures ? 1 : 0;
+}

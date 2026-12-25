@@ -115,4 +115,10 @@ if (RTAUDIO_API_CORE)
     target_link_libraries(coredevice ${LIBRTAUDIO} ${LINKLIBS})
     add_test(NAME coredevice COMMAND coredevice)
     set_tests_properties(coredevice PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+    # Has the source of the library in it, for a class that is not in the interface.
+    add_executable(coreblocks coreblocks.cpp)
+    target_compile_definitions(coreblocks PRIVATE __MACOSX_CORE__)
+    target_link_libraries(coreblocks ${LINKLIBS})
+    add_test(NAME coreblocks COMMAND coreblocks)
 endif()
