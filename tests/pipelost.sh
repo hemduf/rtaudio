@@ -4,9 +4,10 @@
 # Needs pipewire, wireplumber, cc, pkg-config and python3, and must run in
 # "dbus-run-session --".
 #
-# usage: pipelost.sh <path of the devicelost program>
+# usage: pipelost.sh <path of the devicelost program> [path of streamstops]
 
 program=$1
+stops=${2:-}
 here=$(cd "$(dirname "$0")" && pwd)
 export XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -79,6 +80,12 @@ run_case running unplug
 run_case restart unplug
 run_case start unplug
 run_case start unplug_reuse
+if [ -n "$stops" ]; then
+  echo "== stops"
+  plug
+  "$stops" pipe 10 fake.device 3>&- || failures=$((failures + 1))
+  unplug
+fi
 run_case running stop_server
 
 [ $failures -eq 0 ] && echo passed || echo "$failures failed"

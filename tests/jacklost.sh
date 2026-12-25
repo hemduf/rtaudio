@@ -2,9 +2,10 @@
 # Checks what RtAudio does when the JACK server is gone, without a sound
 # card: a server of its own runs with the "dummy" driver, and is killed.
 #
-# usage: jacklost.sh <path of the devicelost program>
+# usage: jacklost.sh <path of the devicelost program> [path of streamstops]
 
 program=$1
+stops=${2:-}
 work=$(mktemp -d)
 export JACK_DEFAULT_SERVER="rtaudio-test-$$" JACK_NO_START_SERVER=1
 failures=0
@@ -39,6 +40,12 @@ trap '' PIPE
 for signal in TERM KILL; do
   for mode in running stopped restart start; do run_case $mode $signal; done
 done
+
+if [ -n "$stops" ]; then
+  echo "== stops"
+  start_server
+  "$stops" jack 10 || failures=$((failures + 1))
+fi
 
 [ $failures -eq 0 ] && echo passed || echo "$failures failed"
 [ $failures -eq 0 ]

@@ -31,7 +31,7 @@ jobs:
           - api: jack
             APIcmake: JACK
             mesonapi: jack=enabled
-            deps: libjack-dev
+            deps: libjack-jackd2-dev jackd2
           - api: alsa
             APIcmake: ALSA
             mesonapi: alsa=enabled
@@ -69,15 +69,18 @@ jobs:
       run:
         mkdir bld-cmake && cd bld-cmake
         && cmake .. -DCMAKE_INSTALL_PREFIX=$PWD/inst -DRTAUDIO_API_OSS=OFF -DRTAUDIO_API_ALSA=OFF -DRTAUDIO_API_PULSE=OFF -DRTAUDIO_API_JACK=OFF -DRTAUDIO_API_PIPE=OFF -DRTAUDIO_API_${{matrix.APIcmake}}=ON -DRTAUDIO_BUILD_TESTING=ON "-DCMAKE_CXX_FLAGS=-Wvla -Werror=vla ${{matrix.cxxflags}}" && make VERBOSE=1 && make install && find inst
+    - name: Lost device and stops (JACK)
+      if: matrix.api == 'jack'
+      run: timeout 200 tests/jacklost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
     - name: Lost device (ALSA)
       if: matrix.api == 'alsa'
       run: timeout 120 bld-cmake/tests/alsalost
-    - name: Lost device (PulseAudio)
+    - name: Lost device and stops (PulseAudio)
       if: matrix.api == 'pulse'
-      run: timeout 200 tests/pulselost.sh bld-cmake/tests/devicelost
-    - name: Lost device (PipeWire)
+      run: timeout 200 tests/pulselost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
+    - name: Lost device and stops (PipeWire)
       if: matrix.api == 'pipe'
-      run: timeout 150 dbus-run-session -- tests/pipelost.sh bld-cmake/tests/devicelost
+      run: timeout 150 dbus-run-session -- tests/pipelost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
     - name: Meson
       run: meson bld-meson --prefix=$PWD/bld-meson/inst -Ddocs=true -Dalsa=disabled -Djack=disabled -Dpulse=disabled -Doss=false -Dpipe=disabled -D${{matrix.mesonapi}} && cd bld-meson && ninja -j1 -v install && find inst
 
