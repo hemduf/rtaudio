@@ -5954,18 +5954,22 @@ public:
   }
 
   // Starts the client from the beginning. Its buffer must be empty.
-  HRESULT restart( HANDLE event )
+  HRESULT restart( HANDLE event, bool wait )
   {
     HRESULT hr = client_->Stop();
     if ( SUCCEEDED( hr ) ) hr = client_->Reset();
     ResetEvent( event );
     if ( SUCCEEDED( hr ) ) hr = client_->Start();
-    if ( SUCCEEDED( hr ) ) begin();
+    if ( SUCCEEDED( hr ) ) begin( event, wait );
     return hr;
   }
 
-  void begin()
+  // If the first buffer comes before the first period, WASAPI can take all of
+  // it at once, and silence follows its last part. So wait for the period. A
+  // duplex stream has to wait for its input anyway.
+  void begin( HANDLE event, bool wait )
   {
+    if ( wait ) WaitForSingleObject( event, 100 );
     released_ = 0;
     padding_ = phase_ = 0;
     checkTime_ = now();
@@ -7238,14 +7242,14 @@ void RtApiWasapi::wasapiThread()
       }
 
       handle->outputClock.open( renderAudioClient.Get(), renderFormat->nSamplesPerSec, MinPeriodInFrames );
-      handle->outputClock.begin();
+      handle->outputClock.begin( renderEvent, !captureAudioClient );
     }
     else {
       // The client goes on while the stream is stopped, and mostly runs empty.
       // Then its clock is wrong, but nothing is played, so it can start again.
       UINT32 padding = 0;
       if ( FAILED( handle->outputClock.check( padding ) ) || padding == 0 ) {
-        hr = handle->outputClock.restart( renderEvent );
+        hr = handle->outputClock.restart( renderEvent, !captureAudioClient );
         if ( FAILED( hr ) ) {
           errorText = "RtApiWasapi::wasapiThread: Unable to restart render stream.";
           goto Exit;
@@ -7555,7 +7559,7 @@ void RtApiWasapi::wasapiThread()
 
       if ( handle->outputClock.lost() ) {
         // The sound has a gap already, and there would be no time stamps later.
-        hr = handle->outputClock.restart( renderEvent );
+        hr = handle->outputClock.restart( renderEvent, !captureAudioClient );
         if ( FAILED( hr ) ) {
           errorText = "RtApiWasapi::wasapiThread: Unable to restart render stream.";
           goto Exit;
