@@ -7469,7 +7469,14 @@ void RtApiWasapi::wasapiThread()
         // stops signaling (one removed mid-stream) must not hold this thread, and
         // stopStream() waiting for it, for good. After a timeout the loop goes on
         // and finds the stream stopping or the device gone.
-        WaitForSingleObject( loopbackEnabled ? renderEvent : captureEvent, 2000 );
+        // One event can stand for several packets, so first take those that are there.
+        UINT32 packet = 0;
+        hr = captureClient->GetNextPacketSize( &packet );
+        if ( FAILED( hr ) ) {
+          errorText = "RtApiWasapi::wasapiThread: Unable to retrieve capture packet size.";
+          goto Exit;
+        }
+        if ( packet == 0 ) WaitForSingleObject( loopbackEnabled ? renderEvent : captureEvent, 2000 );
       }
 
       // Get capture buffer from stream
