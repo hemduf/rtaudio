@@ -10614,6 +10614,12 @@ public:
       if ( pa_stream_write( stream_, from, space, NULL, 0, PA_SEEK_RELATIVE ) < 0 ) return failed( error );
       from += space;
       bytes -= space;
+      if ( flushed_ && ( filled_ += space ) >= pa_stream_get_buffer_attr( stream_ )->prebuf ) {
+        // The answer comes from after the start of the new sound.
+        pa_operation *operation = pa_stream_update_timing_info( stream_, restarted, this );
+        if ( operation ) pa_operation_unref( operation );
+        filled_ = 0;
+      }
     }
     return 0;
   }
@@ -10638,7 +10644,17 @@ public:
   }
 
   int drain( int *error ) { return finish( pa_stream_drain, error ); }
-  int flush( int *error ) { return finish( pa_stream_flush, error ); }
+  int flush( int *error )
+  {
+    {
+      // The server says for a moment that the stream goes on. But it waits
+      // until its buffer is filled again, if it does not get that in time.
+      Lock lock( loop_ );
+      flushed_ = true;
+      filled_ = 0;
+    }
+    return finish( pa_stream_flush, error );
+  }
 
   // The time when the next frame that is written is played, or when the
   // first one of the last read() was recorded, or 0 if the server gives none.
@@ -10653,7 +10669,7 @@ public:
     const pa_timing_info *info = pa_stream_get_timing_info( stream_ );
     if ( !info || info->read_index_corrupt || info->write_index_corrupt ) return 0;
     // Before the start and after an underrun, nobody knows when it is played.
-    if ( direction_ == PA_STREAM_PLAYBACK && !( informed_ && info->playing ) ) return 0;
+    if ( direction_ == PA_STREAM_PLAYBACK && ( flushed_ || !informed_ || !info->playing ) ) return 0;
 
     // The moment is given by the clock of the day, which can be set. The
     // library asks the server at least every 1.5 s.
@@ -10687,7 +10703,7 @@ private:
 
   explicit PulseStream( const pa_sample_spec &spec )
     : loop_( NULL ), context_( NULL ), stream_( NULL ), spec_( spec ), direction_( PA_STREAM_NODIRECTION ),
-      informed_( false ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
+      informed_( false ), flushed_( false ), filled_( 0 ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
   PulseStream( const PulseStream & );
   PulseStream &operator=( const PulseStream & );
 
@@ -10786,6 +10802,10 @@ private:
   static void arrived( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->take(); }
   static void stopped( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = false; }
   static void informed( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = true; }
+  static void restarted( pa_stream *, int success, void *self )
+  {
+    if ( success ) static_cast<PulseStream *>( self )->flushed_ = false;
+  }
   static void succeeded( pa_stream *, int success, void *self )
   {
     static_cast<PulseStream *>( self )->done_ = success;
@@ -10799,6 +10819,8 @@ private:
   pa_sample_spec spec_;
   pa_stream_direction_t direction_;
   bool informed_;          // the timing info is newer than the last stop
+  bool flushed_;           // it may be from before the start that follows a flush
+  size_t filled_;          // bytes written since the flush
   int done_;
   std::vector<char> ring_; // the input that read() has not given yet
   size_t kept_;            // its bytes
