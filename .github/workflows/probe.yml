@@ -1,0 +1,35 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy: { fail-fast: false, matrix: { include: [ { a: '60 1 256 60 loop', v: 'new', m: 0 }, { a: '60 1 256 60 loop', v: 'new', m: 1 }, { a: '60 1 256 9 loop', v: 'new', m: 2 }, { a: '60 1 256 9 loop', v: 'new', m: 3 }, { a: '60 1 480 60 loop', v: 'new', m: 4 }, { a: '60 1 480 60 loop', v: 'new', m: 5 }, { a: '60 1 1024 80 loop', v: 'new', m: 6 }, { a: '60 1 1024 80 loop', v: 'new', m: 7 }, { a: '60 1 64 60 loop', v: 'new', m: 8 }, { a: '60 1 64 60 loop', v: 'new', m: 9 }, { a: '60 1 256 35 loop', v: 'new', m: 10 }, { a: '60 1 256 35 loop', v: 'new', m: 11 }, { a: '4 15 256 0 loop', v: 'new', m: 12 }, { a: '4 15 256 0 loop', v: 'new', m: 13 } ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - shell: bash
+      run: |
+        cp -r . ../base; cp base/RtAudio.cpp ../base/; ( cd ../base; mkdir -p x; cmake -B b -DRTAUDIO_API_WASAPI=ON -DRTAUDIO_API_DS=OFF -DRTAUDIO_API_ASIO=OFF -DRTAUDIO_BUILD_TESTING=ON; cmake --build b --config Release --target duplexgaps streamtimes streamstops -j 4 2>&1 | grep -E 'error|duplexgaps' ) &
+        cmake -B b -DRTAUDIO_API_WASAPI=ON -DRTAUDIO_API_DS=OFF -DRTAUDIO_API_ASIO=OFF -DRTAUDIO_BUILD_TESTING=ON; cmake --build b --config Release --target duplexgaps streamtimes streamstops -j 4 2>&1 | grep -E "error|duplexgaps"; wait; mv ../base/b basebuild
+    - shell: pwsh
+      run: |
+        Invoke-WebRequest https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip -OutFile v.zip
+        Expand-Archive v.zip v
+        $c = (Get-AuthenticodeSignature (Get-ChildItem v/*.cat | Select-Object -First 1)).SignerCertificate
+        $s = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher','LocalMachine')
+        $s.Open('ReadWrite'); $s.Add($c); $s.Close()
+        $p = Start-Process -FilePath v\VBCABLE_Setup_x64.exe -ArgumentList '-i','-h' -PassThru
+        $p.WaitForExit(90000)
+        Start-Service Audiosrv
+        Start-Sleep 5
+        foreach ($r in 'HKLM','HKCU') { $k = "${r}:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+          foreach ($p in $k, "$k\NonPackaged") { New-Item $p -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty $p Value Allow } }
+        $E = (Get-ChildItem -Recurse b -Filter duplexgaps.exe).FullName; $B = (Get-ChildItem -Recurse basebuild -Filter duplexgaps.exe).FullName
+        foreach ($x in @('b',$E), @('basebuild',$B)) { Get-ChildItem -Recurse $x[0] -Filter rtaudio*.dll | Select-Object -First 1 | Copy-Item -Destination (Split-Path $x[1]) }
+        $a = '${{matrix.a}}'
+        foreach ($v in ,'new') { $P = $E; if ($v -eq 'base') { $P = $B }; "=== $v"
+          if ($a -eq 'T') { foreach ($i in 1,2) { & $P.Replace('duplexgaps','streamtimes') wasapi '' '' 60 25 2>&1 | % { "$v $_" }; "$v exit $LASTEXITCODE" } }
+          elseif ($a -eq 'O') { foreach ($i in 1,2) { & $P.Replace('duplexgaps','streamtimes') wasapi '' '' 2>&1 | % { "$v $_" }; "$v exit $LASTEXITCODE" } }
+          elseif ($a -eq 'S') { & $P.Replace('duplexgaps','streamstops') wasapi 2>&1 | % { "$v $_" }; "$v exit $LASTEXITCODE" }
+          else { & $P (('wasapi ' + $a).Split(' ')) 2>&1 | % { "$v $_" }; "$v exit $LASTEXITCODE" } }
+        exit 0
