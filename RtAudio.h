@@ -605,7 +605,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   /*!
     If a stream is not open, an RTAUDIO_WARNING will be passed to the
     user-provided errorCallback function (or otherwise printed to
-    stderr).
+    stderr).  The audio callback should not call this function.  With
+    WASAPI and JACK it then does nothing and gives an RTAUDIO_WARNING.
   */
   void closeStream( void );
 

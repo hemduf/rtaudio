@@ -17,6 +17,13 @@ start_server() {
   jackd --no-realtime -d dummy -r 48000 -p 256 > "$work/jackd" 2>&1 & server=$!
   jack_wait -w -t 10 > /dev/null || { cat "$work/jackd"; exit 2; }
 }
+# "jackd" sometimes runs on without its socket after the first client has
+# left, and then refuses each program (2 of 1440 times). The program under
+# test says so with 77, before it has a stream. The case is only done again
+# if a program of JACK itself does not get an answer either.
+is_deaf() {
+  [ $1 -eq 77 ] && ! jack_lsp 2> /dev/null | grep -q '^system:' && echo "   this server does not answer, another one is started"
+}
 trap 'kill $server 2> /dev/null; rm -rf "$work"' EXIT
 
 # run_case <mode> <signal for the server>
@@ -28,14 +35,18 @@ run_case() {
   exec 3> "$work/line"
   i=0
   while ! grep -q '^ready' "$work/log" && kill -0 $pid 2> /dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+  deaf=0
+  if ! kill -0 $pid 2> /dev/null; then wait $pid; is_deaf $? && deaf=1; fi
   kill -"$2" $server
   wait $server 2> /dev/null
   sleep 0.5
   echo >&3
   exec 3>&-
-  if ! wait $pid; then failures=$((failures + 1)); echo "FAILED"; fi
+  wait $pid; result=$?
   sed 's/^/   /' "$work/log"
   rm -f "$work/line"
+  if [ $deaf -eq 1 ] && [ ${3:-0} -lt 3 ]; then run_case "$1" "$2" $((${3:-0} + 1)); return; fi
+  [ $result -eq 0 ] || { failures=$((failures + 1)); echo "FAILED"; }
 }
 
 trap '' PIPE
@@ -46,9 +57,16 @@ done
 # The server ends while stopStream() waits for it.
 for late in "" 1; do
   echo "== the server ends inside of jack_deactivate()${late:+, after its work}"
-  start_server
-  echo | JACK_KILL_PID=$server ${late:+env JACK_KILL_LATE=1} env LD_PRELOAD="$work/jackkill.so" \
-    timeout 30 "$program" system output stop 8 > "$work/log" 2>&1 || { failures=$((failures + 1)); echo "FAILED"; }
+  for try in 1 2 3; do
+    start_server
+    echo | JACK_KILL_PID=$server ${late:+env JACK_KILL_LATE=1} env LD_PRELOAD="$work/jackkill.so" \
+      timeout 30 "$program" system output stop 8 > "$work/log" 2>&1
+    result=$?
+    is_deaf $result || break
+    kill $server
+    wait $server 2> /dev/null
+  done
+  [ $result -eq 0 ] || { failures=$((failures + 1)); echo "FAILED"; }
   wait $server 2> /dev/null
   sed 's/^/   /' "$work/log"
 done

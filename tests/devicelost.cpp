@@ -97,7 +97,7 @@ int main( int argc, char *argv[] )
   }
   if ( !found ) {
     std::cout << "no device " << uid << std::endl;
-    return 2;
+    return 77;
   }
   events.others = 0;
 

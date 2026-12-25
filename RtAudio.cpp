@@ -3406,11 +3406,12 @@ struct JackHandle {
   std::atomic<bool> lost;    // The server is gone, or has thrown the client out.
   std::atomic<bool> closing; // From now on the process thread does not touch the stream, it only plays silence.
   std::atomic<int> active;   // Process callbacks that are running
+  std::atomic<int> notices;  // Shutdown notices that are running
   std::function<void()> report; // Reports the loss, without the RtApiJack object.
   pthread_mutex_t *mutex; // stream_.mutex
 
   JackHandle()
-    :client(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
+    :client(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), notices(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
 };
 
 std::string escapeJackPortRegex(std::string &str)
@@ -3598,22 +3599,23 @@ static void jackClientChange( const char *name, int registered, void *infoPointe
 static void jackLost( JackHandle *handle )
 {
   handle->lost = true;
-  handle->report();
   // A stopStream() that waits for the end of the sound goes on at once.
   MUTEX_LOCK( handle->mutex );
   pthread_cond_signal( &handle->condition );
   MUTEX_UNLOCK( handle->mutex );
+  handle->report();
 }
 
 // Called on a thread of JACK when the server ends or throws the client out,
-// also while the stream is stopped.  jack_client_close() waits for that
-// thread, so the handle is there.
+// also while the stream is stopped.  closeStream() waits until it has
+// returned, because JACK does not always do that.
 static void jackShutdown( void *handlePointer )
 {
   JackHandle *handle = (JackHandle *) handlePointer;
+  handle->notices++;
   handle->noticed = true;
-  if ( handle->leaving ) return; // jackDeactivate() looks at it
-  jackLost( handle );
+  if ( !handle->leaving ) jackLost( handle ); // otherwise jackDeactivate() looks at it
+  handle->notices--;
 }
 
 static int jackXrun( void *infoPointer )
@@ -3896,7 +3898,6 @@ static void jackQuiet( JackHandle *handle )
 static void jackDeactivate( JackHandle *handle )
 {
   jackQuiet( handle );
-  handle->noticed = false;
   handle->leaving = true;
   const int result = jack_deactivate( handle->client );
   handle->leaving = false;
@@ -3907,7 +3908,10 @@ static void jackDeactivate( JackHandle *handle )
   // server is there, and it never calls it again. So ask the server.
   if ( ( result != 0 || handle->noticed ) && !handle->lost ) {
     if ( jack_recompute_total_latencies( handle->client ) != 0 ) jackLost( handle );
-    else jack_on_shutdown( handle->client, jackShutdown, (void *) handle );
+    else {
+      handle->noticed = false;
+      jack_on_shutdown( handle->client, jackShutdown, (void *) handle );
+    }
   }
 }
 
@@ -3932,6 +3936,8 @@ void RtApiJack :: closeStream( void )
     jackQuiet( handle );
     if ( stream_.state == STREAM_RUNNING || stream_.state == STREAM_STOPPING )
       jack_deactivate( handle->client );
+    jack_on_shutdown( handle->client, NULL, NULL );
+    while ( handle->notices > 0 ) usleep( 500 );
 
     if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
       for ( unsigned int i=0; i<stream_.nUserChannels[0]; i++ )
