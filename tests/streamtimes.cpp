@@ -178,6 +178,7 @@ static void checkSeries( const Record &times, bool input, unsigned int rate, boo
   const char *name = input ? "  input" : "  output";
   int first = -1, missing = 0;
   std::vector<double> x, y;
+  std::vector<int> places;
   double frame = 0;
   Time begin = 0;
   bool ordered = true, plausible = true, zero = true;
@@ -193,6 +194,7 @@ static void checkSeries( const Record &times, bool input, unsigned int rate, boo
       if ( !begin ) begin = time;
       else ordered = ordered && (double) time - (double) begin > y.back();
       x.push_back( frame / rate * 1e9 );
+      places.push_back( i );
       y.push_back( (double) ( (long long) ( time - begin ) ) );
       const double ahead = (double) (long long) ( time - times.called[i] );
       // A null sink of PipeWire plays the buffer in the cycle of the callback.
@@ -222,13 +224,15 @@ static void checkSeries( const Record &times, bool input, unsigned int rate, boo
   if ( !CHECK( std::fabs( slope - 1 ) < 0.003 && worst < 2e6 ) ) {
     std::cout << "  callback, ms from the callback, ms from the line:";
     for ( size_t i=0; i<x.size(); i+=std::max( (size_t) 1, x.size() / 100 ) ) {
-      const int k = COUNT - (int) x.size() + (int) i;
+      const int k = places[i];
       const Time time = input ? times.stamps[k].inputTime : times.stamps[k].outputTime;
       std::cout << " " << k << "," << (double) (long long) ( time - times.called[k] ) / 1e6 << "," << ( y[i] - my - slope * ( x[i] - mx ) ) / 1e6;
     }
     std::cout << std::endl;
   }
-  CHECK( missing <= 3 );
+  // After an underrun, which happens on a busy test machine, the output of
+  // WASAPI has to start again.
+  CHECK( missing <= ( api == RtAudio::WINDOWS_WASAPI && !input ? 30 : 3 ) );
 }
 
 static bool openStream( RtAudio &audio, const std::string &outputUid, const std::string &inputUid, unsigned int &rate,
@@ -296,6 +300,62 @@ static void testTimes( const std::string &outputUid, const std::string &inputUid
   delete times;
 }
 
+// The callback sometimes takes longer than several buffers of the device. A
+// sound that is written over before it is played has no time, so each time is
+// later than the one before.
+struct Stalls {
+  RtAudio *audio;
+  std::atomic<int> calls;
+  int ms, given, wrong;
+  Time last;
+  Time called[1000], stamps[1000]; // for a failure
+};
+
+static int stall( void *output, void *, unsigned int frames, double, RtAudioStreamStatus, void *data )
+{
+  Stalls *stalls = static_cast<Stalls *>( data );
+  memset( output, 0, frames * 2 * sizeof( float ) );
+  const RtAudio::StreamTimestamps stamp = stalls->audio->getStreamTimestamps();
+  if ( stalls->calls < 1000 ) {
+    stalls->called[stalls->calls] = now();
+    stalls->stamps[stalls->calls] = stamp.outputTime;
+  }
+  if ( stamp.hasOutputTime ) {
+    stalls->given++;
+    if ( stamp.outputTime < stalls->last + 1000000 ) stalls->wrong++;
+    stalls->last = stamp.outputTime;
+  }
+  if ( ++stalls->calls % 100 == 0 ) sleepMs( stalls->ms );
+  return 0;
+}
+
+static void testStalls( const std::string &outputUid, const std::string &inputUid )
+{
+  for ( int ms : { 19, 31, 105 } ) {
+    RtAudio audio( api );
+    static Stalls stalls;
+    stalls.audio = &audio;
+    stalls.calls = stalls.given = stalls.wrong = 0;
+    stalls.last = 0;
+    stalls.ms = ms;
+    unsigned int rate = 0;
+    if ( !openStream( audio, outputUid, inputUid, rate, stall, &stalls ) || !CHECK( audio.startStream() == RTAUDIO_NO_ERROR ) ) return;
+    CHECK( waitFor( [&] { return stalls.calls >= 1000; }, 30000 ) );
+    audio.closeStream();
+    std::cout << ( inputUid == "-" ? "output" : "duplex" ) << ", callbacks of " << ms << " ms: " << stalls.given << " of " << stalls.calls
+              << " have a time, " << stalls.wrong << " not after the one before" << std::endl;
+    CHECK( stalls.given > 500 );
+    if ( !CHECK( stalls.wrong == 0 ) ) {
+      std::cout << "  callback, ms after the first one, ms to its time:";
+      for ( int i=90; i<1000; i++ )
+        if ( i % 100 > 96 || i % 100 < 12 )
+          std::cout << " " << i << "," << (double) ( stalls.called[i] - stalls.called[0] ) / 1e6 << ","
+                    << ( stalls.stamps[i] ? (double) (long long) ( stalls.stamps[i] - stalls.called[i] ) / 1e6 : 0 );
+      std::cout << std::endl;
+    }
+  }
+}
+
 // With the default buffer of PulseAudio, which takes two seconds. The sound
 // after a stop has no time until the server knows it.
 static void testRestart( const std::string &uid )
@@ -309,8 +369,10 @@ static void testRestart( const std::string &uid )
   output.nChannels = 2;
   const unsigned int rate = 48000;
   unsigned int frames = 480;
+  int round = 0;
   if ( CHECK( audio.openStream( &output, NULL, RTAUDIO_FLOAT32, rate, &frames, record, times ) == RTAUDIO_NO_ERROR ) ) {
-    for ( int pause : { 20, 100, 300, 600, 0 } ) {
+    for ( int pause : { 20, 100, 300, 600, 0, 0, 1, 5, 20 } ) {
+      const bool abort = ++round > 5;
       times->count = 0;
       if ( !CHECK( audio.startStream() == RTAUDIO_NO_ERROR ) || !CHECK( waitFor( [&] { return times->count >= COUNT; }, 30000 ) ) ) break;
       // Each value says when the first frame of all is played.
@@ -329,7 +391,7 @@ static void testRestart( const std::string &uid )
       std::cout << "  " << given << " of " << COUNT << " callbacks have a time; the first frame is played after " << least << " to " << most << " ms" << std::endl;
       CHECK( given > 100 );
       CHECK( most - least < 10 );
-      CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+      CHECK( ( abort ? audio.abortStream() : audio.stopStream() ) == RTAUDIO_NO_ERROR );
       sleepMs( pause );
     }
   }
@@ -342,30 +404,51 @@ static void testRestart( const std::string &uid )
 struct Loop {
   RtAudio *player, *recorder;
   long frame, recorded;       // of the player, and of the recorder
+  long sentFrame;             // of the last sound
+  long interval;              // between two sounds
   float last;                 // sample of the recorder
   std::atomic<int> sent, heard;
   Time sentTime[1000], heardTime[1000];
   double heardFrame[1000];
   double rate;
-  int stallEvery, calls;      // the recorder loses input
-  Loop() : player( NULL ), recorder( NULL ), frame( 0 ), recorded( 0 ), last( 0 ), sent( 0 ), heard( 0 ), rate( 0 ), stallEvery( 0 ), calls( 0 ) {}
+  int part[1000];             // of the sounds sent: a new one begins where the time was absent
+  int parts;
+  bool hadTime;
+  int stallEvery, calls;      // the recorder loses input, or with a negative number the player is late
+  Loop() : player( NULL ), recorder( NULL ), frame( 0 ), recorded( 0 ), sentFrame( 0 ), interval( 12345 ), last( 0 ), sent( 0 ), heard( 0 ), rate( 0 ), parts( 0 ), hadTime( false ), stallEvery( 0 ), calls( 0 ) {}
 };
 
-static const long INTERVAL = 12345, LENGTH = 1000;
+static const long LENGTH = 1000;
 
-// The level rises at the first frame of each interval.
+// The level rises at the first frame of each interval, which is about 1/4 s.
 static int play( void *output, void *, unsigned int frames, double, RtAudioStreamStatus, void *data )
 {
   Loop *loop = static_cast<Loop *>( data );
   const RtAudio::StreamTimestamps stamp = loop->player->getStreamTimestamps();
+  if ( loop->hadTime && !stamp.hasOutputTime ) loop->parts++;
+  loop->hadTime = stamp.hasOutputTime;
   float *samples = (float *) output;
   for ( unsigned int i=0; i<frames; i++, loop->frame++ ) {
-    const long place = loop->frame % INTERVAL;
+    const long place = loop->frame % loop->interval;
     if ( place == 0 && stamp.hasOutputTime && loop->sent < 1000 ) {
       loop->sentTime[loop->sent] = stamp.outputTime + (Time) ( i / loop->rate * 1e9 );
+      loop->part[loop->sent] = loop->parts;
+      loop->sentFrame = loop->frame;
       loop->sent++;
     }
     samples[2*i] = samples[2*i+1] = place < LENGTH ? 0.4f : 0.0f;
+  }
+  if ( loop->stallEvery < 0 ) {
+    loop->calls++;
+    if ( loop->calls % -loop->stallEvery == 0 ) {
+      // What still waits to be played gets later now, after its time was given,
+      // and a virtual cable also moves what it has not yet passed on.
+      if ( loop->sent > 0 && loop->frame - loop->sentFrame < 0.1 * loop->rate ) loop->sent--;
+      const int stalls[3] = { 45, 25, 20 };
+      sleepMs( stalls[( loop->calls / -loop->stallEvery - 1 ) % 3] );
+    }
+    // Before there are many values, and without an input before there is any.
+    else if ( loop->calls == 20 || ( loop->calls == 7 && loop->player != loop->recorder ) ) sleepMs( 45 );
   }
   return 0;
 }
@@ -388,7 +471,7 @@ static int hear( void *, void *input, unsigned int frames, double, RtAudioStream
   }
   loop->recorded += frames;
   // Longer than the buffer of the device.
-  if ( loop->stallEvery && ++loop->calls % loop->stallEvery == 0 ) sleepMs( 35 );
+  if ( loop->stallEvery > 0 && ++loop->calls % loop->stallEvery == 0 ) sleepMs( 35 );
   return 0;
 }
 
@@ -409,9 +492,19 @@ static void testLoop( const std::string &outputUid, const std::string &inputUid,
   std::cout << "the same sound at both ends, " << ( duplex ? "duplex, " : "" ) << rate << " Hz" << ( stallEvery ? ", callbacks that take too long" : "" ) << std::endl;
   bool open = openStream( player, outputUid, duplex ? inputUid : "-", rate, duplex ? playAndHear : play, loop, frames );
   loop->rate = rate;
+  if ( rate > 48000 ) loop->interval *= 2;
   RtAudio recorder( api );
   loop->recorder = duplex ? &player : &recorder;
   unsigned int sameRate = rate;
+  if ( open && stallEvery < 0 ) {
+    // The next start must not use what was measured in this one.
+    CHECK( player.startStream() == RTAUDIO_NO_ERROR );
+    sleepMs( 900 );
+    CHECK( player.stopStream() == RTAUDIO_NO_ERROR );
+    loop->frame = loop->recorded = loop->sentFrame = 0;
+    loop->sent = loop->heard = loop->calls = 0;
+    loop->last = 0;
+  }
   if ( open && CHECK( player.startStream() == RTAUDIO_NO_ERROR ) && ( duplex || ( openStream( recorder, "-", inputUid, sameRate, hear, loop, frames ) &&
        CHECK( recorder.startStream() == RTAUDIO_NO_ERROR ) ) ) ) {
     sleepMs( 10000 );
@@ -421,6 +514,10 @@ static void testLoop( const std::string &outputUid, const std::string &inputUid,
     if ( !duplex ) recorder.closeStream();
     player.closeStream();
     std::vector<double> late;
+    // After a long underrun WASAPI starts again, and a virtual cable has another
+    // delay after each start. So compare the sounds of one start.
+    double spread = 0, least = 0, most = 0;
+    int skipped = 0, before = -1, part = -1;
     std::ostringstream order; // for a failure: which of the three has changed
     for ( int i=0; i<loop->heard; i++ ) {
       double best = 1e18;
@@ -433,8 +530,21 @@ static void testLoop( const std::string &outputUid, const std::string &inputUid,
         }
       }
       if ( loop->heardTime[i] <= loop->sentTime[0] + 2000000000ull ) continue;
+      // Its callback had no time, and this is the sound before or after it.
+      if ( std::fabs( best ) / 1e9 > 0.5 * loop->interval / rate ) {
+        skipped++;
+        continue;
+      }
+      // A gap can cut a sound in two, and only its beginning has the time.
+      if ( sound == before ) continue;
+      before = sound;
       late.push_back( best / 1e6 + early );
-      const double played = (double) ( loop->sentTime[sound] - loop->sentTime[0] ) / 1e6, sent = 1e3 * sound * INTERVAL / rate;
+      if ( loop->part[sound] != part ) least = most = late.back();
+      part = loop->part[sound];
+      least = std::min( least, late.back() );
+      most = std::max( most, late.back() );
+      spread = std::max( spread, most - least );
+      const double played = (double) ( loop->sentTime[sound] - loop->sentTime[0] ) / 1e6, sent = 1e3 * sound * loop->interval / rate;
       const double heard = (double) ( loop->heardTime[i] - loop->sentTime[0] ) / 1e6;
       order << "  " << late.back() << " = heard " << heard - 1e3 * loop->heardFrame[i] / rate << " + " << 1e3 * loop->heardFrame[i] / rate - sent
             << " - played " << played - sent << std::endl;
@@ -449,9 +559,12 @@ static void testLoop( const std::string &outputUid, const std::string &inputUid,
     if ( CHECK( late.size() > 10 ) ) {
       std::sort( late.begin(), late.end() );
       std::cout << "  " << late.size() << " sounds; heard after they were played: " << late.front() << " to " << late.back()
-                << " ms, in the middle " << late[late.size()/2] << std::endl;
+                << " ms, in the middle " << late[late.size()/2] << "; " << skipped << " without a time; apart in one start by up to " << spread << " ms" << std::endl;
+      // One for each callback that took too long, and for two underruns of a
+      // busy test machine.
+      CHECK( skipped <= 2 + ( stallEvery < 0 ? loop->calls / -stallEvery : 0 ) );
       CHECK( std::fabs( late.front() ) <= limitMs && std::fabs( late.back() ) <= limitMs );
-      if ( !CHECK( late.back() - late.front() <= spreadMs ) )
+      if ( !CHECK( spread <= spreadMs ) )
         std::cout << "  ms; by the line of the input, the frames between and the line of the output:" << std::endl << order.str();
     }
   }
@@ -504,13 +617,19 @@ int main( int argc, char *argv[] )
     if ( api != RtAudio::UNIX_JACK && api != RtAudio::LINUX_ALSA )
       for ( unsigned int rate : { 44100, 32000 } ) testLoop( output, input, rate, limit, spread, false );
     // Here the packets of WASAPI often end in the middle of a buffer.
-    if ( api == RtAudio::WINDOWS_WASAPI ) testLoop( output, input, 32000, limit, spread, false, 0, 441 );
+    if ( api == RtAudio::WINDOWS_WASAPI ) {
+      testLoop( output, input, 96000, limit, spread, false, 0, 100 );
+      testLoop( output, input, 0, limit, spread, false, -300 );
+      testLoop( output, input, 0, limit, spread, true, -300 );
+    }
   }
   else {
     if ( output != "-" ) testTimes( output, "-" );
     if ( output != "-" && api == RtAudio::LINUX_PULSE ) testRestart( output );
     if ( input != "-" ) testTimes( "-", input );
     if ( output != "-" && input != "-" ) testTimes( output, input );
+    if ( api == RtAudio::LINUX_ALSA && output != "-" ) testStalls( output, "-" );
+    if ( api == RtAudio::LINUX_ALSA && output != "-" && input != "-" ) testStalls( output, input );
   }
   std::cout << ( failures ? "FAILED" : "passed" ) << std::endl;
   return failures ? 1 : 0;
