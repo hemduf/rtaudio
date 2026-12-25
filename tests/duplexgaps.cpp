@@ -123,7 +123,9 @@ int main( int argc, char *argv[] )
     const bool runs = test.callbacks * (double) frames / test.rate > 0.8 * length - 0.5;
     if ( !runs ) std::cout << "  too few callbacks" << std::endl;
     // The way stays the same. It can have parts that the system does not report.
-    const bool way = test.stall || ( test.most - test.least <= 3 && latency > 0 && latency <= test.most + 3 );
+    // With ALSA, RtAudio itself makes two buffers of it.
+    const double longest = api == RtAudio::LINUX_ALSA ? 2e3 * frames / test.rate + 3 : 1e9;
+    const bool way = test.stall || ( test.most - test.least <= 3 && test.most <= longest && latency > 0 && latency <= test.most + 3 );
     if ( !test.gaps.empty() || test.times * 2 < test.callbacks || !runs || !way ) failures++;
   }
   std::cout << gaps << " gaps in " << streams * length / 3600 << " hours; " << failures << " of " << streams << " streams failed" << std::endl;

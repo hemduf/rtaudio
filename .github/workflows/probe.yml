@@ -1,0 +1,23 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+jobs:
+  alsa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { v: [new, base] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -yq libasound2-dev alsa-utils linux-modules-extra-$(uname -r) >/dev/null 2>&1; sudo modprobe snd-aloop; sudo chmod a+rw /dev/snd/*; cat /proc/asound/cards; aplay -l
+        [ ${{matrix.v}} = base ] && cp base/RtAudio.cpp RtAudio.cpp
+        cmake -B b -DRTAUDIO_API_ALSA=ON -DRTAUDIO_API_PULSE=OFF -DRTAUDIO_API_JACK=OFF -DRTAUDIO_API_OSS=OFF -DRTAUDIO_BUILD_TESTING=ON > /dev/null; cmake --build b -j4 2>&1 | grep -E "error|warning|Error"
+        cd b/tests; ./audioprobe | grep -iE "uid|ID =|name" | head -20
+        r() { echo "== $*"; timeout 230 "$@" 2>&1 | tail -40; echo "exit ${PIPESTATUS[0]}"; }
+        r ./duplexgaps alsa 4 3 256
+        r ./duplexgaps alsa 4 1 1024
+        r ./duplexgaps alsa 10 2 256 9
+        r ./streamstops alsa 5
+        r ./alsalost
+        r ./streamtimes alsa hw:0,0 hw:0,0
+        r ./streamtimes alsa hw:0,0 hw:0,1 3
+        exit 0
