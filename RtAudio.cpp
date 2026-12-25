@@ -1411,12 +1411,13 @@ struct CoreBlocks {
   double ticks;                  // of the host clock for one frame
   UInt32 cycle;                  // frames of the last cycle of the device
   UInt32 first[2];               // stream of the device
+  UInt32 fill[2];                // output: frames still to be played, input: frames that wait
+  UInt32 single[2];              // channels if one stream is used, or 0. A cycle that fits needs only the members up to here
   std::vector<UInt32> channels[2];              // of each stream that is used
   std::vector< std::vector<Float32> > data[2];  // one block for each of them
   std::vector<char> list[2];                    // the AudioBufferList of the block
-  UInt32 fill[2];                // output: frames still to be played, input: frames that wait
 
-  CoreBlocks() : frames( 0 ), ticks( 0 ), cycle( 0 ) { first[0] = first[1] = fill[0] = fill[1] = 0; }
+  CoreBlocks() : frames( 0 ), ticks( 0 ), cycle( 0 ) { first[0] = first[1] = fill[0] = fill[1] = single[0] = single[1] = 0; }
 
   // Throws std::bad_alloc.
   void setup( int side, UInt32 firstStream, const std::vector<UInt32> &streamChannels, UInt32 blockFrames, double sampleRate )
@@ -1426,6 +1427,7 @@ struct CoreBlocks {
     first[side] = firstStream;
     channels[side] = streamChannels;
     const size_t count = streamChannels.size();
+    single[side] = count == 1 ? streamChannels[0] : 0;
     data[side].resize( count );
     list[side].assign( sizeof( AudioBufferList ) + ( firstStream + count ) * sizeof( AudioBuffer ), 0 );
     buffers( side )->mNumberBuffers = (UInt32) ( firstStream + count );
@@ -1462,6 +1464,7 @@ struct CoreBlocks {
   bool fits( const AudioBufferList *device, int side ) const
   {
     if ( fill[side] ) return false;
+    if ( single[side] ) return available( device, side, 0 ) == frames && device->mBuffers[first[side]].mNumberChannels == single[side];
     for ( size_t i=0; i<channels[side].size(); i++ ) {
       if ( available( device, side, i ) != frames || device->mBuffers[first[side]+i].mNumberChannels != channels[side][i] ) return false;
     }
@@ -2975,7 +2978,7 @@ void RtApiCore :: cycleEvent( AudioDeviceID deviceId,
   const bool hasOutput = stream_.mode == OUTPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[0] );
   const bool hasInput = stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[1] );
   if ( ( !hasOutput || handle->blocks.fits( outBufferList, 0 ) ) && ( !hasInput || handle->blocks.fits( inBufferList, 1 ) ) ) {
-    if ( hasInput != hasOutput ) handle->queued.cycle[hasInput] = stream_.bufferSize;
+    if ( stream_.mode == DUPLEX && hasInput != hasOutput ) handle->queued.cycle[hasInput] = stream_.bufferSize;
     callbackEvent( deviceId, inBufferList, inputTime, outBufferList, outputTime );
     return;
   }
