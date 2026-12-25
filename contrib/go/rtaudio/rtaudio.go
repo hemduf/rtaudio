@@ -9,7 +9,7 @@ package rtaudio
 #cgo linux LDFLAGS: -lm -lasound -pthread
 
 #cgo linux,pulseaudio CXXFLAGS: -D__LINUX_PULSE__
-#cgo linux,pulseaudio LDFLAGS: -lpulse -lpulse-simple
+#cgo linux,pulseaudio LDFLAGS: -lpulse
 
 #cgo jack CXXFLAGS: -D__UNIX_JACK__
 #cgo jack LDFLAGS: -ljack

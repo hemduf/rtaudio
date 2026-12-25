@@ -81,13 +81,16 @@ jobs:
     - name: Memory of the streams (PulseAudio)
       if: matrix.api == 'pulse'
       run: |
-        for t in devicelost streamstops; do g++ -std=c++11 -g -O1 -fsanitize=address -D__LINUX_PULSE__ -I. tests/$t.cpp RtAudio.cpp -o $t-asan -lpulse-simple -lpulse -lpthread; done
+        for t in devicelost streamstops; do g++ -std=c++11 -g -O1 -fsanitize=address -D__LINUX_PULSE__ -I. tests/$t.cpp RtAudio.cpp -o $t-asan -lpulse -lpthread; done
         timeout 200 tests/pulselost.sh $PWD/devicelost-asan $PWD/streamstops-asan
     - name: Lost device and stops (PipeWire)
       if: matrix.api == 'pipe'
       run: timeout 150 dbus-run-session -- tests/pipelost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
     - name: Meson
       run: meson bld-meson --prefix=$PWD/bld-meson/inst -Ddocs=true -Dalsa=disabled -Djack=disabled -Dpulse=disabled -Doss=false -Dpipe=disabled -D${{matrix.mesonapi}} && cd bld-meson && ninja -j1 -v install && find inst
+    - name: Time stamps
+      if: matrix.api != 'alsa'
+      run: timeout 240 ${{matrix.api == 'pipe' && 'dbus-run-session --' || ''}} tests/streamtimes.sh ${{matrix.api}} bld-cmake/tests/streamtimes
 
   MacOS:
     runs-on: macOS-latest

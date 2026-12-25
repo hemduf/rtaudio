@@ -305,15 +305,73 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   /*!
     Each value is in nanoseconds and comes from the system. If the system
     or the API gives none, its "has" member is false and the value is 0.
-    With CoreAudio the clock is the host clock of the system, the one of
-    mach_absolute_time() and CLOCK_UPTIME_RAW. The other APIs give no
-    values yet.
+    That is usual in the first callbacks after a start, and after an
+    underrun.
+
+    The clock is that of std::chrono::steady_clock, so that
+    time_since_epoch() in nanoseconds can be compared with it, except with
+    CoreAudio:
+
+    - CoreAudio: AudioTimeStamp::mHostTime, which the system gives to the
+      callback. The clock is mach_absolute_time() or CLOCK_UPTIME_RAW. It
+      stands still while the computer sleeps, and steady_clock does not.
+    - WASAPI: IAudioClock::GetPosition() for the output and
+      IAudioCaptureClient::GetBuffer() for the input. A conversion of the
+      sample rate by RtAudio is included. After an underrun this clock is
+      wrong, because it counts a part of the silence, and the time is absent
+      until the output has started again. RtAudio does that during the
+      silence, only if getStreamTimestamps() was called before it, so call
+      it from the first callback on. The silence gets longer by about a
+      period of the device. If the silence is over too soon, or RtAudio
+      cannot tell if there was any, the time is absent until the next
+      underrun or start. It is always absent if the buffer of the device is
+      not longer than two periods. A virtual cable can have a delay that it
+      does not report.
+    - ALSA: snd_pcm_status(), with the time at which the pointer of the
+      device was read last, and the frames between it and the application.
+    - JACK: jack_get_cycle_times() and the latency of the ports, which
+      depends on what they are connected to. If JACK uses another clock,
+      the difference is measured in each callback, to about 1 us.
+    - PulseAudio: pa_stream_get_timing_info(). The library asks the server
+      from time to time, at least every 1.5 s, and the frames between
+      follow from the sample rate. The server gives the time of day, which
+      is converted. The values jump if the time of day is set, until the
+      server is asked again.
+    - PipeWire: pw_stream_get_time_n(), with the clock of the graph.
+    - DirectSound, ASIO, OSS and Web Audio give no values.
+
+    Frame i of a buffer has the time of the buffer plus i / rate. One value
+    alone is not exact to a frame with every API, because the drivers and
+    servers read the clock of the device at moments of their own. Examples
+    from test machines, not limits, as the distance from the best line
+    through 400 callbacks: CoreAudio 0.02 ms, JACK 0.1 ms, PulseAudio
+    0.3 ms, ALSA 1.2 ms, WASAPI 0.8 ms. PipeWire computes its values, so
+    they show none. The same sound at the output and the input of two
+    streams differed by up to 2 ms with WASAPI and PulseAudio.
+
+    To place an event on an exact frame, count the frames of the callbacks
+    and fit a line, time against frame, through the values of many
+    callbacks. An event at the time t belongs to the frame at which the
+    line has the value t. Note that:
+
+    - The values of the first second after a start can still move. Leave
+      them out as soon as there are later ones.
+    - The slope is not exactly 1 / sampleRate. The clock of a device is
+      often some 10 ppm off, and 100 ppm are 1 ms after 10 seconds.
+    - The count has a gap where the system has lost or added sound, and
+      few APIs report that in the status of the callback. So compare each
+      value with the line. Begin a new line after an absent value, a status
+      that is not 0, or another start, and when several values in a row are
+      much further from the line than the ones before, all to one side.
+    - An average removes only what changes. A latency that the system does
+      not know, as that of a converter or a virtual cable, stays, and so
+      does sound that is lost outside of what the system counts.
   */
   struct StreamTimestamps {
     bool hasOutputTime{false};        /*!< true if outputTime is valid. */
-    unsigned long long outputTime{0}; /*!< When the device takes the first frame of the output buffer. The latency of the device itself comes after that. */
+    unsigned long long outputTime{0}; /*!< When the first frame of the output buffer is played. With CoreAudio the latency of the device itself comes after that; the others include what the system knows of it. */
     bool hasInputTime{false};         /*!< true if inputTime is valid. */
-    unsigned long long inputTime{0};  /*!< When the device delivered the first frame of the input buffer. The latency of the device itself came before that. */
+    unsigned long long inputTime{0};  /*!< When the first frame of the input buffer was recorded. With CoreAudio the latency of the device itself came before that; the others include what the system knows of it. */
   };
 
   //! The public device information structure for returning queried values.
@@ -685,8 +743,10 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   //! Returns the times of the buffers of the current callback.
   /*!
     To be called from within the callback function, on its thread.  All
-    values are absent if it is called from elsewhere.  The function does
-    not lock, wait or allocate.
+    values are absent if it is called from elsewhere.  The system is only
+    asked in the first call of each callback.  The function does not wait
+    or allocate.  With PulseAudio it takes the lock of the library for a
+    moment.
   */
   RtAudio::StreamTimestamps getStreamTimestamps( void ) const;
 
@@ -883,6 +943,7 @@ protected:
   struct StreamGuard;
   class StreamLock;
   class CallbackScope;
+  class TimesScope;
 
   static const unsigned int MAX_SAMPLE_RATES;
   static const unsigned int SAMPLE_RATES[];

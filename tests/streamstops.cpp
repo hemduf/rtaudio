@@ -68,9 +68,10 @@ template <typename Condition> static bool waitFor( Condition condition, int ms =
 struct Events {
   std::atomic<int> callbacks, inside, errors, result, sleepUs;
   std::atomic<int> call;            // 1, 2 or 3: the callback calls stopStream(), abortStream() or closeStream()
+  std::atomic<bool> closed;         // by the callback
   RtAudio *audio;
   std::string text;
-  Events() : callbacks( 0 ), inside( 0 ), errors( 0 ), result( 0 ), sleepUs( 0 ), call( 0 ), audio( NULL ) {}
+  Events() : callbacks( 0 ), inside( 0 ), errors( 0 ), result( 0 ), sleepUs( 0 ), call( 0 ), closed( false ), audio( NULL ) {}
 
   RtAudioErrorCallback report()
   {
@@ -88,11 +89,16 @@ static int silence( void *output, void *, unsigned int frames, double, RtAudioSt
   events->inside++;
   if ( events->sleepUs ) std::this_thread::sleep_for( std::chrono::microseconds( events->sleepUs ) );
   if ( output ) memset( output, 0, frames * 2 * sizeof( float ) );
+  events->audio->getStreamTimestamps();
   events->callbacks++;
   const int result = events->result, call = events->call.exchange( 0 );
   if ( call == 1 ) events->audio->stopStream();
   if ( call == 2 ) events->audio->abortStream();
-  if ( call == 3 ) events->audio->closeStream();
+  if ( call == 3 ) {
+    events->audio->closeStream();
+    events->audio->getStreamTimestamps(); // perhaps there is no stream now
+    events->closed = true;
+  }
   events->inside--;
   return result;
 }
@@ -112,6 +118,7 @@ static unsigned int find( RtAudio &audio, const std::string &uid, bool input )
 
 static RtAudioErrorType open( RtAudio &audio, Events &events, unsigned int frames = 256, bool interleaved = true )
 {
+  events.audio = &audio;
   RtAudio::StreamParameters output;
   output.deviceId = find( audio, outputUid, false );
   output.nChannels = 2;
@@ -195,7 +202,7 @@ static void testStopsInside()
 // Where the callback cannot close its stream, that stream goes on.
 static void testCloseInside()
 {
-  if ( api != RtAudio::UNIX_JACK && api != RtAudio::WINDOWS_WASAPI && api != RtAudio::LINUX_PIPE ) return;
+  if ( api != RtAudio::UNIX_JACK && api != RtAudio::WINDOWS_WASAPI && api != RtAudio::LINUX_PIPE && api != RtAudio::MACOSX_CORE ) return;
   std::cout << "closeStream() inside of the callback" << std::endl;
   Events events;
   RtAudio audio( api, events.report() );
@@ -203,11 +210,13 @@ static void testCloseInside()
   if ( !CHECK( open( audio, events ) == RTAUDIO_NO_ERROR ) ) return;
   CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
   events.call = 3;
-  CHECK( waitFor( [&] { return events.call == 0; } ) );
-  const int callbacks = events.callbacks;
-  CHECK( waitFor( [&] { return events.callbacks > callbacks + 4; } ) );
-  CHECK( audio.isStreamRunning() );
-  audio.closeStream();
+  CHECK( waitFor( [&] { return events.closed.load(); } ) );
+  if ( api != RtAudio::MACOSX_CORE ) {
+    const int callbacks = events.callbacks;
+    CHECK( waitFor( [&] { return events.callbacks > callbacks + 4; } ) );
+    CHECK( audio.isStreamRunning() );
+  }
+  if ( api != RtAudio::MACOSX_CORE ) audio.closeStream();
   CHECK( !audio.isStreamOpen() );
   CHECK( events.errors == 0 );
 }

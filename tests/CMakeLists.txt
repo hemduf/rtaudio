@@ -105,6 +105,9 @@ target_link_libraries(devicelost ${LIBRTAUDIO} ${LINKLIBS})
 add_executable(streamstops streamstops.cpp)
 target_link_libraries(streamstops ${LIBRTAUDIO} ${LINKLIBS})
 
+add_executable(streamtimes streamtimes.cpp)
+target_link_libraries(streamtimes ${LIBRTAUDIO} ${LINKLIBS} ${CMAKE_DL_LIBS})
+
 add_test(NAME apinames COMMAND apinames)
 
 if (RTAUDIO_API_ALSA)
@@ -118,7 +121,8 @@ if (RTAUDIO_API_CORE)
     target_link_libraries(coredevice ${LIBRTAUDIO} ${LINKLIBS})
     add_test(NAME coredevice COMMAND coredevice)
     add_test(NAME streamstops COMMAND streamstops core)
-    set_tests_properties(coredevice streamstops PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    add_test(NAME streamtimes COMMAND streamtimes core)
+    set_tests_properties(coredevice streamstops streamtimes PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
     # Has the source of the library in it, for a class that is not in the interface.
     add_executable(coreblocks coreblocks.cpp)

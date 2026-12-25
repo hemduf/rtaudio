@@ -154,7 +154,10 @@ struct RtApi::StreamGuard {
   unsigned long finished;           // number of the stream whose callback asked for the end, or 0
   bool quit;
 
-  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false )
+  enum { NONE, UNREAD, READ } timesState; // the times below, only for the thread of the callback
+  RtAudio::StreamTimestamps times;        // of the buffers of the callback that runs now
+
+  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false ), timesState( NONE )
   {
     callbackThread[0] = std::thread::id();
     callbackThread[1] = std::thread::id();
@@ -164,6 +167,19 @@ struct RtApi::StreamGuard {
   {
     const std::thread::id self = std::this_thread::get_id();
     return callbackThread[0] == self || callbackThread[1] == self;
+  }
+
+  // The function gets the times from the system. That is done once in each
+  // callback, and only if the application asks for them.
+  template<typename Function> RtAudio::StreamTimestamps readTimes( Function read )
+  {
+    if ( !inCallback() || timesState == NONE ) return RtAudio::StreamTimestamps();
+    if ( timesState == UNREAD ) {
+      times = RtAudio::StreamTimestamps();
+      read( times );
+      timesState = READ;
+    }
+    return times;
   }
 
   void request( unsigned long &what, unsigned long number )
@@ -202,6 +218,34 @@ private:
   CallbackScope &operator=( const CallbackScope & );
   std::atomic<std::thread::id> &thread_;
 };
+
+// Exists while the callback of the user runs.
+class RtApi::TimesScope {
+public:
+  explicit TimesScope( StreamGuard &guard ) : guard_( guard ) { guard_.timesState = StreamGuard::UNREAD; }
+  ~TimesScope() { guard_.timesState = StreamGuard::NONE; }
+
+private:
+  TimesScope( const TimesScope & );
+  TimesScope &operator=( const TimesScope & );
+  StreamGuard &guard_;
+};
+
+#if defined(__UNIX_JACK__) || defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
+static unsigned long long steadyNanoseconds()
+{
+  return (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>( std::chrono::steady_clock::now().time_since_epoch() ).count();
+}
+#endif
+
+#if defined(__UNIX_JACK__) || defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__) || defined(__LINUX_PIPE__) || defined(__WINDOWS_WASAPI__)
+// The system gives the first value, in nanoseconds, and zero if it has none.
+static void setTime( bool &has, unsigned long long &time, unsigned long long system, double offset )
+{
+  has = system != 0;
+  time = has ? system + (unsigned long long) std::llround( offset ) : 0;
+}
+#endif
 
 // *************************************************** //
 //
@@ -276,6 +320,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
   // This function is intended for internal use only.  It must be
   // public because it is called by the internal callback handler,
@@ -386,6 +431,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
 private:
   bool coInitialized_;
@@ -419,6 +465,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
   // This function is intended for internal use only.  It must be
   // public because it is called by the internal callback handler,
@@ -454,6 +501,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
   // This function is intended for internal use only.  It must be
   // public because it is called by the internal callback handler,
@@ -544,6 +592,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
 private:
   static void inputStateChanged( void *data, pw_stream_state old,
@@ -615,6 +664,7 @@ private:
 
   Staging staging[2];
   size_t inputFrames = 0;
+  pw_time inputTime = {}; // of these frames
 
   // cycles of silence to play before the stream stops, so that the last buffer
   // of the callback is heard; -1 if the callback did not ask for the end.
@@ -2978,6 +3028,7 @@ RtAudio::StreamTimestamps RtApiCore :: getStreamTimestamps( void ) const
   if ( !guard_->inCallback() ) return times;
 
   const CoreHandle *handle = (const CoreHandle *) stream_.apiHandle;
+  if ( !handle ) return times; // closed by this callback
   if ( UInt64 time = handle->hostTime[0] ) {
     times.hasOutputTime = true;
     times.outputTime = AudioConvertHostTimeToNanos( time );
@@ -3418,6 +3469,7 @@ struct JackHandle {
   jack_client_t *client;
   jack_port_t **ports[2];
   std::string deviceName[2];
+  jack_time_t inputTime;     // of the cycle whose input the user buffer has, or 0; only for the process thread
   std::atomic<bool> xrun[2]; // set by the JACK xrun callback, read and cleared by callbackEvent()
   pthread_cond_t condition;
   std::atomic<int> drainCounter; // Tracks callback counts when draining; shared with the JACK process thread
@@ -3433,7 +3485,7 @@ struct JackHandle {
   pthread_mutex_t *mutex; // stream_.mutex
 
   JackHandle()
-    :client(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), notices(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
+    :client(0), inputTime(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), notices(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
 };
 
 std::string escapeJackPortRegex(std::string &str)
@@ -4034,6 +4086,7 @@ RtAudioErrorType RtApiJack :: startStream( void )
   // never sees these being written concurrently.
   handle->drainCounter = 0;
   handle->internalDrain = false;
+  handle->inputTime = 0;
   handle->closing = false;
   MUTEX_LOCK( &stream_.mutex );
   handle->drained = false;
@@ -4220,6 +4273,39 @@ bool RtApiJack :: callbackEvent( unsigned long nframes )
   return result;
 }
 
+// The time at which this cycle began, in microseconds, or zero.
+static jack_time_t jackCycle( jack_client_t *client )
+{
+  jack_nframes_t frame;
+  jack_time_t begin, end;
+  float period;
+  return jack_get_cycle_times( client, &frame, &begin, &end, &period ) == 0 ? begin : 0;
+}
+
+RtAudio::StreamTimestamps RtApiJack :: getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
+    const JackHandle *handle = (const JackHandle *) stream_.apiHandle;
+    // On most systems the clock of JACK is the steady clock, in microseconds.
+    // JACK can be built with another one, so compare the two now.
+    const unsigned long long before = steadyNanoseconds(), jack = jack_get_time() * 1000ull, after = steadyNanoseconds();
+    const bool same = jack + 1000 > before && jack <= after;
+    const double offset = same ? 0 : (double) (long long) ( before - jack ) + 0.5 * (double) ( after - before );
+
+    jack_latency_range_t latency;
+    if ( stream_.mode != INPUT ) {
+      jack_port_get_latency_range( handle->ports[0][0], JackPlaybackLatency, &latency );
+      setTime( times.hasOutputTime, times.outputTime, jackCycle( handle->client ) * 1000ull,
+               offset + latency.max * 1e9 / stream_.sampleRate );
+    }
+    if ( stream_.mode != OUTPUT ) {
+      jack_port_get_latency_range( handle->ports[1][0], JackCaptureLatency, &latency );
+      setTime( times.hasInputTime, times.inputTime, handle->inputTime * 1000ull,
+               offset - latency.max * 1e9 / stream_.sampleRate );
+    }
+  } );
+}
+
 // "written" becomes true when the output ports have got their samples.
 bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
 {
@@ -4264,8 +4350,12 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
       status |= RTAUDIO_INPUT_OVERFLOW;
       handle->xrun[1] = false;
     }
-    int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
-                                  stream_.bufferSize, streamTime, status, info->userData );
+    int cbReturnValue;
+    {
+      TimesScope times( *guard_ );
+      cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
+                                stream_.bufferSize, streamTime, status, info->userData );
+    }
     if ( cbReturnValue == 2 ) {
       // If an external stopStream() started a drain meanwhile, it is
       // waiting; we are aborting, so wake it now.
@@ -4333,6 +4423,7 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
         memcpy( &stream_.userBuffer[1][i*bufferBytes], jackbuffer, bufferBytes );
       }
     }
+    handle->inputTime = jackCycle( handle->client ); // the next callback gets this input
   }
 
  unlock:
@@ -5722,6 +5813,8 @@ public:
     MFShutdown();
   }
 
+  // The resampler takes no new input before it has given all of its output,
+  // so call Pull() before, if maxOutSampleCount can be less than that.
   void Convert( char* outBuffer, const char* inBuffer, unsigned int inSampleCount, unsigned int& outSampleCount, int maxOutSampleCount = -1 )
   {
     unsigned int inputBufferSize = _bytesPerSample * _channelCount * inSampleCount;
@@ -5765,6 +5858,14 @@ public:
 
     _transform->ProcessInput( 0, rInSample.Get(), 0 );
 
+    outSampleCount = Pull( outBuffer, outputBufferSize );
+  }
+
+  // Gets what is converted already, at most this number of bytes, and returns the frames.
+  unsigned int Pull( char* outBuffer, unsigned int outputBufferSize )
+  {
+    if ( _sampleRatio == 1 ) return 0;
+
     // 7. Perform sample rate conversion
 
     ComPtr<IMFMediaBuffer> rOutBuffer = NULL;
@@ -5788,9 +5889,8 @@ public:
 
     if ( _transform->ProcessOutput( 0, 1, &rOutDataBuffer, &rStatus ) == MF_E_TRANSFORM_NEED_MORE_INPUT )
     {
-      outSampleCount = 0;
       SAFE_RELEASE( rOutDataBuffer.pSample );
-      return;
+      return 0;
     }
 
     // 7.3 Write output data to outBuffer
@@ -5802,8 +5902,8 @@ public:
     memcpy( outBuffer, rOutByteBuffer, rBytes );
     rOutBuffer->Unlock();
 
-    outSampleCount = rBytes / _bytesPerSample / _channelCount;
     SAFE_RELEASE( rOutDataBuffer.pSample );
+    return rBytes / _bytesPerSample / _channelCount;
   }
 
 private:
@@ -5824,6 +5924,162 @@ private:
 
 //-----------------------------------------------------------------------------
 
+// Says when an output plays its next frame. The clock of the output knows it as
+// long as its buffer never ran empty. When WASAPI had not enough frames, it has
+// played silence, and nobody knows how much of that its clock counts. Then
+// there is no time until the client starts again.
+class WasapiOutputClock
+{
+public:
+  // WASAPI takes so many frames at once. With 0 it is the default of the device.
+  void open( IAudioClient *client, unsigned int rate, unsigned int period )
+  {
+    client_ = client;
+    clock_.Reset();
+    // Without it, there are no time stamps.
+    client->GetService( __uuidof( IAudioClock ), ( void** ) &clock_ );
+    if ( clock_ && ( clock_->GetFrequency( &frequency_ ) != S_OK || frequency_ == 0 ) ) clock_.Reset();
+    LARGE_INTEGER counts;
+    QueryPerformanceFrequency( &counts );
+    countsPerSecond_ = ( double ) counts.QuadPart;
+    rate_ = rate;
+    period_ = period;
+    REFERENCE_TIME length = 0;
+    if ( period_ == 0 && client->GetDevicePeriod( &length, NULL ) == S_OK )
+      period_ = ( unsigned int ) ( ( length * rate + 5000000 ) / 10000000 );
+    // The buffer is a little longer than two periods. If it is not, it runs
+    // empty in normal use, and that does not show if there was silence.
+    UINT32 size = 0;
+    if ( client->GetBufferSize( &size ) != S_OK || size <= 2 * period_ ) clock_.Reset();
+  }
+
+  // Starts the client from the beginning. Its buffer must be empty.
+  HRESULT restart( HANDLE event, bool wait )
+  {
+    HRESULT hr = client_->Stop();
+    if ( SUCCEEDED( hr ) ) hr = client_->Reset();
+    ResetEvent( event );
+    if ( SUCCEEDED( hr ) ) hr = client_->Start();
+    if ( SUCCEEDED( hr ) ) begin( event, wait );
+    return hr;
+  }
+
+  // If the first buffer comes before the first period, WASAPI can take all of
+  // it at once, and silence follows its last part. So wait for the period. A
+  // duplex stream has to wait for its input anyway.
+  void begin( HANDLE event, bool wait )
+  {
+    if ( wait ) WaitForSingleObject( event, 100 );
+    released_ = 0;
+    padding_ = phase_ = 0;
+    checkTime_ = now();
+    emptyTime_ = silenceTime_ = 0;
+    gap_ = silent_ = ranEmpty_ = false;
+  }
+
+  // Gives the frames that WASAPI has not yet taken. Call this in each cycle.
+  HRESULT check( UINT32 &padding )
+  {
+    // Windows can stop this thread at any place, so take the time that is on
+    // the safe side: this one for what comes later, the other one for a gap.
+    const double before = now();
+    HRESULT hr = client_->GetCurrentPadding( &padding );
+    if ( FAILED( hr ) ) return hr;
+    const double time = now();
+    checkTime_ = before;
+    padding_ = padding;
+    if ( padding > 0 ) silent_ = false;
+    if ( released_ == 0 ) return hr;
+    // WASAPI takes whole periods. If it got less, it has filled the period with
+    // silence, and we see it here also if the buffer is full again.
+    const unsigned int phase = period_ ? ( unsigned int ) ( ( released_ - padding ) % period_ ) : 0;
+    const bool filled = phase != phase_;
+    phase_ = phase;
+    // Without that, there can be silence since the one time, and there surely
+    // is since the other one.
+    if ( filled || ( padding == 0 && time > emptyTime_ ) ) gap_ = true;
+    if ( padding == 0 && ( ( filled && !ranEmpty_ ) || before > silenceTime_ ) ) silent_ = true;
+    ranEmpty_ = false;
+    return hr;
+  }
+
+  // Call this after check(), when more frames are released.
+  void release( unsigned int frames )
+  {
+    const double time = now();
+    // The buffer may have run empty since check(). Then the next one sees a
+    // silence that is over.
+    ranEmpty_ = released_ > 0 && time > std::max( emptyTime_, checkTime_ + playTime( padding_ ) - margin() );
+    if ( ranEmpty_ ) gap_ = true;
+    released_ += frames;
+    emptyTime_ = checkTime_ + playTime( padding_ + frames ) - margin();
+    silenceTime_ = time + playTime( padding_ + frames + period_ ) + margin();
+    silent_ = false;
+  }
+
+  // True if there is no time until the client starts again, somebody has asked
+  // for it, and silence is surely being played now, so that a start makes no
+  // new gap.
+  bool lost() const { return clock_ && used_ && gap_ && silent_; }
+
+  // A time in nanoseconds, or zero, and the seconds from then until the next
+  // frame that is released is played.
+  unsigned long long time( double &seconds )
+  {
+    used_ = true;
+    if ( !clock_ ) return 0;
+    UINT64 value = 0, counter = 0;
+    // S_FALSE says that the position is not exact.
+    if ( clock_->GetPosition( &value, &counter ) != S_OK || value == 0 ) return 0;
+    // Afterwards, so that no gap before the position is missed.
+    UINT32 padding;
+    if ( check( padding ) != S_OK || gap_ ) return 0;
+    // The clock stands still before the first frame, and after the last one
+    // that it got. Nobody knows then when the next one is played.
+    const double position = ( double ) value / frequency_ * rate_;
+    if ( position >= released_ ) return 0;
+    seconds = ( released_ - position ) / rate_;
+    return counter * 100;
+  }
+
+private:
+  double now() const
+  {
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter( &counter );
+    return counter.QuadPart / countsPerSecond_;
+  }
+
+  // WASAPI takes so many frames in the next periods and fills the last one.
+  // A whole period of silence follows no sooner than after this time, and at
+  // most a period later.
+  double playTime( unsigned int frames ) const
+  {
+    return period_ ? ( ( frames + period_ - 1 ) / period_ ) * ( double ) period_ / rate_ : 0;
+  }
+
+  // For the error of its timer.
+  double margin() const { return std::min( 0.002, period_ / 4. / rate_ ); }
+
+  IAudioClient *client_ = NULL;
+  ComPtr<IAudioClock> clock_;
+  UINT64 frequency_ = 0;
+  double countsPerSecond_ = 1;
+  unsigned int rate_ = 1, period_ = 0;
+  unsigned long long released_ = 0; // frames given to WASAPI
+  unsigned int padding_ = 0;        // those that it had not yet taken
+  unsigned int phase_ = 0;          // of the frames that are taken, in a period
+  double checkTime_ = 0;            // when these were read, in seconds
+  double emptyTime_ = 0;            // the soonest time of a whole period of silence
+  double silenceTime_ = 0;          // the latest one
+  bool gap_ = false;                // there was silence after the first frame, or can have been
+  bool silent_ = false;             // silence is surely being played
+  bool ranEmpty_ = false;           // and maybe was before the last frames were released
+  bool used_ = false;               // somebody has asked for the time
+};
+
+//-----------------------------------------------------------------------------
+
 // A structure to hold various information related to the WASAPI implementation.
 struct WasapiHandle
 {
@@ -5834,13 +6090,37 @@ struct WasapiHandle
   HANDLE captureEvent;
   HANDLE renderEvent;
 
+  // For getStreamTimestamps(). Only the stream thread uses these.
+  // The clocks count the frames of the device since its stream was opened.
+  struct Anchor {
+    double frame;                // number of a frame of the input
+    unsigned long long time;     // when it was recorded, in nanoseconds, or 0
+  };
+  WasapiOutputClock outputClock;
+  double waiting;                // frames of the output that wait in our buffer, before those of the callback
+  unsigned int deviceRate[2];
+  Anchor anchor, beforeGap;      // of the last packet, and of the last one before the input had a gap
+  double gap;                    // number of the first frame after this gap
+  double inputFrame;             // number of the first frame that the callback gets
+
   WasapiHandle()
   : captureAudioClient( NULL ),
     renderAudioClient( NULL ),
     captureClient( NULL ),
     renderClient( NULL ),
     captureEvent( NULL ),
-    renderEvent( NULL ) {}
+    renderEvent( NULL ),
+    waiting( 0 )
+  {
+    deviceRate[0] = deviceRate[1] = 0;
+    resetInput();
+  }
+
+  void resetInput( void )
+  {
+    anchor.frame = beforeGap.frame = gap = inputFrame = 0;
+    anchor.time = beforeGap.time = 0;
+  }
 };
 
 //-----------------------------------------------------------------------------
@@ -6679,6 +6959,24 @@ DWORD WINAPI RtApiWasapi::runWasapiThread( void* wasapiPtr )
 
 //-----------------------------------------------------------------------------
 
+RtAudio::StreamTimestamps RtApiWasapi::getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
+    WasapiHandle *handle = ( WasapiHandle* ) stream_.apiHandle;
+    if ( stream_.mode != INPUT ) {
+      double seconds = 0;
+      const unsigned long long time = handle->outputClock.time( seconds );
+      setTime( times.hasOutputTime, times.outputTime, time, ( seconds + handle->waiting / handle->deviceRate[0] ) * 1e9 );
+    }
+    if ( stream_.mode != OUTPUT ) {
+      const WasapiHandle::Anchor &anchor = handle->inputFrame < handle->gap ? handle->beforeGap : handle->anchor;
+      setTime( times.hasInputTime, times.inputTime, anchor.time, ( handle->inputFrame - anchor.frame ) * 1e9 / handle->deviceRate[1] );
+    }
+  } );
+}
+
+//-----------------------------------------------------------------------------
+
 void RtApiWasapi::wasapiThread()
 {
   // as this is a new thread, we must CoInitialize it
@@ -6717,6 +7015,10 @@ void RtApiWasapi::wasapiThread()
   unsigned long long renderPushed = 0;   // frames of the callback given to renderBuffer
   unsigned long long renderReleased = 0; // frames of renderBuffer given to WASAPI
   unsigned long long renderEnd = 0;      // renderPushed after the last buffer of the callback
+  unsigned int capturedFrames = 0;       // frames of the next buffer of the callback so far
+  unsigned long long capturePushed = 0;  // frames of WASAPI given to captureBuffer
+  unsigned long long callbackFrames = 0; // frames that the callback has given or got
+  WasapiHandle* handle = ( WasapiHandle* ) stream_.apiHandle;
 
   // convBuffer is used to store converted buffers between WASAPI and the user
   char* convBuffer = NULL;
@@ -6831,6 +7133,8 @@ void RtApiWasapi::wasapiThread()
         goto Exit;
       }
     }
+    handle->resetInput();
+    handle->deviceRate[INPUT] = captureFormat->nSamplesPerSec;
 
     unsigned int inBufferSize = 0;
     hr = captureAudioClient->GetBufferSize( &inBufferSize );
@@ -6863,12 +7167,12 @@ void RtApiWasapi::wasapiThread()
     renderSrRatio = ( ( float ) renderFormat->nSamplesPerSec / stream_.sampleRate );
 
     if ( !renderClient ) {
+      UINT32 MinPeriodInFrames = 0;
       ComPtr<IAudioClient3> renderAudioClient3 = nullptr;
       renderAudioClient->QueryInterface( __uuidof( IAudioClient3 ), ( void** ) &renderAudioClient3 );
       if ( renderAudioClient3 )
       {
         UINT32 Ignore;
-        UINT32 MinPeriodInFrames;
         hr = renderAudioClient3->GetSharedModeEnginePeriod( renderFormat,
                                                             &Ignore,
                                                             &Ignore,
@@ -6936,7 +7240,23 @@ void RtApiWasapi::wasapiThread()
         errorText = "RtApiWasapi::wasapiThread: Unable to start render stream.";
         goto Exit;
       }
+
+      handle->outputClock.open( renderAudioClient.Get(), renderFormat->nSamplesPerSec, MinPeriodInFrames );
+      handle->outputClock.begin( renderEvent, !captureAudioClient );
     }
+    else {
+      // The client goes on while the stream is stopped, and mostly runs empty.
+      // Then its clock is wrong, but nothing is played, so it can start again.
+      UINT32 padding = 0;
+      if ( FAILED( handle->outputClock.check( padding ) ) || padding == 0 ) {
+        hr = handle->outputClock.restart( renderEvent, !captureAudioClient );
+        if ( FAILED( hr ) ) {
+          errorText = "RtApiWasapi::wasapiThread: Unable to restart render stream.";
+          goto Exit;
+        }
+      }
+    }
+    handle->deviceRate[OUTPUT] = renderFormat->nSamplesPerSec;
 
     unsigned int outBufferSize = 0;
     hr = renderAudioClient->GetBufferSize( &outBufferSize );
@@ -6994,37 +7314,37 @@ void RtApiWasapi::wasapiThread()
 
       if ( captureAudioClient )
       {
-        int samplesToPull = ( unsigned int ) floorf( stream_.bufferSize * captureSrRatio );
-
-        convBufferSize = 0;
-        while ( convBufferSize < stream_.bufferSize )
+        // What is converted already stays in deviceBuffer when captureBuffer
+        // has no more, and the next round goes on after it.
+        while ( capturedFrames < stream_.bufferSize )
         {
-          // Pull callback buffer from inputBuffer
-          callbackPulled = captureBuffer.pullBuffer( convBuffer,
-                                                     samplesToPull * stream_.nDeviceChannels[INPUT],
-                                                     stream_.deviceFormat[INPUT] );
+          const unsigned int frameBytes = stream_.nDeviceChannels[INPUT] * formatBytes( stream_.deviceFormat[INPUT] );
+          const unsigned int missing = stream_.bufferSize - capturedFrames;
+          char* place = stream_.deviceBuffer + capturedFrames * frameBytes;
 
-          if ( !callbackPulled )
+          // First what did not fit into the last buffer
+          unsigned int convSamples = captureResampler->Pull( place, missing * frameBytes );
+          if ( convSamples == 0 )
           {
-            break;
+            // Pull callback buffer from inputBuffer
+            const unsigned int samplesToPull = std::max( ( unsigned int ) floorf( missing * captureSrRatio ), 1u );
+            if ( !captureBuffer.pullBuffer( convBuffer,
+                                            samplesToPull * stream_.nDeviceChannels[INPUT],
+                                            stream_.deviceFormat[INPUT] ) )
+            {
+              break;
+            }
+
+            // Convert callback buffer to user sample rate
+            captureResampler->Convert( place, convBuffer, samplesToPull, convSamples, missing );
           }
-
-          // Convert callback buffer to user sample rate
-          unsigned int deviceBufferOffset = convBufferSize * stream_.nDeviceChannels[INPUT] * formatBytes( stream_.deviceFormat[INPUT] );
-          unsigned int convSamples = 0;
-
-          captureResampler->Convert( stream_.deviceBuffer + deviceBufferOffset,
-                                     convBuffer,
-                                     samplesToPull,
-                                     convSamples,
-                                     convBufferSize == 0 ? -1 : stream_.bufferSize - convBufferSize );
-
-          convBufferSize += convSamples;
-          samplesToPull = 1; // now pull one sample at a time until we have stream_.bufferSize samples
+          capturedFrames += convSamples;
         }
+        callbackPulled = capturedFrames == stream_.bufferSize;
 
         if ( callbackPulled )
         {
+          capturedFrames = 0;
           if ( stream_.doConvertBuffer[INPUT] ) {
             // Convert callback buffer to user format
             convertBuffer( stream_.userBuffer[INPUT],
@@ -7051,9 +7371,17 @@ void RtApiWasapi::wasapiThread()
 
       // if callback has not requested the stream to stop
       if ( callbackPulled && !callbackStopped ) {
+        // The resamplers keep some frames back, so count at the rate of the stream.
+        if ( renderAudioClient )
+          handle->waiting = ( double ) callbackFrames * handle->deviceRate[OUTPUT] / stream_.sampleRate - ( double ) renderReleased;
+        if ( captureAudioClient )
+          handle->inputFrame = ( double ) callbackFrames * handle->deviceRate[INPUT] / stream_.sampleRate;
+        callbackFrames += stream_.bufferSize;
+
         // Execute user callback method
         {
           CallbackScope scope( *guard_ );
+          TimesScope times( *guard_ );
           callbackResult = callback( stream_.userBuffer[OUTPUT],
                                      stream_.userBuffer[INPUT],
                                      stream_.bufferSize,
@@ -7145,9 +7473,10 @@ void RtApiWasapi::wasapiThread()
       }
 
       // Get capture buffer from stream
+      UINT64 captureTime = 0;
       hr = captureClient->GetBuffer( &streamBuffer,
                                      &bufferFrameCount,
-                                     &captureFlags, NULL, NULL );
+                                     &captureFlags, NULL, &captureTime );
       if ( FAILED( hr ) ) {
         errorText = "RtApiWasapi::wasapiThread: Unable to retrieve capture buffer.";
         goto Exit;
@@ -7159,6 +7488,14 @@ void RtApiWasapi::wasapiThread()
                                        bufferFrameCount * stream_.nDeviceChannels[INPUT],
                                        stream_.deviceFormat[INPUT] ) )
         {
+          if ( captureFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY ) {
+            handle->beforeGap = handle->anchor;
+            handle->gap = ( double ) capturePushed;
+          }
+          handle->anchor.frame = ( double ) capturePushed;
+          handle->anchor.time = captureFlags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR ? 0 : captureTime * 100;
+          capturePushed += bufferFrameCount;
+
           // Release capture buffer
           hr = captureClient->ReleaseBuffer( bufferFrameCount );
           if ( FAILED( hr ) ) {
@@ -7207,7 +7544,7 @@ void RtApiWasapi::wasapiThread()
         goto Exit;
       }
 
-      hr = renderAudioClient->GetCurrentPadding( &numFramesPadding );
+      hr = handle->outputClock.check( numFramesPadding );
       if ( FAILED( hr ) ) {
         errorText = "RtApiWasapi::wasapiThread: Unable to retrieve render buffer padding.";
         goto Exit;
@@ -7218,6 +7555,15 @@ void RtApiWasapi::wasapiThread()
       if ( renderEnd && renderReleased >= renderEnd + numFramesPadding ) {
         stream_.state = STREAM_STOPPING; // the last buffer has been played
         break;
+      }
+
+      if ( handle->outputClock.lost() ) {
+        // The sound has a gap already, and there would be no time stamps later.
+        hr = handle->outputClock.restart( renderEvent, !captureAudioClient );
+        if ( FAILED( hr ) ) {
+          errorText = "RtApiWasapi::wasapiThread: Unable to restart render stream.";
+          goto Exit;
+        }
       }
 
       if ( bufferFrameCount != 0 ) {
@@ -7240,6 +7586,7 @@ void RtApiWasapi::wasapiThread()
             goto Exit;
           }
           renderReleased += bufferFrameCount;
+          handle->outputClock.release( bufferFrameCount );
         }
         else
         {
@@ -8932,12 +9279,13 @@ struct AlsaHandle {
   bool xrun[2];
   pthread_cond_t runnable_cv;
   bool runnable;
+  bool inputRead; // the user buffer has the input of the last read, and nothing was read after it
 
   AlsaHandle()
 #if _cplusplus >= 201103L
-    :handles{nullptr, nullptr}, synchronized(false), runnable(false) { xrun[0] = false; xrun[1] = false; }
+    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false) { xrun[0] = false; xrun[1] = false; }
 #else 
-    : synchronized(false), runnable(false) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
+    : synchronized(false), runnable(false), inputRead(false) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
 #endif
 };
 
@@ -9609,6 +9957,12 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   snd_pcm_sw_params_get_boundary( sw_params, &val );
   snd_pcm_sw_params_set_silence_size( phandle, sw_params, val );
 
+  // For getStreamTimestamps().
+  snd_pcm_tstamp_type_t clock;
+  snd_pcm_sw_params_set_tstamp_mode( phandle, sw_params, SND_PCM_TSTAMP_ENABLE );
+  if ( snd_pcm_sw_params_get_tstamp_type( sw_params, &clock ) == 0 && clock != SND_PCM_TSTAMP_TYPE_MONOTONIC )
+    snd_pcm_sw_params_set_tstamp_type( phandle, sw_params, SND_PCM_TSTAMP_TYPE_MONOTONIC );
+
   result = snd_pcm_sw_params( phandle, sw_params );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
@@ -9941,6 +10295,7 @@ RtAudioErrorType RtApiAlsa :: startStream()
   }
 
   stream_.state = STREAM_RUNNING;
+  apiInfo->inputRead = false;
   apiInfo->runnable = true;
   pthread_cond_signal( &apiInfo->runnable_cv );
 
@@ -10054,6 +10409,76 @@ RtAudioErrorType RtApiAlsa :: streamFailed( int result )
   return error( RTAUDIO_SYSTEM_ERROR );
 }
 
+// Where a device was at one moment.
+struct AlsaPlace {
+  unsigned long long time; // or zero, if the system does not say it
+  snd_pcm_sframes_t ahead; // frames of the buffer between the device and the application
+  snd_pcm_sframes_t extra; // frames between the buffer and the connector, as far as the driver knows them
+  snd_pcm_sframes_t buffer;
+};
+
+static AlsaPlace alsaPlace( snd_pcm_t *handle )
+{
+  AlsaPlace place = {};
+  snd_pcm_status_t *status;
+  snd_pcm_status_alloca( &status );
+#if SND_LIB_VERSION >= 0x010100
+  // The time is the one of the last change of the pointer. But some drivers,
+  // as that of USB cards, count the delay on from there until now, and the
+  // time must then be now as well. This makes the kernel do that.
+  snd_pcm_audio_tstamp_config_t config = {};
+  config.type_requested = SND_PCM_AUDIO_TSTAMP_TYPE_DEFAULT;
+  config.report_delay = 1;
+  snd_pcm_status_set_audio_htstamp_config( status, &config );
+#endif
+  if ( snd_pcm_status( handle, status ) < 0 || snd_pcm_status_get_state( status ) != SND_PCM_STATE_RUNNING ) return place;
+  snd_pcm_uframes_t buffer = 0, period = 0;
+  if ( snd_pcm_get_params( handle, &buffer, &period ) < 0 || buffer == 0 ) return place;
+  place.buffer = (snd_pcm_sframes_t) buffer;
+  const snd_pcm_sframes_t available = (snd_pcm_sframes_t) snd_pcm_status_get_avail( status );
+  place.ahead = snd_pcm_stream( handle ) == SND_PCM_STREAM_PLAYBACK ? place.buffer - available : available;
+  place.extra = snd_pcm_status_get_delay( status ) - place.ahead;
+
+  // Some plug-ins give no time, or that of another clock.
+  snd_htimestamp_t stamp;
+  snd_pcm_status_get_htstamp( status, &stamp );
+  const unsigned long long time = (unsigned long long) stamp.tv_sec * 1000000000ull + (unsigned long long) stamp.tv_nsec;
+  const unsigned long long now = steadyNanoseconds();
+  if ( time <= now && now - time < 1000000000ull ) place.time = time;
+  return place;
+}
+
+RtAudio::StreamTimestamps RtApiAlsa :: getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
+    const AlsaHandle *apiInfo = (const AlsaHandle *) stream_.apiHandle;
+    if ( !apiInfo ) return; // closed by this callback
+    const snd_pcm_sframes_t frames = (snd_pcm_sframes_t) stream_.bufferSize;
+    AlsaPlace input = {};
+    if ( stream_.mode != OUTPUT ) input = alsaPlace( apiInfo->handles[1] );
+    if ( stream_.mode != INPUT ) {
+      AlsaPlace output = alsaPlace( apiInfo->handles[0] );
+      // A duplex stream writes the output only after the next input has come.
+      // The device does not stop when it has overtaken the application by
+      // then, which is the usual state. It plays what is written when it
+      // comes to this place of its buffer again. Further behind, and for an
+      // output alone, the callbacks that catch up overwrite it before that.
+      const snd_pcm_sframes_t until = stream_.mode == DUPLEX ? std::max( frames - input.ahead, (snd_pcm_sframes_t) 0 ) : 0;
+      if ( stream_.mode == DUPLEX && input.time == 0 ) output.time = 0;
+      if ( output.ahead < until ) {
+        output.ahead += output.buffer;
+        if ( stream_.mode == OUTPUT || output.ahead < until ) output.time = 0;
+      }
+      setTime( times.hasOutputTime, times.outputTime, output.time, ( output.ahead + output.extra ) * 1e9 / stream_.sampleRate );
+    }
+    if ( stream_.mode != OUTPUT && apiInfo->inputRead ) {
+      // After an overrun, the device had written newer sound over this one.
+      if ( input.ahead + frames > input.buffer ) input.time = 0;
+      setTime( times.hasInputTime, times.inputTime, input.time, -(double) ( input.ahead + input.extra + frames ) * 1e9 / stream_.sampleRate );
+    }
+  } );
+}
+
 void RtApiAlsa :: callbackEvent()
 {
   CallbackScope scope( *guard_ );
@@ -10088,8 +10513,11 @@ void RtApiAlsa :: callbackEvent()
     status |= RTAUDIO_INPUT_OVERFLOW;
     apiInfo->xrun[1] = false;
   }
-  doStopStream = callback( stream_.userBuffer[0], stream_.userBuffer[1],
-                           stream_.bufferSize, streamTime, status, stream_.callbackInfo.userData );
+  {
+    TimesScope times( *guard_ );
+    doStopStream = callback( stream_.userBuffer[0], stream_.userBuffer[1],
+                             stream_.bufferSize, streamTime, status, stream_.callbackInfo.userData );
+  }
 
   if ( doStopStream == 2 ) {
     abortStream();
@@ -10124,6 +10552,7 @@ void RtApiAlsa :: callbackEvent()
     }
 
     // Read samples from device in interleaved/non-interleaved format.
+    apiInfo->inputRead = false;
     if ( stream_.deviceInterleaved[1] )
       result = snd_pcm_readi( handle[1], buffer, stream_.bufferSize );
     else {
@@ -10167,6 +10596,8 @@ void RtApiAlsa :: callbackEvent()
     // Do buffer conversion if necessary.
     if ( stream_.doConvertBuffer[1] )
       convertBuffer( stream_.userBuffer[1], stream_.deviceBuffer, stream_.convertInfo[1] );
+
+    apiInfo->inputRead = true;
 
     // Check stream latency
     result = snd_pcm_delay( handle[1], &frames );
@@ -10283,7 +10714,6 @@ static void *alsaCallbackHandler( void *ptr )
 // Updated by Gary Scavone, 2021.
 
 #include <pulse/error.h>
-#include <pulse/simple.h>
 #include <cstdio>
 
 // A structure needed to pass variables for device probing.
@@ -10313,13 +10743,271 @@ static const rtaudio_pa_format_mapping_t supported_sampleformats[] = {
   {RTAUDIO_FLOAT32, PA_SAMPLE_FLOAT32LE},
   {0, PA_SAMPLE_INVALID}};
 
+// A stream with a connection of its own, whose functions wait until they are
+// done, like those of the simple API of PulseAudio. That API does not say
+// which frame its latency belongs to.
+class PulseStream {
+public:
+  // NULL if the server refuses the stream.
+  static PulseStream *open( const char *name, pa_stream_direction_t direction, const char *device,
+                            const char *streamName, const pa_sample_spec &spec, const pa_buffer_attr *attributes )
+  {
+    PulseStream *stream = new PulseStream( spec );
+    if ( stream->connect( name, direction, device, streamName, attributes ) ) return stream;
+    delete stream;
+    return NULL;
+  }
+
+  ~PulseStream()
+  {
+    // Nothing else touches the rest once the thread has ended.
+    if ( loop_ ) pa_threaded_mainloop_stop( loop_ );
+    if ( stream_ ) {
+      pa_stream_disconnect( stream_ );
+      pa_stream_unref( stream_ );
+    }
+    if ( context_ ) {
+      pa_context_disconnect( context_ );
+      pa_context_unref( context_ );
+    }
+    if ( loop_ ) pa_threaded_mainloop_free( loop_ );
+  }
+
+  // The functions return 0, or a negative value and the error.
+  int write( const void *data, size_t bytes, int *error )
+  {
+    Lock lock( loop_ );
+    const char *from = (const char *) data;
+    while ( bytes > 0 ) {
+      size_t space = 0;
+      while ( isGood( error ) && ( space = pa_stream_writable_size( stream_ ) ) == 0 ) pa_threaded_mainloop_wait( loop_ );
+      if ( !isGood( error ) || space == (size_t) -1 ) return failed( error );
+      if ( space > bytes ) space = bytes;
+      if ( pa_stream_write( stream_, from, space, NULL, 0, PA_SEEK_RELATIVE ) < 0 ) return failed( error );
+      from += space;
+      bytes -= space;
+      if ( flushed_ && ( filled_ += space ) >= pa_stream_get_buffer_attr( stream_ )->prebuf ) {
+        // The answer comes from after the start of the new sound.
+        pa_operation *operation = pa_stream_update_timing_info( stream_, restarted, this );
+        if ( operation ) pa_operation_unref( operation );
+        filled_ = 0;
+      }
+    }
+    return 0;
+  }
+
+  // Without a call for a longer time, the oldest sound is lost.
+  int read( void *data, size_t bytes, int *error )
+  {
+    Lock lock( loop_ );
+    char *to = (char *) data;
+    for ( bool first = true; bytes > 0; first = false ) {
+      while ( isGood( error ) && kept_ == 0 ) pa_threaded_mainloop_wait( loop_ );
+      if ( !isGood( error ) ) return -1;
+      if ( first ) firstByte_ = received_ - (long long) kept_;
+      const size_t place = (size_t) ( ( received_ - (long long) kept_ ) % (long long) ring_.size() );
+      const size_t count = std::min( bytes, std::min( kept_, ring_.size() - place ) );
+      memcpy( to, &ring_[place], count );
+      to += count;
+      bytes -= count;
+      kept_ -= count;
+    }
+    return 0;
+  }
+
+  int drain( int *error ) { return finish( pa_stream_drain, error ); }
+  int flush( int *error )
+  {
+    const int result = finish( pa_stream_flush, error );
+    // The server says for a moment that the stream goes on. But it waits
+    // until its buffer is filled again, if it does not get that in time.
+    // An earlier question for the time is answered by now.
+    Lock lock( loop_ );
+    flushed_ = true;
+    filled_ = 0;
+    return result;
+  }
+
+  // The time when the next frame that is written is played, or when the
+  // first one of the last read() was recorded, or 0 if the server gives none.
+  // The library also has pa_stream_get_latency(), but it makes the values
+  // smooth, and that takes seconds after each change. The server says which
+  // frame is where at one moment, and the frames between follow from the
+  // sample rate.
+  unsigned long long time( void )
+  {
+    Lock lock( loop_ );
+    if ( !isGood( NULL ) || pa_stream_is_suspended( stream_ ) == 1 ) return 0;
+    const pa_timing_info *info = pa_stream_get_timing_info( stream_ );
+    if ( !info || info->read_index_corrupt || info->write_index_corrupt ) return 0;
+    // Before the start and after an underrun, nobody knows when it is played.
+    if ( direction_ == PA_STREAM_PLAYBACK && ( flushed_ || !informed_ || !info->playing ) ) return 0;
+
+    // The moment is given by the clock of the day, which can be set. The
+    // library asks the server at least every 1.5 s.
+    struct timeval day;
+    unsigned long long before, after;
+    int tries = 0;
+    do { // again if something else ran in between
+      before = steadyNanoseconds();
+      gettimeofday( &day, NULL );
+      after = steadyNanoseconds();
+    } while ( after - before > 20000 && ++tries < 4 );
+    const double age = 1e9 * ( (double) day.tv_sec - (double) info->timestamp.tv_sec ) + 1e3 * ( (double) day.tv_usec - (double) info->timestamp.tv_usec );
+    if ( age < -1e6 || age > 5e9 ) return 0;
+
+    double nanoseconds = -age;
+    const double perByte = 1e9 / (double) pa_bytes_per_second( &spec_ );
+    if ( direction_ == PA_STREAM_PLAYBACK )
+      nanoseconds += 1e3 * (double) info->sink_usec + (double) ( info->write_index - info->read_index ) * perByte;
+    else // the sink is that of a monitor, which gives the sound before it is played
+      nanoseconds += 1e3 * ( (double) info->sink_usec - (double) info->source_usec )
+        - (double) ( info->write_index - info->read_index + received_ - firstByte_ ) * perByte;
+    return before + ( after - before ) / 2 + (unsigned long long) (long long) nanoseconds;
+  }
+
+private:
+  struct Lock {
+    pa_threaded_mainloop *loop;
+    explicit Lock( pa_threaded_mainloop *object ) : loop( object ) { pa_threaded_mainloop_lock( loop ); }
+    ~Lock() { pa_threaded_mainloop_unlock( loop ); }
+  };
+
+  explicit PulseStream( const pa_sample_spec &spec )
+    : loop_( NULL ), context_( NULL ), stream_( NULL ), spec_( spec ), direction_( PA_STREAM_NODIRECTION ),
+      informed_( false ), flushed_( false ), filled_( 0 ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
+  PulseStream( const PulseStream & );
+  PulseStream &operator=( const PulseStream & );
+
+  bool connect( const char *name, pa_stream_direction_t direction, const char *device,
+                const char *streamName, const pa_buffer_attr *attributes )
+  {
+    direction_ = direction;
+    if ( !( loop_ = pa_threaded_mainloop_new() ) ) return false;
+    if ( !( context_ = pa_context_new( pa_threaded_mainloop_get_api( loop_ ), name ) ) ) return false;
+    pa_context_set_state_callback( context_, contextChanged, this );
+    if ( pa_context_connect( context_, NULL, PA_CONTEXT_NOFLAGS, NULL ) < 0 ) return false;
+
+    Lock lock( loop_ );
+    if ( pa_threaded_mainloop_start( loop_ ) < 0 ) return false;
+    while ( pa_context_get_state( context_ ) != PA_CONTEXT_READY ) {
+      if ( !PA_CONTEXT_IS_GOOD( pa_context_get_state( context_ ) ) ) return false;
+      pa_threaded_mainloop_wait( loop_ );
+    }
+
+    if ( !( stream_ = pa_stream_new( context_, streamName, &spec_, NULL ) ) ) return false;
+    pa_stream_set_state_callback( stream_, streamChanged, this );
+    pa_stream_set_write_callback( stream_, ready, this );
+    pa_stream_set_underflow_callback( stream_, stopped, this );
+    pa_stream_set_latency_update_callback( stream_, informed, this );
+    const pa_stream_flags_t flags = (pa_stream_flags_t) ( PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE );
+    if ( ( direction == PA_STREAM_PLAYBACK ? pa_stream_connect_playback( stream_, device, attributes, flags, NULL, NULL )
+                                           : pa_stream_connect_record( stream_, device, attributes, flags ) ) < 0 ) return false;
+    while ( pa_stream_get_state( stream_ ) != PA_STREAM_READY ) {
+      if ( !PA_STREAM_IS_GOOD( pa_stream_get_state( stream_ ) ) ) return false;
+      pa_threaded_mainloop_wait( loop_ );
+    }
+    if ( direction == PA_STREAM_RECORD ) {
+      // The server can send larger blocks than it was asked for.
+      const size_t frame = pa_frame_size( &spec_ );
+      const size_t bytes = std::max( (size_t) attributes->maxlength, 2 * (size_t) pa_stream_get_buffer_attr( stream_ )->fragsize );
+      ring_.resize( ( bytes / frame + 1 ) * frame );
+      pa_stream_set_read_callback( stream_, arrived, this );
+      take(); // what came until now
+    }
+    return true;
+  }
+
+  bool isGood( int *error )
+  {
+    const pa_context_state_t context = pa_context_get_state( context_ );
+    const pa_stream_state_t stream = pa_stream_get_state( stream_ );
+    if ( PA_CONTEXT_IS_GOOD( context ) && PA_STREAM_IS_GOOD( stream ) ) return true;
+    if ( error ) *error = context == PA_CONTEXT_FAILED || stream == PA_STREAM_FAILED ? pa_context_errno( context_ ) : (int) PA_ERR_BADSTATE;
+    return false;
+  }
+
+  int failed( int *error )
+  {
+    if ( isGood( error ) && error ) *error = pa_context_errno( context_ );
+    return -1;
+  }
+
+  // On the thread of the library. It takes each block at once, because the
+  // library throws away what does not fit into its own queue, and does not
+  // say so. The time of all that follows would then be wrong.
+  void take( void )
+  {
+    const void *data;
+    size_t length;
+    while ( pa_stream_peek( stream_, &data, &length ) == 0 && length > 0 ) {
+      const char *from = (const char *) data; // NULL for a hole
+      for ( size_t done = 0; done < length; ) {
+        const size_t place = (size_t) ( received_ % (long long) ring_.size() );
+        const size_t count = std::min( length - done, ring_.size() - place );
+        if ( from ) memcpy( &ring_[place], from + done, count );
+        else memset( &ring_[place], 0, count );
+        done += count;
+        received_ += (long long) count;
+        kept_ = std::min( kept_ + count, ring_.size() );
+      }
+      pa_stream_drop( stream_ );
+    }
+    signal();
+  }
+
+  int finish( pa_operation *( *function )( pa_stream *, pa_stream_success_cb_t, void * ), int *error )
+  {
+    Lock lock( loop_ );
+    done_ = 0;
+    pa_operation *operation = isGood( error ) ? function( stream_, succeeded, this ) : NULL;
+    if ( !operation ) return failed( error );
+    while ( pa_operation_get_state( operation ) == PA_OPERATION_RUNNING && isGood( error ) ) pa_threaded_mainloop_wait( loop_ );
+    pa_operation_unref( operation );
+    return isGood( error ) && done_ ? 0 : failed( error );
+  }
+
+  void signal( void ) { pa_threaded_mainloop_signal( loop_, 0 ); }
+  static void contextChanged( pa_context *, void *self ) { static_cast<PulseStream *>( self )->signal(); }
+  static void streamChanged( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->signal(); }
+  static void ready( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->signal(); }
+  static void arrived( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->take(); }
+  static void stopped( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = false; }
+  static void informed( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = true; }
+  static void restarted( pa_stream *, int success, void *self )
+  {
+    if ( success ) static_cast<PulseStream *>( self )->flushed_ = false;
+  }
+  static void succeeded( pa_stream *, int success, void *self )
+  {
+    static_cast<PulseStream *>( self )->done_ = success;
+    static_cast<PulseStream *>( self )->informed_ = false; // the server does not always say that the stream has run empty
+    static_cast<PulseStream *>( self )->signal();
+  }
+
+  pa_threaded_mainloop *loop_;
+  pa_context *context_;
+  pa_stream *stream_;
+  pa_sample_spec spec_;
+  pa_stream_direction_t direction_;
+  bool informed_;          // the timing info is newer than the last stop
+  bool flushed_;           // it may be from before the start that follows a flush
+  size_t filled_;          // bytes written since the flush
+  int done_;
+  std::vector<char> ring_; // the input that read() has not given yet
+  size_t kept_;            // its bytes
+  long long received_;     // bytes from the server so far, also those that were lost
+  long long firstByte_;    // number of the first byte of the last read()
+};
+
 struct PulseAudioHandle {
-  pa_simple *s_play;
-  pa_simple *s_rec;
+  PulseStream *s_play;
+  PulseStream *s_rec;
+  bool inputRead; // the user buffer has the input of the last read
   pthread_t thread;
   pthread_cond_t runnable_cv;
   bool runnable;
-  PulseAudioHandle() : s_play(0), s_rec(0), runnable(false) { }
+  PulseAudioHandle() : s_play(0), s_rec(0), inputRead(false), runnable(false) { }
 };
 
 // The following 3 functions are called by the device probing
@@ -10455,7 +11143,7 @@ static void rt_pa_context_state_callback( pa_context *context, void *userdata )
 }
 
 // The server moves the stream of a device that is gone to another device
-// and tells the simple API nothing.  This connection of its own gets the
+// and tells that stream nothing.  This connection of its own gets the
 // notice that the device was removed.  Its functions run on the thread of
 // its main loop, which closeStream() stops.
 struct RtApiPulse::DeviceWatch {
@@ -10828,7 +11516,6 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
   }
   pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
 
-  int error;
   if ( options && !options->streamName.empty() ) streamName = options->streamName;
   switch ( mode ) {
     pa_buffer_attr buffer_attr;
@@ -10839,8 +11526,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
     else
       buffer_attr.maxlength = bufferBytes * 4;
 
-    pah->s_rec = pa_simple_new( NULL, streamName.c_str(), PA_STREAM_RECORD,
-                                dev_input, "Record", &ss, NULL, &buffer_attr, &error );
+    pah->s_rec = PulseStream::open( streamName.c_str(), PA_STREAM_RECORD, dev_input, "Record", ss, &buffer_attr );
     if ( !pah->s_rec ) {
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting input to PulseAudio server.";
       goto error;
@@ -10862,8 +11548,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
       attr_ptr = nullptr;
     }
 
-    pah->s_play = pa_simple_new( NULL, streamName.c_str(), PA_STREAM_PLAYBACK,
-                                 dev_output, "Playback", &ss, NULL, attr_ptr, &error );
+    pah->s_play = PulseStream::open( streamName.c_str(), PA_STREAM_PLAYBACK, dev_output, "Playback", ss, attr_ptr );
     if ( !pah->s_play ) {
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting output to PulseAudio server.";
       goto error;
@@ -10873,7 +11558,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
   }
   case DUPLEX:
     /* Note: We could add DUPLEX by synchronizing multiple streams,
-       but it would mean moving from Simple API to Asynchronous API:
+       with functions of the library that PulseStream does not use yet:
        https://freedesktop.org/software/pulseaudio/doxygen/streams.html#sync_streams */
     errorText_ = "RtApiPulse::probeDeviceOpen: duplex not supported for PulseAudio.";
     goto error;
@@ -10955,8 +11640,8 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
       MUTEX_UNLOCK( &stream_.mutex );
       pthread_join( pah->thread, 0 );
     }
-    if ( pah->s_play ) pa_simple_free( pah->s_play );
-    if ( pah->s_rec ) pa_simple_free( pah->s_rec );
+    if ( pah->s_play ) delete pah->s_play;
+    if ( pah->s_rec ) delete pah->s_rec;
     pthread_cond_destroy( &pah->runnable_cv );
     delete pah;
     stream_.apiHandle = 0;
@@ -10995,11 +11680,11 @@ void RtApiPulse::closeStream( void )
 
     pthread_join( pah->thread, 0 );
     if ( pah->s_play ) {
-      pa_simple_flush( pah->s_play, NULL );
-      pa_simple_free( pah->s_play );
+      pah->s_play->flush( NULL );
+      delete pah->s_play;
     }
     if ( pah->s_rec )
-      pa_simple_free( pah->s_rec );
+      delete pah->s_rec;
 
     pthread_cond_destroy( &pah->runnable_cv );
     delete pah;
@@ -11032,6 +11717,16 @@ RtAudioErrorType RtApiPulse::streamFailed( int paError )
   return RTAUDIO_DEVICE_DISCONNECT;
 }
 
+RtAudio::StreamTimestamps RtApiPulse::getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
+    const PulseAudioHandle *pah = static_cast<const PulseAudioHandle *>( stream_.apiHandle );
+    if ( !pah ) return; // closed by this callback
+    if ( pah->s_play ) setTime( times.hasOutputTime, times.outputTime, pah->s_play->time(), 0 );
+    if ( pah->s_rec && pah->inputRead ) setTime( times.hasInputTime, times.inputTime, pah->s_rec->time(), 0 );
+  } );
+}
+
 void RtApiPulse::callbackEvent( void )
 {
   CallbackScope scope( *guard_ );
@@ -11059,9 +11754,13 @@ void RtApiPulse::callbackEvent( void )
   RtAudioCallback callback = stream_.callbackInfo.callback;
   double streamTime = getStreamTime();
   RtAudioStreamStatus status = 0;
-  int doStopStream = callback( stream_.userBuffer[OUTPUT], stream_.userBuffer[INPUT],
-                               stream_.bufferSize, streamTime, status,
-                               stream_.callbackInfo.userData );
+  int doStopStream;
+  {
+    TimesScope times( *guard_ );
+    doStopStream = callback( stream_.userBuffer[OUTPUT], stream_.userBuffer[INPUT],
+                             stream_.bufferSize, streamTime, status,
+                             stream_.callbackInfo.userData );
+  }
 
   if ( doStopStream == 2 ) {
     abortStream();
@@ -11088,7 +11787,7 @@ void RtApiPulse::callbackEvent( void )
         bytes = stream_.nUserChannels[OUTPUT] * stream_.bufferSize *
                 formatBytes( stream_.userFormat );
 
-    if ( pa_simple_write( pah->s_play, pulse_out, bytes, &pa_error ) < 0 ) {
+    if ( pah->s_play->write( pulse_out, bytes, &pa_error ) < 0 ) {
       if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio write error, " <<
         pa_strerror( pa_error ) << ".";
@@ -11105,7 +11804,9 @@ void RtApiPulse::callbackEvent( void )
       bytes = stream_.nUserChannels[INPUT] * stream_.bufferSize *
         formatBytes( stream_.userFormat );
             
-    if ( pa_simple_read( pah->s_rec, pulse_in, bytes, &pa_error ) < 0 ) {
+    pah->inputRead = true;
+    if ( pah->s_rec->read( pulse_in, bytes, &pa_error ) < 0 ) {
+      pah->inputRead = false;
       if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio read error, " <<
         pa_strerror( pa_error ) << ".";
@@ -11157,6 +11858,7 @@ RtAudioErrorType RtApiPulse::startStream( void )
   
   stream_.state = STREAM_RUNNING;
 
+  pah->inputRead = false;
   pah->runnable = true;
   pthread_cond_signal( &pah->runnable_cv );
   MUTEX_UNLOCK( &stream_.mutex );
@@ -11183,7 +11885,7 @@ RtAudioErrorType RtApiPulse::stopStream( void )
     pah->runnable = false;
     if ( pah->s_play ) {
       int pa_error;
-      if ( pa_simple_drain( pah->s_play, &pa_error ) < 0 ) {
+      if ( pah->s_play->drain( &pa_error ) < 0 ) {
         errorStream_ << "RtApiPulse::stopStream: error draining output device, " <<
           pa_strerror( pa_error ) << ".";
         errorText_ = errorStream_.str();
@@ -11218,7 +11920,7 @@ RtAudioErrorType RtApiPulse::abortStream( void )
     pah->runnable = false;
     if ( pah->s_play ) {
       int pa_error;
-      if ( pa_simple_flush( pah->s_play, &pa_error ) < 0 ) {
+      if ( pah->s_play->flush( &pa_error ) < 0 ) {
         errorStream_ << "RtApiPulse::abortStream: error flushing output device, " <<
           pa_strerror( pa_error ) << ".";
         errorText_ = errorStream_.str();
@@ -12868,6 +13570,8 @@ RtAudioErrorType RtApiPipe :: startStream( void )
   {
     finishing = -1;
     asked = 0;
+    inputFrames = 0;
+    inputTime = {};
     stream_.state = STREAM_RUNNING;
     stream_.callbackInfo.isRunning = true;
 
@@ -13132,6 +13836,36 @@ void RtApiPipe :: handleResult( int result )
   }
 }
 
+// the nanoseconds between the clock of the graph and the first frame that the
+// stream takes or gives: the way to the device, what waits in the resampler,
+// and what waits in the queue of the stream.
+static double pipeDelay( const pw_time &time, unsigned int sampleRate )
+{
+  return ( time.rate.denom ? (double) time.delay * time.rate.num * 1e9 / time.rate.denom : 0 ) +
+         (double) ( time.buffered + time.queued ) * 1e9 / sampleRate;
+}
+
+RtAudio::StreamTimestamps RtApiPipe :: getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times )
+  {
+    pw_time time = {};
+
+    if ( output && pw_stream_get_time_n( output, &time, sizeof( time ) ) == 0 && time.now > 0 )
+    {
+      setTime( times.hasOutputTime, times.outputTime, time.now, pipeDelay( time, stream_.sampleRate ) );
+    }
+
+    time = inputTime;
+
+    // the input of a duplex stream was taken before this callback.
+    if ( input && ( output ? inputFrames > 0 : pw_stream_get_time_n( input, &time, sizeof( time ) ) == 0 ) && time.now > 0 )
+    {
+      setTime( times.hasInputTime, times.inputTime, time.now, -pipeDelay( time, stream_.sampleRate ) );
+    }
+  } );
+}
+
 // this is the audio callback for input streams. if an output stream exists,
 // this callback writes the input data into a separate buffer that will be read
 // by the upcoming output callback. otherwise, it calls the user's audio
@@ -13187,11 +13921,17 @@ void RtApiPipe :: processInput( void *data )
   if ( api->output )
   {
     api->inputFrames = frames;
+    if ( frames == 0 || pw_stream_get_time_n( api->input, &api->inputTime, sizeof( api->inputTime ) ) != 0 )
+    {
+      api->inputTime = {};
+    }
   }
 
   else if ( frames && !api->finished() )
   {
     CallbackInfo &info = api->stream_.callbackInfo;
+
+    TimesScope times( *api->guard_ );
 
     result = info.callback( nullptr, samples, frames,
                             input->time, api->stream_.streamTime,
@@ -13264,6 +14004,8 @@ void RtApiPipe :: processOutput( void *data )
   {
     CallbackInfo &info = api->stream_.callbackInfo;
 
+    TimesScope times( *api->guard_ );
+
     result = info.callback( samples, api->input ? api->staging[1].data.load() : nullptr, frames,
                             output->time, api->stream_.streamTime,
                             info.userData );
@@ -13280,6 +14022,8 @@ void RtApiPipe :: processOutput( void *data )
     target.datas[i].chunk->stride = step;
     target.datas[i].chunk->size = frames * step;
   }
+
+  output->size = frames; // for pw_time::queued
 
   pw_stream_queue_buffer( api->output, output );
 
