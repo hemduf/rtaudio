@@ -592,6 +592,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
 private:
   static void inputStateChanged( void *data, pw_stream_state old,
@@ -663,6 +664,7 @@ private:
 
   Staging staging[2];
   size_t inputFrames = 0;
+  pw_time inputTime = {}; // of these frames
 
   // cycles of silence to play before the stream stops, so that the last buffer
   // of the callback is heard; -1 if the callback did not ask for the end.
@@ -13334,6 +13336,8 @@ RtAudioErrorType RtApiPipe :: startStream( void )
   {
     finishing = -1;
     asked = 0;
+    inputFrames = 0;
+    inputTime = {};
     stream_.state = STREAM_RUNNING;
     stream_.callbackInfo.isRunning = true;
 
@@ -13598,6 +13602,36 @@ void RtApiPipe :: handleResult( int result )
   }
 }
 
+// the nanoseconds between the clock of the graph and the first frame that the
+// stream takes or gives: the way to the device, what waits in the resampler,
+// and what waits in the queue of the stream.
+static double pipeDelay( const pw_time &time, unsigned int sampleRate )
+{
+  return ( time.rate.denom ? (double) time.delay * time.rate.num * 1e9 / time.rate.denom : 0 ) +
+         (double) ( time.buffered + time.queued ) * 1e9 / sampleRate;
+}
+
+RtAudio::StreamTimestamps RtApiPipe :: getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times )
+  {
+    pw_time time = {};
+
+    if ( output && pw_stream_get_time_n( output, &time, sizeof( time ) ) == 0 && time.now > 0 )
+    {
+      setTime( times.hasOutputTime, times.outputTime, time.now, pipeDelay( time, stream_.sampleRate ) );
+    }
+
+    time = inputTime;
+
+    // the input of a duplex stream was taken before this callback.
+    if ( input && ( output ? inputFrames > 0 : pw_stream_get_time_n( input, &time, sizeof( time ) ) == 0 ) && time.now > 0 )
+    {
+      setTime( times.hasInputTime, times.inputTime, time.now, -pipeDelay( time, stream_.sampleRate ) );
+    }
+  } );
+}
+
 // this is the audio callback for input streams. if an output stream exists,
 // this callback writes the input data into a separate buffer that will be read
 // by the upcoming output callback. otherwise, it calls the user's audio
@@ -13653,11 +13687,17 @@ void RtApiPipe :: processInput( void *data )
   if ( api->output )
   {
     api->inputFrames = frames;
+    if ( pw_stream_get_time_n( api->input, &api->inputTime, sizeof( api->inputTime ) ) != 0 )
+    {
+      api->inputTime = {};
+    }
   }
 
   else if ( frames && !api->finished() )
   {
     CallbackInfo &info = api->stream_.callbackInfo;
+
+    TimesScope times( *api->guard_ );
 
     result = info.callback( nullptr, samples, frames,
                             input->time, api->stream_.streamTime,
@@ -13730,6 +13770,8 @@ void RtApiPipe :: processOutput( void *data )
   {
     CallbackInfo &info = api->stream_.callbackInfo;
 
+    TimesScope times( *api->guard_ );
+
     result = info.callback( samples, api->input ? api->staging[1].data.load() : nullptr, frames,
                             output->time, api->stream_.streamTime,
                             info.userData );
@@ -13746,6 +13788,8 @@ void RtApiPipe :: processOutput( void *data )
     target.datas[i].chunk->stride = step;
     target.datas[i].chunk->size = frames * step;
   }
+
+  output->size = frames; // for pw_time::queued
 
   pw_stream_queue_buffer( api->output, output );
 
