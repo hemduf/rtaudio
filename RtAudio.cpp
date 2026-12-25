@@ -621,7 +621,7 @@ private:
   int finishing = -1;
 
   // what the callback has asked for with stopStream() (1) or abortStream() (2).
-  int asked = 0;
+  std::atomic<int> asked { 0 };
 
   bool finished();
   void handleResult( int result );
@@ -12891,7 +12891,7 @@ RtAudioErrorType RtApiPipe :: stopStream( void )
 {
   if ( guard_->inCallback() ) // the same as if the callback returned 1
   {
-    asked = std::max( asked, 1 );
+    asked = std::max( asked.load(), 1 );
 
     return RTAUDIO_NO_ERROR;
   }
@@ -12920,7 +12920,7 @@ RtAudioErrorType RtApiPipe :: abortStream( void )
 {
   if ( guard_->inCallback() ) // the same as if the callback returned 2
   {
-    asked = std::max( asked, 2 );
+    asked = std::max( asked.load(), 2 );
 
     return RTAUDIO_NO_ERROR;
   }
@@ -13119,8 +13119,7 @@ bool RtApiPipe :: finished()
 // the stream cannot be stopped from here, because that waits for this thread.
 void RtApiPipe :: handleResult( int result )
 {
-  result = std::max( result, asked );
-  asked = 0;
+  result = std::max( result, asked.exchange( 0 ) );
 
   if ( result == 1 )
   {
@@ -13203,7 +13202,11 @@ void RtApiPipe :: processInput( void *data )
 
   pw_stream_queue_buffer( api->input, input );
 
-  api->handleResult( result );
+  // the output callback does this for a duplex stream.
+  if ( !api->output )
+  {
+    api->handleResult( result );
+  }
 }
 
 // this is the audio callback for output streams. since it runs second for
