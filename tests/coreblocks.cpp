@@ -412,6 +412,26 @@ static void testPausedOutput()
   }
 }
 
+// Some devices have cycles that are not quite the same each time. The delay
+// must not grow with the drift of the clocks then either.
+static void testUnsteadyOutput( std::mt19937 &random )
+{
+  TwoDevices stream( 512, 4096 );
+  double input = 0, output = 256;
+  UInt32 most = 0;
+  while ( output < 120 * 48000.0 ) {
+    if ( input <= output ) { stream.input( 512 ); input += 512; }
+    else {
+      const UInt32 size = 512 + random() % 2;
+      stream.output( size );
+      output += size * 1.005; // the clock is slower
+    }
+    most = std::max( most, stream.queue.head - stream.queue.tail );
+  }
+  CHECK( stream.whole );
+  CHECK( most <= 3 * CoreQueue::needed( 512, 512, 513 ) + 2 );
+}
+
 // The same with a thread for each device, whose clocks are not in step.
 static void testThreads()
 {
@@ -451,6 +471,7 @@ int main( int argc, char *argv[] )
   for ( int i=0; i<rounds; i++ ) testTwoDevices( random );
   testLateOutput();
   testPausedOutput();
+  testUnsteadyOutput( random );
   testThreads();
   testLayout();
   testEnd();
