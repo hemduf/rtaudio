@@ -6,10 +6,11 @@
   closed, and RTAUDIO_DEVICE_DISCONNECT reported once, on a thread that is
   not the one of the audio callback. The program plays only silence.
 
-  usage: devicelost <uid> [output|input] [running|stopped|restart] [seconds]
+  usage: devicelost <uid> [output|input] [running|stopped|restart|start] [seconds]
 
   "stopped" does not start the stream. "restart" starts it again after the
   program has read a line, for the APIs that find the loss only then.
+  "start" does the same with a stream that has never run.
   Unplug the device when the program prints "ready".
 
   Returns 0 if everything was as it must be.
@@ -66,7 +67,7 @@ static int failures = 0;
 int main( int argc, char *argv[] )
 {
   if ( argc < 2 ) {
-    std::cout << "usage: devicelost <uid> [output|input] [running|stopped|restart] [seconds]\n";
+    std::cout << "usage: devicelost <uid> [output|input] [running|stopped|restart|start] [seconds]\n";
     return 2;
   }
   const std::string uid = argv[1];
@@ -103,7 +104,7 @@ int main( int argc, char *argv[] )
   CHECK( audio.openStream( input ? NULL : &parameters, input ? &parameters : NULL, RTAUDIO_FLOAT32,
                            48000, &frames, silence, &events ) == RTAUDIO_NO_ERROR );
   if ( failures ) return 1;
-  if ( mode != "stopped" ) {
+  if ( mode != "stopped" && mode != "start" ) {
     CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
     CHECK( waitFor( [&] { return events.callbacks > 10; }, 5 ) );
     CHECK( audio.isStreamRunning() );
@@ -115,7 +116,7 @@ int main( int argc, char *argv[] )
   CHECK( events.lost == 0 );
 
   std::cout << "ready" << std::endl;
-  if ( mode == "restart" ) {
+  if ( mode == "restart" || mode == "start" ) {
     std::string line;
     std::getline( std::cin, line );
     if ( audio.isStreamOpen() ) {

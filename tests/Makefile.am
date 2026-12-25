@@ -30,6 +30,6 @@ teststops_LDADD = $(top_builddir)/librtaudio.la
 devicelost_SOURCES = devicelost.cpp
 devicelost_LDADD = $(top_builddir)/librtaudio.la
 
-EXTRA_DIST = Windows CMakeLists.txt alsalost.cpp coredevice.cpp pulselost.sh
+EXTRA_DIST = Windows CMakeLists.txt alsalost.cpp coredevice.cpp pulselost.sh pipelost.sh pipedevice.c
 
 TESTS = apinames

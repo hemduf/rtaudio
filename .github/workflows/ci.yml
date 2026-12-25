@@ -39,7 +39,7 @@ jobs:
           - api: pulse
             APIcmake: PULSE
             mesonapi: pulse=enabled
-            deps: libpulse-dev
+            deps: libpulse-dev pulseaudio pulseaudio-utils
           # - api: oss
           #   APIcmake: OSS
           #   mesonapi: oss=true
@@ -47,7 +47,7 @@ jobs:
           - api: pipe
             APIcmake: PIPE
             mesonapi: pipe=enabled
-            deps: libpipewire-0.3
+            deps: libpipewire-0.3-dev pipewire pipewire-bin wireplumber
             # PipeWire's own spa headers use VLAs; treat them as system headers
             # so -Werror=vla only checks RtAudio's code.
             cxxflags: -isystem /usr/include/spa-0.2
@@ -68,7 +68,16 @@ jobs:
     - name: CMake
       run:
         mkdir bld-cmake && cd bld-cmake
-        && cmake .. -DCMAKE_INSTALL_PREFIX=$PWD/inst -DRTAUDIO_API_OSS=OFF -DRTAUDIO_API_ALSA=OFF -DRTAUDIO_API_PULSE=OFF -DRTAUDIO_API_JACK=OFF -DRTAUDIO_API_PIPE=OFF -DRTAUDIO_API_${{matrix.APIcmake}}=ON "-DCMAKE_CXX_FLAGS=-Wvla -Werror=vla ${{matrix.cxxflags}}" && make VERBOSE=1 && make install && find inst
+        && cmake .. -DCMAKE_INSTALL_PREFIX=$PWD/inst -DRTAUDIO_API_OSS=OFF -DRTAUDIO_API_ALSA=OFF -DRTAUDIO_API_PULSE=OFF -DRTAUDIO_API_JACK=OFF -DRTAUDIO_API_PIPE=OFF -DRTAUDIO_API_${{matrix.APIcmake}}=ON -DRTAUDIO_BUILD_TESTING=ON "-DCMAKE_CXX_FLAGS=-Wvla -Werror=vla ${{matrix.cxxflags}}" && make VERBOSE=1 && make install && find inst
+    - name: Lost device (ALSA)
+      if: matrix.api == 'alsa'
+      run: timeout 120 bld-cmake/tests/alsalost
+    - name: Lost device (PulseAudio)
+      if: matrix.api == 'pulse'
+      run: timeout 200 tests/pulselost.sh bld-cmake/tests/devicelost
+    - name: Lost device (PipeWire)
+      if: matrix.api == 'pipe'
+      run: timeout 150 dbus-run-session -- tests/pipelost.sh bld-cmake/tests/devicelost
     - name: Meson
       run: meson bld-meson --prefix=$PWD/bld-meson/inst -Ddocs=true -Dalsa=disabled -Djack=disabled -Dpulse=disabled -Doss=false -Dpipe=disabled -D${{matrix.mesonapi}} && cd bld-meson && ninja -j1 -v install && find inst
 
