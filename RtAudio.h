@@ -731,6 +731,17 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     With CoreAudio, the latency of each direction is the sum of the
     buffer, the safety offset, the device latency and the stream latency.
     It is read when the stream is opened and again when it is started.
+
+    With WASAPI, a duplex stream reports the frames that wait between the
+    input and the output, and what WASAPI says about the devices, which can
+    be nothing.  It is zero until the output begins.  The output goes on
+    without a gap also if a period of the input is left out and comes
+    together with the next one.  This takes the buffer of the device (two
+    periods and 2 ms) and one more period, and the part of a buffer that
+    cannot be given to the callback yet.  With periods of 10 ms at 48 kHz,
+    that are 32 ms, and 5 ms more for a buffer of 256 frames.  When the
+    output has run empty, because a callback took too long, it begins again,
+    maybe with another latency.  An output or an input alone reports zero.
   */
   long getStreamLatency( void );
 
