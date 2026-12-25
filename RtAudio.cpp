@@ -465,6 +465,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
   // This function is intended for internal use only.  It must be
   // public because it is called by the internal callback handler,
@@ -9099,12 +9100,13 @@ struct AlsaHandle {
   bool xrun[2];
   pthread_cond_t runnable_cv;
   bool runnable;
+  bool inputRead; // the user buffer has the input of the last read, and nothing was read after it
 
   AlsaHandle()
 #if _cplusplus >= 201103L
-    :handles{nullptr, nullptr}, synchronized(false), runnable(false) { xrun[0] = false; xrun[1] = false; }
+    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false) { xrun[0] = false; xrun[1] = false; }
 #else 
-    : synchronized(false), runnable(false) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
+    : synchronized(false), runnable(false), inputRead(false) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
 #endif
 };
 
@@ -9776,6 +9778,12 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   snd_pcm_sw_params_get_boundary( sw_params, &val );
   snd_pcm_sw_params_set_silence_size( phandle, sw_params, val );
 
+  // For getStreamTimestamps().
+  snd_pcm_tstamp_type_t clock;
+  snd_pcm_sw_params_set_tstamp_mode( phandle, sw_params, SND_PCM_TSTAMP_ENABLE );
+  if ( snd_pcm_sw_params_get_tstamp_type( sw_params, &clock ) == 0 && clock != SND_PCM_TSTAMP_TYPE_MONOTONIC )
+    snd_pcm_sw_params_set_tstamp_type( phandle, sw_params, SND_PCM_TSTAMP_TYPE_MONOTONIC );
+
   result = snd_pcm_sw_params( phandle, sw_params );
   if ( result < 0 ) {
     snd_pcm_close( phandle );
@@ -10108,6 +10116,7 @@ RtAudioErrorType RtApiAlsa :: startStream()
   }
 
   stream_.state = STREAM_RUNNING;
+  apiInfo->inputRead = false;
   apiInfo->runnable = true;
   pthread_cond_signal( &apiInfo->runnable_cv );
 
@@ -10221,6 +10230,48 @@ RtAudioErrorType RtApiAlsa :: streamFailed( int result )
   return error( RTAUDIO_SYSTEM_ERROR );
 }
 
+// The time at which the pointer of the device was read last, or zero, and the
+// frames between this pointer and the application. An underrun does not stop
+// the device, so an output frame can be late; it has no time then.
+static unsigned long long alsaTime( snd_pcm_t *handle, snd_pcm_sframes_t &delay )
+{
+  snd_pcm_status_t *status;
+  snd_pcm_status_alloca( &status );
+  if ( snd_pcm_status( handle, status ) < 0 || snd_pcm_status_get_state( status ) != SND_PCM_STATE_RUNNING ) return 0;
+  delay = snd_pcm_status_get_delay( status );
+  if ( delay < 0 ) {
+    // The device does not stop when it has overtaken the application, which
+    // is the usual state of a duplex stream. It plays what is written then
+    // when it comes to this place of its buffer again.
+    snd_pcm_uframes_t buffer = 0, period = 0;
+    if ( snd_pcm_get_params( handle, &buffer, &period ) < 0 || buffer == 0 ) return 0;
+    delay = ( (snd_pcm_sframes_t) buffer - ( -delay ) % (snd_pcm_sframes_t) buffer ) % (snd_pcm_sframes_t) buffer;
+  }
+
+  // Some plug-ins give no time, or that of another clock.
+  snd_htimestamp_t stamp;
+  snd_pcm_status_get_htstamp( status, &stamp );
+  const unsigned long long time = (unsigned long long) stamp.tv_sec * 1000000000ull + (unsigned long long) stamp.tv_nsec;
+  const unsigned long long now = steadyNanoseconds();
+  return time <= now && now - time < 1000000000ull ? time : 0;
+}
+
+RtAudio::StreamTimestamps RtApiAlsa :: getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
+    const AlsaHandle *apiInfo = (const AlsaHandle *) stream_.apiHandle;
+    snd_pcm_sframes_t delay = 0;
+    if ( stream_.mode != INPUT ) {
+      const unsigned long long time = alsaTime( apiInfo->handles[0], delay );
+      setTime( times.hasOutputTime, times.outputTime, time, delay * 1e9 / stream_.sampleRate );
+    }
+    if ( stream_.mode != OUTPUT && apiInfo->inputRead ) {
+      const unsigned long long time = alsaTime( apiInfo->handles[1], delay );
+      setTime( times.hasInputTime, times.inputTime, time, -( (double) delay + stream_.bufferSize ) * 1e9 / stream_.sampleRate );
+    }
+  } );
+}
+
 void RtApiAlsa :: callbackEvent()
 {
   CallbackScope scope( *guard_ );
@@ -10255,8 +10306,11 @@ void RtApiAlsa :: callbackEvent()
     status |= RTAUDIO_INPUT_OVERFLOW;
     apiInfo->xrun[1] = false;
   }
-  doStopStream = callback( stream_.userBuffer[0], stream_.userBuffer[1],
-                           stream_.bufferSize, streamTime, status, stream_.callbackInfo.userData );
+  {
+    TimesScope times( *guard_ );
+    doStopStream = callback( stream_.userBuffer[0], stream_.userBuffer[1],
+                             stream_.bufferSize, streamTime, status, stream_.callbackInfo.userData );
+  }
 
   if ( doStopStream == 2 ) {
     abortStream();
@@ -10291,6 +10345,7 @@ void RtApiAlsa :: callbackEvent()
     }
 
     // Read samples from device in interleaved/non-interleaved format.
+    apiInfo->inputRead = false;
     if ( stream_.deviceInterleaved[1] )
       result = snd_pcm_readi( handle[1], buffer, stream_.bufferSize );
     else {
@@ -10334,6 +10389,8 @@ void RtApiAlsa :: callbackEvent()
     // Do buffer conversion if necessary.
     if ( stream_.doConvertBuffer[1] )
       convertBuffer( stream_.userBuffer[1], stream_.deviceBuffer, stream_.convertInfo[1] );
+
+    apiInfo->inputRead = true;
 
     // Check stream latency
     result = snd_pcm_delay( handle[1], &frames );
