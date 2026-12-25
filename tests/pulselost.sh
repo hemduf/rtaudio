@@ -2,10 +2,11 @@
 # Checks what RtAudio does when a PulseAudio device is gone, without a sound
 # card: a server of its own gets null sinks, and loses them.
 #
-# usage: pulselost.sh <path of the devicelost program>
+# usage: pulselost.sh <path of the devicelost program> [path of streamstops]
 
 set -u
 program=$1
+stops=${2:-}
 work=$(mktemp -d)
 export XDG_RUNTIME_DIR="$work" PULSE_RUNTIME_PATH="$work/pulse" HOME="$work"
 unset PULSE_SERVER
@@ -53,6 +54,12 @@ for mode in running stopped; do
   run_case "output, $mode, the server ends" lost output $mode "stop_server"
   start_server
 done
+
+if [ -n "$stops" ]; then
+  echo "== stops"
+  add_device > /dev/null
+  "$stops" pulse 10 lost lost.monitor || failures=$((failures + 1))
+fi
 
 [ $failures -eq 0 ] && echo passed || echo "$failures failed"
 [ $failures -eq 0 ]

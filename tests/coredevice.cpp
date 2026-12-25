@@ -274,9 +274,10 @@ static void testLatency( const std::string &uid, bool input )
 
 struct Times {
   RtAudio *audio;
-  std::atomic<int> count;
+  std::atomic<int> count, result;
   RtAudio::StreamTimestamps stamps[200];
   UInt64 now[200];
+  Times() : audio( NULL ), count( 0 ), result( 0 ) {}
 };
 
 static int recordTimes( void *output, void *, unsigned int nFrames, double, RtAudioStreamStatus, void *user )
@@ -289,7 +290,18 @@ static int recordTimes( void *output, void *, unsigned int nFrames, double, RtAu
     times->now[i] = AudioConvertHostTimeToNanos( AudioGetCurrentHostTime() );
     times->count = i + 1;
   }
-  return 0;
+  return times->result;
+}
+
+// An input that has the rate already, because the test changes no setting.
+static unsigned int otherInput( RtAudio &audio, unsigned int rate, const std::string &notUid )
+{
+  unsigned int result = 0;
+  for ( unsigned int id : audio.getDeviceIds() ) {
+    const RtAudio::DeviceInfo info = audio.getDeviceInfo( id );
+    if ( info.inputChannels > 0 && info.currentSampleRate == rate && info.uid != notUid ) result = id;
+  }
+  return result;
 }
 
 // directions: 1 = output, 2 = input, 3 = both
@@ -308,12 +320,7 @@ static void testTimestamps( const std::string &outputUid, const std::string &inp
   if ( directions & 2 ) input.deviceId = idOf( audio, inputUid );
   const unsigned int rate = audio.getDeviceInfo( directions & 1 ? output.deviceId : input.deviceId ).currentSampleRate;
   if ( directions == 3 && audio.getDeviceInfo( input.deviceId ).currentSampleRate != rate ) {
-    // Take another input that has the rate already, the test changes no setting.
-    input.deviceId = 0;
-    for ( unsigned int id : audio.getDeviceIds() ) {
-      const RtAudio::DeviceInfo info = audio.getDeviceInfo( id );
-      if ( info.inputChannels > 0 && info.currentSampleRate == rate ) input.deviceId = id;
-    }
+    input.deviceId = otherInput( audio, rate, "" );
     if ( input.deviceId == 0 ) {
       std::cout << "  skipped: no input device has the sample rate of the output device" << std::endl;
       return;
@@ -331,15 +338,23 @@ static void testTimestamps( const std::string &outputUid, const std::string &inp
   const double period = 1e9 * frames / rate;
   bool present = true, order = true;
   // The first callbacks are left out, because the clock of a device settles then.
+  int late = 0;
   for ( int i=50; i<200; i++ ) {
     const RtAudio::StreamTimestamps &stamp = times.stamps[i];
-    // The input of the first callbacks of two devices can still be missing.
+    // The input of two devices can come too late for a callback, which then
+    // gets silence and no time for it.
+    if ( directions == 3 && !stamp.hasInputTime ) {
+      present = present && stamp.hasOutputTime && stamp.inputTime == 0;
+      ++late;
+      continue;
+    }
     present = present && stamp.hasOutputTime == !!( directions & 1 ) && stamp.hasInputTime == !!( directions & 2 );
     if ( directions & 1 ) order = order && stamp.outputTime > times.now[i] && stamp.outputTime < times.now[i] + 1000000000ull;
     if ( directions & 2 ) order = order && stamp.inputTime < times.now[i] && stamp.inputTime + 1000000000ull > times.now[i];
   }
   CHECK( present );
   CHECK( order );
+  CHECK( late <= 3 );
   const RtAudio::StreamTimestamps &a = times.stamps[50], &b = times.stamps[199];
   if ( directions & 1 ) {
     const double measured = double( b.outputTime - a.outputTime ) / 149;
@@ -348,11 +363,72 @@ static void testTimestamps( const std::string &outputUid, const std::string &inp
               << period / 1e6 << " expected" << std::endl;
   }
   if ( directions & 2 ) {
-    const double measured = double( b.inputTime - a.inputTime ) / 149;
+    int first = 50, last = 199;
+    while ( first < 100 && !times.stamps[first].hasInputTime ) ++first;
+    while ( last > 150 && !times.stamps[last].hasInputTime ) --last;
+    const double measured = double( times.stamps[last].inputTime - times.stamps[first].inputTime ) / ( last - first );
     CHECK( std::fabs( measured / period - 1 ) < 0.01 );
-    std::cout << "  input " << ( times.now[199] - b.inputTime ) / 1e6 << " ms ago, " << measured / 1e6 << " ms apart, "
+    std::cout << "  input " << ( times.now[last] - times.stamps[last].inputTime ) / 1e6 << " ms ago, " << measured / 1e6 << " ms apart, "
               << period / 1e6 << " expected" << std::endl;
   }
+}
+
+// Other code of the process gives the device another buffer size while the
+// stream runs. The callback goes on with its own size, and without a gap.
+static void testBufferSize()
+{
+  std::cout << "another buffer size of the device" << std::endl;
+  Aggregate device;
+  Events events;
+  RtAudio audio( RtAudio::MACOSX_CORE, events.errors() );
+  const AudioObjectID id = device.id;
+  const UInt32 before = getUInt32( id, kAudioDevicePropertyBufferFrameSize );
+  auto setSize = [id]( UInt32 frames ) {
+    AudioObjectPropertyAddress address = { kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, 0 };
+    AudioObjectSetPropertyData( id, &address, 0, NULL, sizeof( frames ), &frames );
+    return waitFor( [=] { return getUInt32( id, kAudioDevicePropertyBufferFrameSize ) == frames; } );
+  };
+  RtAudio::StreamParameters parameters;
+  parameters.deviceId = idOf( audio, AGGREGATE_UID );
+  parameters.nChannels = 2;
+  const unsigned int rate = audio.getDeviceInfo( parameters.deviceId ).currentSampleRate;
+  unsigned int frames = 256;
+  static Times times;
+  times.audio = &audio;
+  if ( !CHECK( audio.openStream( &parameters, NULL, RTAUDIO_FLOAT32, rate, &frames, &recordTimes, &times ) == RTAUDIO_NO_ERROR ) ) return;
+  if ( !CHECK( frames == 256 ) ) return;
+  times.count = 200;
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  const double period = 1e9 * frames / rate;
+  for ( UInt32 size : { 1024u, 128u, 480u, 100u, 256u } ) {
+    if ( !CHECK( setSize( size ) ) ) continue;
+    sleepMs( 200 );
+    double worst = 0;
+    // On a busy machine the HAL misses a cycle, or corrects its clock by
+    // more than a frame. So one of several series must be exact.
+    for ( int attempt=0; attempt<6 && ( attempt == 0 || worst >= 1e9 / rate ); attempt++ ) {
+      times.count = 0;
+      if ( !CHECK( waitFor( [&] { return times.count >= 200; } ) ) ) break;
+      worst = 0;
+      for ( int i=1; i<200; i++ ) {
+        const double apart = (double) times.stamps[i].outputTime - (double) times.stamps[i-1].outputTime;
+        worst = std::max( worst, std::fabs( apart - period ) );
+      }
+    }
+    const double measured = double( times.stamps[199].outputTime - times.stamps[0].outputTime ) / 199;
+    CHECK( std::fabs( measured / period - 1 ) < 0.002 );
+    CHECK( worst < 1e9 / rate ); // each block follows the one before it to the frame
+    std::cout << "  " << size << ": " << measured / 1e6 << " ms apart, " << period / 1e6 << " expected, at most "
+              << worst / 1e3 << " us off" << std::endl;
+  }
+  // The end of a stream with another size, and the start of the next.
+  CHECK( setSize( 1024 ) );
+  CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+  times.count = 0;
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  CHECK( waitFor( [&] { return times.count >= 20; } ) );
+  CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+  setSize( before );
 }
 
 static void testOverload( const std::string &uid, bool input )
@@ -599,11 +675,93 @@ static void testRandomLoss( double seconds )
   std::cout << "  " << rounds << " rounds, " << reported << " reported, " << notOpened << " not opened" << std::endl;
 }
 
+static bool setBufferSize( AudioObjectID id, UInt32 frames )
+{
+  AudioObjectPropertyAddress address = { kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, 0 };
+  AudioObjectSetPropertyData( id, &address, 0, NULL, sizeof( frames ), &frames );
+  return waitFor( [=] { return getUInt32( id, kAudioDevicePropertyBufferFrameSize ) == frames; } );
+}
+
+// The same for each device of a duplex stream on two devices. The time
+// stamps of the input say which block the callback gets.
+static void testBufferSizeOfTwo( const std::string &outputUid, std::string inputUid )
+{
+  std::cout << "another buffer size of one of two devices" << std::endl;
+  Events events;
+  RtAudio audio( RtAudio::MACOSX_CORE, events.errors() );
+  RtAudio::StreamParameters output, input;
+  output.deviceId = idOf( audio, outputUid );
+  input.deviceId = idOf( audio, inputUid );
+  output.nChannels = 2;
+  input.nChannels = 1;
+  const unsigned int rate = audio.getDeviceInfo( output.deviceId ).currentSampleRate;
+  if ( outputUid == inputUid || audio.getDeviceInfo( input.deviceId ).currentSampleRate != rate ) {
+    input.deviceId = otherInput( audio, rate, outputUid );
+    if ( input.deviceId == 0 ) {
+      std::cout << "  skipped: no other device has the sample rate" << std::endl;
+      return;
+    }
+    inputUid = audio.getDeviceInfo( input.deviceId ).uid;
+  }
+  std::cout << "  input " << inputUid << std::endl;
+  const AudioObjectID ids[2] = { findDevice( outputUid ), findDevice( inputUid ) };
+  const UInt32 before[2] = { getUInt32( ids[0], kAudioDevicePropertyBufferFrameSize ), getUInt32( ids[1], kAudioDevicePropertyBufferFrameSize ) };
+  static Times times;
+  times.audio = &audio;
+  times.result = 0;
+  const double period = 1e9 * 256 / rate;
+  for ( int side=1; side>=0; side-- ) {
+    for ( UInt32 size : { 1024u, 480u, 64u } ) {
+      unsigned int frames = 256;
+      times.count = 200;
+      if ( !CHECK( audio.openStream( &output, &input, RTAUDIO_FLOAT32, rate, &frames, &recordTimes, &times ) == RTAUDIO_NO_ERROR ) ) return;
+      CHECK( frames == 256 );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      sleepMs( 200 );
+      if ( !CHECK( setBufferSize( ids[side], size ) ) ) return;
+      sleepMs( 300 );
+      int wrong = 200;
+      for ( int attempt=0; attempt<4 && wrong > 0; attempt++ ) {
+        times.count = 0;
+        if ( !CHECK( waitFor( [&] { return times.count >= 200; } ) ) ) return;
+        wrong = 0;
+        for ( int i=1; i<200; i++ ) {
+          const RtAudio::StreamTimestamps &now = times.stamps[i], &last = times.stamps[i-1];
+          if ( !now.hasInputTime || !last.hasInputTime || std::fabs( (double) now.inputTime - (double) last.inputTime - period ) > period / 4 ) ++wrong;
+        }
+      }
+      CHECK( wrong == 0 ); // no block is lost, repeated or silent
+      std::cout << "  " << ( side ? "input " : "output " ) << size << ": " << wrong << " of 199 blocks do not follow the one before" << std::endl;
+      audio.closeStream();
+    }
+  }
+
+  // The last block of the callback is played by the output device before the
+  // stream ends, however short the cycles of the input device are.
+  unsigned int frames = 256;
+  times.count = 200;
+  if ( !CHECK( audio.openStream( &output, &input, RTAUDIO_FLOAT32, rate, &frames, &recordTimes, &times ) == RTAUDIO_NO_ERROR ) ) return;
+  CHECK( setBufferSize( ids[0], 4096 ) );
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  sleepMs( 500 );
+  times.count = 0;
+  times.result = 1;
+  CHECK( waitFor( [&] { return times.count > 0; } ) );
+  const auto start = std::chrono::steady_clock::now();
+  CHECK( waitFor( [&] { return !audio.isStreamRunning(); } ) );
+  const double seconds = std::chrono::duration<double>( std::chrono::steady_clock::now() - start ).count();
+  std::cout << "  ends after " << seconds * 1000 << " ms" << std::endl;
+  CHECK( seconds > 4096.0 / rate );
+  audio.closeStream();
+  for ( int i=0; i<2; i++ ) setBufferSize( ids[i], before[i] );
+  CHECK( events.others == 0 );
+}
+
 int main( int argc, char *argv[] )
 {
   const double seconds = argc > 1 ? atof( argv[1] ) : 5.0;
   const bool input = argc > 2 && atoi( argv[2] ) != 0;
-  alarm( (unsigned int) seconds + 30 ); // a hang is a failure
+  alarm( (unsigned int) seconds + 90 ); // a hang is a failure
 
   AudioObjectID output = getUInt32( kAudioObjectSystemObject, kAudioHardwarePropertyDefaultSystemOutputDevice );
   CFStringRef outputUid = output ? copyUid( output ) : NULL;
@@ -626,7 +784,9 @@ int main( int argc, char *argv[] )
     testTimestamps( uid, inputUid, 2 );
     testTimestamps( uid, inputUid, 3 );
     testOverload( inputUid, true );
+    testBufferSizeOfTwo( uid, inputUid );
   }
+  testBufferSize();
   testStops();
   testLoss();
   testLossWhileOpening();

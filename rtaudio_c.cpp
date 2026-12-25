@@ -16,8 +16,9 @@ struct rtaudio {
   std::atomic<rtaudio_error_t> errtype;
   std::atomic<rtaudio_error_t> callerr;
 
-  std::mutex mutex;     // guards errtext
+  std::mutex mutex;     // guards the two members below
   std::string errtext;
+  rtaudio_error_cb_t errcb; // of the last rtaudio_open_stream(), or NULL
   char errmsg[MAX_ERROR_MESSAGE_LENGTH]; // what rtaudio_error() returned last
 };
 
@@ -118,6 +119,13 @@ rtaudio_t rtaudio_create(rtaudio_api_t api) {
       set_error(audio, (rtaudio_error_t)type, errorText);
       if (type != RTAUDIO_DEVICE_DISCONNECT)
         audio->callerr = (rtaudio_error_t)type;
+      rtaudio_error_cb_t errcb;
+      {
+        std::lock_guard<std::mutex> lock(audio->mutex);
+        errcb = audio->errcb;
+      }
+      // The last step: it may destroy the object for a lost device.
+      if (errcb) errcb((rtaudio_error_t)type, errorText.c_str());
     });
   return audio;
 }
@@ -196,9 +204,13 @@ rtaudio_error_t rtaudio_open_stream(rtaudio_t audio,
                         rtaudio_format_t format, unsigned int sample_rate,
                         unsigned int *buffer_frames, rtaudio_cb_t cb,
                         void *userdata, rtaudio_stream_options_t *options,
-                        rtaudio_error_cb_t /*errcb*/)
+                        rtaudio_error_cb_t errcb)
 {
   begin_call(audio);
+  {
+    std::lock_guard<std::mutex> lock(audio->mutex);
+    audio->errcb = errcb;
+  }
   RtAudio::StreamParameters *in = NULL;
   RtAudio::StreamParameters *out = NULL;
   RtAudio::StreamOptions *opts = NULL;

@@ -102,6 +102,9 @@ target_link_libraries(teststops ${LIBRTAUDIO} ${LINKLIBS})
 add_executable(devicelost devicelost.cpp)
 target_link_libraries(devicelost ${LIBRTAUDIO} ${LINKLIBS})
 
+add_executable(streamstops streamstops.cpp)
+target_link_libraries(streamstops ${LIBRTAUDIO} ${LINKLIBS})
+
 add_test(NAME apinames COMMAND apinames)
 
 if (RTAUDIO_API_ALSA)
@@ -114,5 +117,12 @@ if (RTAUDIO_API_CORE)
     add_executable(coredevice coredevice.cpp)
     target_link_libraries(coredevice ${LIBRTAUDIO} ${LINKLIBS})
     add_test(NAME coredevice COMMAND coredevice)
-    set_tests_properties(coredevice PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    add_test(NAME streamstops COMMAND streamstops core)
+    set_tests_properties(coredevice streamstops PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+    # Has the source of the library in it, for a class that is not in the interface.
+    add_executable(coreblocks coreblocks.cpp)
+    target_compile_definitions(coreblocks PRIVATE __MACOSX_CORE__)
+    target_link_libraries(coreblocks ${LINKLIBS})
+    add_test(NAME coreblocks COMMAND coreblocks)
 endif()
