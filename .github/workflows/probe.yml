@@ -1,0 +1,23 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+jobs:
+  jack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { v: [new, base] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        set +e
+        sudo apt-get update -qq; sudo apt-get install -yqq libjack-jackd2-dev jackd2 > /dev/null 2>&1
+        if [ ${{matrix.v}} = base ]; then cp base/RtAudio.cpp RtAudio.cpp; fi
+        for t in jackblocks streamtimes streamstops devicelost; do g++ -std=c++11 -g -O2 -Wall -Wextra -D__UNIX_JACK__ -I. tests/$t.cpp RtAudio.cpp -o $t -ljack -lpthread -ldl & done; wait
+        g++ -std=c++11 -g -O1 -fsanitize=thread -D__UNIX_JACK__ -I. tests/jackblocks.cpp RtAudio.cpp -o jackblocks-tsan -ljack -lpthread
+        export JACK_DEFAULT_SERVER=t JACK_NO_START_SERVER=1
+        jackd --no-realtime -d dummy -r 48000 -p 256 > log 2>&1 & jack_wait -w -t 10
+        echo "== jackblocks"; timeout 100 ./jackblocks; echo "exit $?"
+        echo "== jackblocks 2"; timeout 100 ./jackblocks 100 333 2048 32 256; echo "exit $?"
+        echo "== tsan"; timeout 100 ./jackblocks-tsan 2>&1 | head -80; echo "exit $?"
+        tail -20 log; kill %1; unset JACK_DEFAULT_SERVER
+        echo "== streamtimes"; timeout 200 tests/streamtimes.sh jack $PWD/streamtimes; echo "exit $?"
+        echo "== jacklost"; timeout 200 tests/jacklost.sh $PWD/devicelost $PWD/streamstops | tail -60; echo "exit $?"
