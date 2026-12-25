@@ -5575,9 +5575,17 @@ __CRT_UUID_DECL( IAudioClient3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )
 // Therefore we must perform all necessary conversions to user buffers in order to satisfy these
 // requirements. WasapiBuffer ring buffers are used between HwIn->UserIn and UserOut->HwOut to
 // provide intermediate storage for read / write synchronization.
+struct GapRow { double t; int kind; unsigned a, b, c; }; // for the measurement only
+__declspec(dllexport) int g_partial = 0, g_both = 0, g_fill = -1; __declspec(dllexport) double g_level = 0, g_levels = 0, g_least = 1e9; 
+__declspec(dllexport) GapRow g_rows[4096]; __declspec(dllexport) unsigned long long g_row = 0; __declspec(dllexport) int g_gaps = 0;
+__declspec(dllexport) double g_gapTime[100000]; __declspec(dllexport) void ( *g_onGap )() = 0;
+static double gapNow() { LARGE_INTEGER c, f; QueryPerformanceCounter( &c ); QueryPerformanceFrequency( &f ); return 1e3 * c.QuadPart / f.QuadPart; }
+static void gapRow( int kind, unsigned a, unsigned b, unsigned c ) { GapRow &w = g_rows[g_row++ % 4096]; w.t = gapNow(); w.kind = kind; w.a = a; w.b = b; w.c = c; }
 class WasapiBuffer
 {
 public:
+  void silence( unsigned int samples ) { inIndex_ = samples; }
+  unsigned int level() const { return bufferSize_ == 0 ? 0 : ( inIndex_ + bufferSize_ - outIndex_ ) % bufferSize_; }
   WasapiBuffer()
     : buffer_( NULL ),
       bufferSize_( 0 ),
@@ -5994,6 +6002,13 @@ public:
     // silence, and we see it here also if the buffer is full again.
     const unsigned int phase = period_ ? ( unsigned int ) ( ( released_ - padding ) % period_ ) : 0;
     const bool filled = phase != phase_;
+    const bool whole = padding == 0 && before > silenceTime_ && !counted_;
+    if ( filled || whole ) {
+      if ( g_gaps < 100000 ) g_gapTime[g_gaps] = gapNow();
+      g_gaps++; if ( whole ) counted_ = true;
+      gapRow( 9, phase_, phase, padding );
+      if ( g_onGap ) g_onGap();
+    }
     phase_ = phase;
     // Without that, there can be silence since the one time, and there surely
     // is since the other one.
@@ -6011,7 +6026,7 @@ public:
     // silence that is over.
     ranEmpty_ = released_ > 0 && time > std::max( emptyTime_, checkTime_ + playTime( padding_ ) - margin() );
     if ( ranEmpty_ ) gap_ = true;
-    released_ += frames;
+    released_ += frames; counted_ = false;
     emptyTime_ = checkTime_ + playTime( padding_ + frames ) - margin();
     silenceTime_ = time + playTime( padding_ + frames + period_ ) + margin();
     silent_ = false;
@@ -6075,6 +6090,7 @@ private:
   bool gap_ = false;                // there was silence after the first frame, or can have been
   bool silent_ = false;             // silence is surely being played
   bool ranEmpty_ = false;           // and maybe was before the last frames were released
+  bool counted_ = false;
   bool used_ = false;               // somebody has asked for the time
 };
 
@@ -7270,7 +7286,9 @@ void RtApiWasapi::wasapiThread()
     outBufferSize *= stream_.nDeviceChannels[OUTPUT];
 
     // set renderBuffer size
-    renderBuffer.setBufferSize( inBufferSize + outBufferSize, formatBytes( stream_.deviceFormat[OUTPUT] ) );
+    const unsigned int fill = captureAudioClient && g_fill > 0 ? g_fill * stream_.nDeviceChannels[OUTPUT] : 0;
+    renderBuffer.setBufferSize( inBufferSize + outBufferSize + fill, formatBytes( stream_.deviceFormat[OUTPUT] ) );
+    renderBuffer.silence( fill );
   }
 
   // malloc buffer memory
@@ -7379,6 +7397,7 @@ void RtApiWasapi::wasapiThread()
         callbackFrames += stream_.bufferSize;
 
         // Execute user callback method
+        gapRow( 1, renderBuffer.level() / 2, captureBuffer.level() / 2, 0 );
         {
           CallbackScope scope( *guard_ );
           TimesScope times( *guard_ );
@@ -7390,6 +7409,7 @@ void RtApiWasapi::wasapiThread()
                                      stream_.callbackInfo.userData );
         }
 
+        gapRow( 2, 0, 0, 0 );
         // tick stream time
         RtApi::tickStreamTime();
 
@@ -7469,6 +7489,10 @@ void RtApiWasapi::wasapiThread()
         // stops signaling (one removed mid-stream) must not hold this thread, and
         // stopStream() waiting for it, for good. After a timeout the loop goes on
         // and finds the stream stopping or the device gone.
+        gapRow( 3, 0, 0, 0 );
+        const HANDLE both[] = { captureEvent, renderEvent };
+        if ( g_both && renderAudioClient && !loopbackEnabled ) WaitForMultipleObjects( 2, both, FALSE, 2000 );
+        else
         WaitForSingleObject( loopbackEnabled ? renderEvent : captureEvent, 2000 );
       }
 
@@ -7482,6 +7506,7 @@ void RtApiWasapi::wasapiThread()
         goto Exit;
       }
 
+      gapRow( 4, bufferFrameCount, captureFlags, ( unsigned ) capturePushed );
       if ( bufferFrameCount != 0 ) {
         // Push capture buffer into inputBuffer
         if ( captureBuffer.pushBuffer( ( char* ) streamBuffer,
@@ -7551,6 +7576,7 @@ void RtApiWasapi::wasapiThread()
       }
 
       bufferFrameCount -= numFramesPadding;
+      gapRow( 5, numFramesPadding, bufferFrameCount, renderBuffer.level() / 2 );
 
       if ( renderEnd && renderReleased >= renderEnd + numFramesPadding ) {
         stream_.state = STREAM_STOPPING; // the last buffer has been played
@@ -7566,6 +7592,12 @@ void RtApiWasapi::wasapiThread()
         }
       }
 
+      if ( captureAudioClient && renderPushed > 0 ) { // what waits for the device, before this write
+        const double level = numFramesPadding + renderBuffer.level() / 2;
+        if ( renderReleased > 0 ) { g_level += level; g_levels++; if ( level < g_least ) g_least = level; }
+        if ( g_partial ) bufferFrameCount = std::min( bufferFrameCount, renderBuffer.level() / 2 );
+      }
+      else if ( captureAudioClient && g_fill > 0 ) bufferFrameCount = 0;
       if ( bufferFrameCount != 0 ) {
         hr = renderClient->GetBuffer( bufferFrameCount, &streamBuffer );
         if ( FAILED( hr ) ) {
@@ -7585,7 +7617,7 @@ void RtApiWasapi::wasapiThread()
             errorText = "RtApiWasapi::wasapiThread: Unable to release render buffer.";
             goto Exit;
           }
-          renderReleased += bufferFrameCount;
+          renderReleased += bufferFrameCount; gapRow( 6, bufferFrameCount, renderBuffer.level() / 2, 0 );
           handle->outputClock.release( bufferFrameCount );
         }
         else
