@@ -1597,11 +1597,13 @@ struct CoreQueue {
   size_t blockBytes;
   std::vector<char> data;         // the blocks, and one more for the silence
   std::vector<UInt64> times;      // of the first frame of each block
+  std::atomic<UInt64> directTime; // of the block in the buffer of the user
   UInt32 reserve;                 // blocks that waited when the callback got the first one, or 0
+  bool given;                     // the callback has got a block since the start
 
   CoreQueue() : mask( 0 ), blockBytes( 0 ) { cycle[0] = cycle[1] = 0; reset(); }
 
-  void reset( void ) { used = direct = false; head = tail = 0; reserve = 0; }
+  void reset( void ) { used = direct = given = false; head = tail = 0; directTime = 0; reserve = 0; }
 
   // Throws std::bad_alloc. The device can have cycles of up to "largest" frames.
   void setup( size_t bytes, UInt32 frames, UInt32 largest )
@@ -1627,8 +1629,15 @@ struct CoreQueue {
   // taken() is called.
   char *next( UInt64 &time, UInt32 frames )
   {
-    const UInt32 need = needed( frames, cycle[1], cycle[0] );
+    const UInt32 need = std::min( needed( frames, cycle[1], cycle[0] ), ( mask + 1 ) / 2 );
     UInt32 waiting = head - tail;
+    if ( !given && waiting > need ) {
+      // The output device began later. What came before is too old, and
+      // if the queue was full, newer blocks are missing.
+      const UInt32 keep = waiting > mask ? 0 : need;
+      tail += waiting - keep;
+      waiting = keep;
+    }
     if ( waiting == 0 || need > reserve ) {
       reserve = waiting < need ? 0 : waiting;
       if ( reserve == 0 ) {
@@ -1639,6 +1648,7 @@ struct CoreQueue {
     // The clocks of two devices differ, so the queue can get longer and
     // longer. It is then cut back to its length at the start.
     if ( waiting > 2 * reserve + 2 ) tail += waiting - reserve;
+    given = true;
     const UInt32 index = tail & mask;
     time = times[index];
     return &data[index * blockBytes];
@@ -2575,8 +2585,8 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       AudioValueRange range = { 0, 0 };
       UInt32 size = sizeof( range );
       AudioObjectPropertyAddress address = { kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal, KAUDIOOBJECTPROPERTYELEMENT };
-      if ( AudioObjectGetPropertyData( handle->id[i], &address, 0, NULL, &size, &range ) == noErr && range.mMaximum < 65536 )
-        largest = std::max( largest, (UInt32) range.mMaximum );
+      if ( AudioObjectGetPropertyData( handle->id[i], &address, 0, NULL, &size, &range ) == noErr )
+        largest = std::max( largest, (UInt32) std::min( range.mMaximum, 262144.0 ) );
     }
     try {
       handle->queued.setup( bufferBytes, *bufferSize, largest );
@@ -3001,6 +3011,10 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
   CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
   CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
 
+  // The end of the sound is counted in the cycles of the output device.
+  const bool inputOfTwo = stream_.mode == DUPLEX && handle->id[0] != handle->id[1] && deviceId == handle->id[1];
+  if ( inputOfTwo && handle->drainCounter ) return SUCCESS;
+
   // Check if we were draining the stream and signal is finished.
   if ( handle->drainCounter > 3 ) {
     if ( handle->drainHandled.exchange( true ) ) return SUCCESS; // once for each stop
@@ -3019,7 +3033,7 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
   CoreQueue &queued = handle->queued;
   const bool twoDevices = stream_.mode == DUPLEX && inputDevice != outputDevice;
   const bool queueInput = twoDevices && deviceId == inputDevice && queued.used;
-  if ( ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == inputDevice ) ) && !queueInput )
+  if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && inputDevice == outputDevice ) )
     handle->hostTime[1] = validHostTime( inputTime );
 
   // Read the input before invoking the user callback, so that the
@@ -3117,7 +3131,10 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     }
 
     if ( queueInput ) queued.pushed( validHostTime( inputTime ) );
-    else if ( twoDevices ) queued.direct = true;
+    else if ( twoDevices ) {
+      queued.directTime = validHostTime( inputTime );
+      queued.direct = true;
+    }
   }
 
   // Invoke user callback to get fresh output data UNLESS we are
@@ -3137,12 +3154,18 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     // A block from before the change of the size comes first.
     char *input = stream_.userBuffer[1];
     bool fromQueue = false;
-    if ( twoDevices && !queued.direct.exchange( false ) ) {
+    if ( twoDevices ) {
       UInt64 time = 0;
-      fromQueue = queued.used;
-      // The input device can be late, for example when it has just got a
-      // larger buffer. The last block is not given again.
-      input = fromQueue ? queued.next( time, stream_.bufferSize ) : queued.silence();
+      if ( queued.direct.exchange( false ) ) {
+        time = queued.directTime;
+        queued.given = true;
+      }
+      else {
+        fromQueue = queued.used;
+        // The input device can be late, for example when it has just got a
+        // larger buffer. The last block is not given again.
+        input = fromQueue ? queued.next( time, stream_.bufferSize ) : queued.silence();
+      }
       handle->hostTime[1] = time;
     }
 
@@ -3266,7 +3289,7 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     }
   }
 
-  if ( handle->drainCounter )
+  if ( handle->drainCounter && !inputOfTwo )
     handle->drainCounter++;
 
   // Make sure to only tick duplex stream time once if using two devices

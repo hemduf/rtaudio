@@ -274,9 +274,10 @@ static void testLatency( const std::string &uid, bool input )
 
 struct Times {
   RtAudio *audio;
-  std::atomic<int> count;
+  std::atomic<int> count, result;
   RtAudio::StreamTimestamps stamps[200];
   UInt64 now[200];
+  Times() : audio( NULL ), count( 0 ), result( 0 ) {}
 };
 
 static int recordTimes( void *output, void *, unsigned int nFrames, double, RtAudioStreamStatus, void *user )
@@ -289,7 +290,7 @@ static int recordTimes( void *output, void *, unsigned int nFrames, double, RtAu
     times->now[i] = AudioConvertHostTimeToNanos( AudioGetCurrentHostTime() );
     times->count = i + 1;
   }
-  return 0;
+  return times->result;
 }
 
 // An input that has the rate already, because the test changes no setting.
@@ -337,15 +338,23 @@ static void testTimestamps( const std::string &outputUid, const std::string &inp
   const double period = 1e9 * frames / rate;
   bool present = true, order = true;
   // The first callbacks are left out, because the clock of a device settles then.
+  int late = 0;
   for ( int i=50; i<200; i++ ) {
     const RtAudio::StreamTimestamps &stamp = times.stamps[i];
-    // The input of the first callbacks of two devices can still be missing.
+    // The input of two devices can come too late for a callback, which then
+    // gets silence and no time for it.
+    if ( directions == 3 && !stamp.hasInputTime ) {
+      present = present && stamp.hasOutputTime && stamp.inputTime == 0;
+      ++late;
+      continue;
+    }
     present = present && stamp.hasOutputTime == !!( directions & 1 ) && stamp.hasInputTime == !!( directions & 2 );
     if ( directions & 1 ) order = order && stamp.outputTime > times.now[i] && stamp.outputTime < times.now[i] + 1000000000ull;
     if ( directions & 2 ) order = order && stamp.inputTime < times.now[i] && stamp.inputTime + 1000000000ull > times.now[i];
   }
   CHECK( present );
   CHECK( order );
+  CHECK( late <= 3 );
   const RtAudio::StreamTimestamps &a = times.stamps[50], &b = times.stamps[199];
   if ( directions & 1 ) {
     const double measured = double( b.outputTime - a.outputTime ) / 149;
@@ -354,9 +363,12 @@ static void testTimestamps( const std::string &outputUid, const std::string &inp
               << period / 1e6 << " expected" << std::endl;
   }
   if ( directions & 2 ) {
-    const double measured = double( b.inputTime - a.inputTime ) / 149;
+    int first = 50, last = 199;
+    while ( first < 100 && !times.stamps[first].hasInputTime ) ++first;
+    while ( last > 150 && !times.stamps[last].hasInputTime ) --last;
+    const double measured = double( times.stamps[last].inputTime - times.stamps[first].inputTime ) / ( last - first );
     CHECK( std::fabs( measured / period - 1 ) < 0.01 );
-    std::cout << "  input " << ( times.now[199] - b.inputTime ) / 1e6 << " ms ago, " << measured / 1e6 << " ms apart, "
+    std::cout << "  input " << ( times.now[last] - times.stamps[last].inputTime ) / 1e6 << " ms ago, " << measured / 1e6 << " ms apart, "
               << period / 1e6 << " expected" << std::endl;
   }
 }
@@ -696,6 +708,7 @@ static void testBufferSizeOfTwo( const std::string &outputUid, std::string input
   const UInt32 before[2] = { getUInt32( ids[0], kAudioDevicePropertyBufferFrameSize ), getUInt32( ids[1], kAudioDevicePropertyBufferFrameSize ) };
   static Times times;
   times.audio = &audio;
+  times.result = 0;
   const double period = 1e9 * 256 / rate;
   for ( int side=1; side>=0; side-- ) {
     for ( UInt32 size : { 1024u, 480u, 64u } ) {
@@ -722,6 +735,24 @@ static void testBufferSizeOfTwo( const std::string &outputUid, std::string input
       audio.closeStream();
     }
   }
+
+  // The last block of the callback is played by the output device before the
+  // stream ends, however short the cycles of the input device are.
+  unsigned int frames = 256;
+  times.count = 200;
+  if ( !CHECK( audio.openStream( &output, &input, RTAUDIO_FLOAT32, rate, &frames, &recordTimes, &times ) == RTAUDIO_NO_ERROR ) ) return;
+  CHECK( setBufferSize( ids[0], 4096 ) );
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  sleepMs( 500 );
+  times.count = 0;
+  times.result = 1;
+  CHECK( waitFor( [&] { return times.count > 0; } ) );
+  const auto start = std::chrono::steady_clock::now();
+  CHECK( waitFor( [&] { return !audio.isStreamRunning(); } ) );
+  const double seconds = std::chrono::duration<double>( std::chrono::steady_clock::now() - start ).count();
+  std::cout << "  ends after " << seconds * 1000 << " ms" << std::endl;
+  CHECK( seconds > 4096.0 / rate );
+  audio.closeStream();
   for ( int i=0; i<2; i++ ) setBufferSize( ids[i], before[i] );
   CHECK( events.others == 0 );
 }

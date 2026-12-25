@@ -247,10 +247,12 @@ struct TwoDevices {
   long recorded, produced;
   long last;                    // number of the last frame that the callback got
   bool inOrder, timed, exact;
+  bool whole;                   // the frames of a block follow each other, and are newer than those before
+  long newest;                  // the largest number so far, also when some are lost
   long silent;                  // callbacks without input
 
   TwoDevices( UInt32 blockFrames, UInt32 largest )
-    : frames( blockFrames ), user( blockFrames ), recorded( 0 ), produced( 0 ), last( 0 ), inOrder( true ), timed( true ), exact( true ), silent( 0 )
+    : frames( blockFrames ), user( blockFrames ), recorded( 0 ), produced( 0 ), last( 0 ), inOrder( true ), timed( true ), exact( true ), whole( true ), newest( 0 ), silent( 0 )
   {
     const std::vector<UInt32> one( 1, 1 );
     for ( int side=0; side<2; side++ ) blocks[side].setup( side, 0, one, frames, 48000 );
@@ -288,6 +290,7 @@ struct TwoDevices {
     auto callback = [&]( const AudioBufferList *, const AudioTimeStamp *, const AudioBufferList *, const AudioTimeStamp * ) {
       const bool direct = queue.direct.exchange( false ), fromQueue = !direct && queue.used;
       UInt64 hostTime = 0;
+      if ( direct ) queue.given = true;
       const Float32 *block = direct ? user.data() : (const Float32 *) ( fromQueue ? queue.next( hostTime, frames ) : queue.silence() );
       if ( block[0] == 0 ) {
         ++silent;
@@ -296,6 +299,10 @@ struct TwoDevices {
       }
       else {
         if ( fromQueue ) timed = timed && std::fabs( (double) hostTime - ( block[0] - 1 + 1e6 ) * blocks[0].ticks ) <= 2;
+        const long first = (long) block[0];
+        whole = whole && first > newest;
+        for ( UInt32 k=0; k<frames; k++ ) whole = whole && block[k] == (Float32) ( first + (long) k );
+        newest = first + frames - 1;
         for ( UInt32 k=0; k<frames; k++ ) inOrder = inOrder && block[k] == (Float32) ++last;
       }
       if ( fromQueue ) queue.taken();
@@ -345,6 +352,29 @@ static void testTwoDevices( std::mt19937 &random )
   if ( !stream.inOrder ) std::cout << "  block " << frames << ", last sizes " << size[0] << " and " << size[1] << std::endl;
 }
 
+// An output device that begins late does not make the input late.
+static void testLateOutput()
+{
+  for ( int late : { 0, 5, 40, 400 } ) {
+    TwoDevices stream( 256, 4096 );
+    for ( int i=0; i<late; i++ ) stream.input( 1024 );
+    for ( int i=0; i<200; i++ ) {
+      if ( i % 4 == 0 ) stream.input( 1024 );
+      stream.last = stream.last ? stream.last : -1;
+      const long before = stream.silent;
+      if ( stream.last < 0 ) { // the first block says where the input begins
+        UInt64 time = 0;
+        const Float32 first = *(const Float32 *) stream.queue.next( time, 256 );
+        stream.last = first ? (long) first - 1 : 0;
+      }
+      stream.output( 256 );
+      if ( i > 100 ) CHECK( stream.silent == before );
+    }
+    CHECK( stream.inOrder );
+    CHECK( stream.recorded - stream.last <= 2 * 1024 + 3 * 256 );
+  }
+}
+
 // The same with a thread for each device, whose clocks are not in step.
 static void testThreads()
 {
@@ -357,7 +387,8 @@ static void testThreads()
   while ( !end ) stream.output( 128 );
   input.join();
   // When one thread is late, the queue may drop whole blocks or give
-  // silence. It never gives a mixture of two blocks.
+  // silence. It never gives a mixture of two blocks, or an old one.
+  CHECK( stream.whole );
   CHECK( stream.queue.used );
   CHECK( stream.timed );
 }
@@ -381,6 +412,7 @@ int main( int argc, char *argv[] )
   const int rounds = argc > 1 ? atoi( argv[1] ) : 300;
   for ( int i=0; i<rounds; i++ ) testRandom( random );
   for ( int i=0; i<rounds; i++ ) testTwoDevices( random );
+  testLateOutput();
   testThreads();
   testLayout();
   testEnd();
