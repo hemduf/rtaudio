@@ -830,11 +830,15 @@ public:
   virtual void setStreamTime( double time );
   bool isStreamOpen( void ) const { return stream_.state != STREAM_CLOSED; }
   bool isStreamRunning( void ) const { return stream_.state == STREAM_RUNNING; }
-  void setErrorCallback( RtAudioErrorCallback errorCallback ) { errorCallback_ = errorCallback; }
+  void setErrorCallback( RtAudioErrorCallback errorCallback );
   void showWarnings( bool value ) { showWarnings_ = value; }
 
 
 protected:
+
+  struct StreamGuard;
+  class StreamLock;
+  class CallbackScope;
 
   static const unsigned int MAX_SAMPLE_RATES;
   static const unsigned int SAMPLE_RATES[];
@@ -911,6 +915,7 @@ protected:
   std::vector<RtAudio::DeviceInfo> deviceList_;
   unsigned int currentDeviceId_;
   RtApiStream stream_;
+  std::shared_ptr<StreamGuard> guard_; // shared with the threads that can close the stream of a lost device
 
   /*!
     Protected, api-specific method that attempts to probe all device
@@ -933,6 +938,14 @@ protected:
                                 unsigned int firstChannel, unsigned int sampleRate,
                                 RtAudioFormat format, unsigned int *bufferSize,
                                 RtAudio::StreamOptions *options );
+
+  //! Protected common methods to close the stream of a lost device and report RTAUDIO_DEVICE_DISCONNECT.
+  void detachGuard( void );
+  static void reportLostDevice( std::shared_ptr<StreamGuard> guard, unsigned long stream );
+  static void closeLostStream( std::shared_ptr<StreamGuard> guard, unsigned long stream );
+
+  //! Protected common method that closes what is open after a failed probeDeviceOpen().
+  RtAudioErrorType openFailed( void );
 
   //! A protected function used to increment the stream time.
   void tickStreamTime( void );

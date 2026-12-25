@@ -100,3 +100,10 @@ add_executable(teststops teststops.cpp)
 target_link_libraries(teststops ${LIBRTAUDIO} ${LINKLIBS})
 
 add_test(NAME apinames COMMAND apinames)
+
+if (RTAUDIO_API_CORE)
+    add_executable(coredevice coredevice.cpp)
+    target_link_libraries(coredevice ${LIBRTAUDIO} ${LINKLIBS})
+    add_test(NAME coredevice COMMAND coredevice)
+    set_tests_properties(coredevice PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+endif()
