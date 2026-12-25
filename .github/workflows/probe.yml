@@ -1,0 +1,33 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy: { fail-fast: false, matrix: { include: [ { a: '256 4 4 5', v: 'new,0,-1 new,0,-240 new,0,-480 base', m: 1 }, { a: '256 4 4 5', v: 'new,0,-1 new,0,-240 new,0,-480 base', m: 2 }, { a: '256 4 4 5', v: 'new,0,-1 new,0,-240 new,0,-480 base', m: 3 }, { a: '256 4 4 5', v: 'new,0,-1 new,0,-240 new,0,-480 base', m: 4 }, { a: '256 4 4 5', v: 'new,0,-1 new,0,-240 new,0,-480 base', m: 5 }, { a: '256 4 4 5', v: 'new,0,-1 new,0,-240 new,0,-480 base', m: 6 }, { a: '256 4 4 5', v: 'new,0,-1 new,0,-240 new,0,-480 base', m: 7 }, { a: '256 4 4 5', v: 'new,0,-1 new,0,-240 new,0,-480 base', m: 8 }, { a: '256 1 240 1', v: 'new,0,-1', m: 1 }, { a: '256 1 240 1', v: 'new,0,-1', m: 2 }, { a: '256 1 240 1', v: 'new,0,-1', m: 3 }, { a: '256 1 240 1', v: 'new,0,-1', m: 4 }, { a: '256 1 240 1', v: 'new,0,-1', m: 5 }, { a: '256 1 240 1', v: 'new,0,-1', m: 6 }, { a: '128 1 240 1', v: 'new,0,-1', m: 1 }, { a: '480 1 240 1', v: 'new,0,-1', m: 1 }, { a: '1024 1 240 1', v: 'new,0,-1', m: 1 } ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - shell: bash
+      run: |
+        mv gaps.cpp tests/audioprobe.cpp
+        cp -r . ../base; cp base/RtAudio.cpp ../base/; ( cd ../base; mkdir -p x; cmake -B b -DRTAUDIO_API_WASAPI=ON -DRTAUDIO_API_DS=OFF -DRTAUDIO_API_ASIO=OFF -DRTAUDIO_BUILD_TESTING=ON; cmake --build b --config Release --target audioprobe -j 4 2>&1 | grep -E 'error|audioprobe' ) &
+        cmake -B b -DRTAUDIO_API_WASAPI=ON -DRTAUDIO_API_DS=OFF -DRTAUDIO_API_ASIO=OFF -DRTAUDIO_BUILD_TESTING=ON; cmake --build b --config Release --target audioprobe -j 4 2>&1 | grep -E "error|audioprobe"; wait; mv ../base/b basebuild
+    - shell: pwsh
+      run: |
+        Invoke-WebRequest https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip -OutFile v.zip
+        Expand-Archive v.zip v
+        $c = (Get-AuthenticodeSignature (Get-ChildItem v/*.cat | Select-Object -First 1)).SignerCertificate
+        $s = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher','LocalMachine')
+        $s.Open('ReadWrite'); $s.Add($c); $s.Close()
+        $p = Start-Process -FilePath v\VBCABLE_Setup_x64.exe -ArgumentList '-i','-h' -PassThru
+        $p.WaitForExit(90000)
+        Start-Service Audiosrv
+        Start-Sleep 5
+        foreach ($r in 'HKLM','HKCU') { $k = "${r}:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+          foreach ($p in $k, "$k\NonPackaged") { New-Item $p -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty $p Value Allow } }
+        $E = (Get-ChildItem -Recurse b -Filter audioprobe.exe).FullName; $B = (Get-ChildItem -Recurse basebuild -Filter audioprobe.exe).FullName
+        $a = '${{matrix.a}}'.Split(' ')
+        for ($r = 0; $r -lt [int]$a[3]; $r++) { foreach ($v in '${{matrix.v}}'.Split(' ')) {
+          $x = $v.Replace('new','0'); $P = $E; if ($v -eq 'base') { $P = $B; $x = '0,0,-1' }
+          & $P dup $a[0] $a[1] $a[2] 1 $x 2>&1 | % { "$_".Replace('SUM ', "SUM $v,") }; if ($LASTEXITCODE) { "exit $LASTEXITCODE" } } }
+        exit 0
