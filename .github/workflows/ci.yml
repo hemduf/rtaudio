@@ -78,6 +78,11 @@ jobs:
     - name: Lost device and stops (PulseAudio)
       if: matrix.api == 'pulse'
       run: timeout 200 tests/pulselost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
+    - name: Memory of the streams (PulseAudio)
+      if: matrix.api == 'pulse'
+      run: |
+        for t in devicelost streamstops; do g++ -std=c++11 -g -O1 -fsanitize=address -D__LINUX_PULSE__ -I. tests/$t.cpp RtAudio.cpp -o $t-asan -lpulse-simple -lpulse -lpthread; done
+        timeout 200 tests/pulselost.sh $PWD/devicelost-asan $PWD/streamstops-asan
     - name: Lost device and stops (PipeWire)
       if: matrix.api == 'pipe'
       run: timeout 150 dbus-run-session -- tests/pipelost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
@@ -98,7 +103,9 @@ jobs:
         && (../configure --prefix=$PWD/inst || (cat config.log; false))
         && make V=1 && make check && make install && find inst
     - name: CMake
-      run: mkdir bld-cmake && cd bld-cmake && cmake .. -DCMAKE_INSTALL_PREFIX=$PWD/inst "-DCMAKE_CXX_FLAGS=-Wvla -Werror=vla" && make VERBOSE=1 && make install && find inst
+      run: mkdir bld-cmake && cd bld-cmake && cmake .. -DCMAKE_INSTALL_PREFIX=$PWD/inst -DRTAUDIO_BUILD_TESTING=ON "-DCMAKE_CXX_FLAGS=-Wvla -Werror=vla" && make VERBOSE=1 && make install && find inst
+    - name: Tests without a device
+      run: cd bld-cmake && ctest --output-on-failure -R 'apinames|coreblocks'
     - name: Meson
       run: meson bld-meson --prefix=$PWD/bld-meson/inst && cd bld-meson && ninja -j1 -v install && find inst
 

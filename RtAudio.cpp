@@ -1580,7 +1580,6 @@ struct CoreBlocks {
   }
 };
 
-// A structure to hold various information related to the CoreAudio API
 // The input of a duplex stream on two devices, on its way from the thread
 // of one to the thread of the other.
 //
@@ -1655,6 +1654,7 @@ struct CoreQueue {
   }
 };
 
+// A structure to hold various information related to the CoreAudio API
 // implementation.
 struct CoreHandle {
   AudioDeviceID id[2];    // device ids
@@ -1668,8 +1668,8 @@ struct CoreHandle {
   std::atomic<UInt64> hostTime[2]; // of the buffers of the current callback, 0 if the system gives none
   std::shared_ptr<CoreShared> shared;
   CoreBlocks blocks;      // used when the device has another buffer size than the stream
-  dispatch_queue_t queue; // runs the listeners, one at a time
   CoreQueue queued;       // the same for the input of a duplex stream on two devices
+  dispatch_queue_t queue; // runs the listeners, one at a time
   AudioObjectPropertyListenerBlock xrunListener[2];
   AudioObjectPropertyListenerBlock disconnectListener[2];
 
@@ -2569,7 +2569,6 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     goto error;
   }
 
-  // If possible, we will make use of the CoreAudio stream buffers as
   if ( stream_.mode == OUTPUT && mode == INPUT && handle->id[0] != id ) {
     UInt32 largest = 4096;
     for ( int i=0; i<2; i++ ) {
@@ -2588,6 +2587,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
   }
 
+  // If possible, we will make use of the CoreAudio stream buffers as
   // "device buffers".  However, we can't do this if using multiple
   // streams.
   if ( stream_.doConvertBuffer[mode] && handle->nStreams[mode] > 1 ) {
@@ -2807,8 +2807,8 @@ RtAudioErrorType RtApiCore :: startStream( void )
   handle->hostTime[0] = 0; // no times from before the stop
   handle->hostTime[1] = 0;
   handle->blocks.reset();
-  {
   handle->queued.reset();
+  {
     std::lock_guard<std::mutex> drainLock( handle->shared->mutex );
     handle->shared->drained = false;
   }
@@ -2965,17 +2965,17 @@ void RtApiCore :: cycleEvent( AudioDeviceID deviceId,
   const bool hasOutput = stream_.mode == OUTPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[0] );
   const bool hasInput = stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[1] );
   if ( ( !hasOutput || handle->blocks.fits( outBufferList, 0 ) ) && ( !hasInput || handle->blocks.fits( inBufferList, 1 ) ) ) {
-    callbackEvent( deviceId, inBufferList, inputTime, outBufferList, outputTime );
     if ( hasInput != hasOutput ) handle->queued.cycle[hasInput] = stream_.bufferSize;
+    callbackEvent( deviceId, inBufferList, inputTime, outBufferList, outputTime );
     return;
   }
 
-  handle->blocks.run( inBufferList, inputTime, outBufferList, outputTime, hasInput, hasOutput,
   if ( stream_.mode == DUPLEX && hasInput != hasOutput ) {
     handle->queued.cycle[hasInput] = hasInput ? handle->blocks.available( inBufferList, 1 ) : handle->blocks.available( outBufferList, 0 );
     handle->queued.used = true;
   }
   const unsigned long stream = guard_->stream;
+  handle->blocks.run( inBufferList, inputTime, outBufferList, outputTime, hasInput, hasOutput,
     [&]( const AudioBufferList *in, const AudioTimeStamp *inTime, const AudioBufferList *out, const AudioTimeStamp *outTime ) {
       callbackEvent( deviceId, in, inTime, out, outTime );
       if ( guard_->stream != stream || stream_.apiHandle != handle ) return CoreBlocks::CLOSED; // closed by the callback of the user
@@ -3115,10 +3115,10 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
                        stream_.convertInfo[1] );
       }
     }
-  }
 
     if ( queueInput ) queued.pushed( validHostTime( inputTime ) );
     else if ( twoDevices ) queued.direct = true;
+  }
 
   // Invoke user callback to get fresh output data UNLESS we are
   // draining stream or duplex mode AND the input/output devices are
@@ -13068,6 +13068,7 @@ void RtApiPipe :: processInput( void *data )
 
   if ( api->output || planar )
   {
+    // in this order: a larger buffer can come at any moment.
     frames = std::min( frames, staging.capacity / stride );
     char *target = staging.data;
     samples = target;
@@ -13118,7 +13119,6 @@ void RtApiPipe :: processInput( void *data )
 // be evenly interleaved for linked streams, it does not guarantee that the
 // input callback will be called first.
 void RtApiPipe :: processOutput( void *data )
-    // in this order: a larger buffer can come at any moment.
 {
   RtApiPipe *api = (RtApiPipe *)data;
 

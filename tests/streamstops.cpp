@@ -66,8 +66,10 @@ template <typename Condition> static bool waitFor( Condition condition, int ms =
 
 struct Events {
   std::atomic<int> callbacks, inside, errors, result, sleepUs;
+  std::atomic<int> call;            // 1 or 2: the callback calls stopStream() or abortStream()
+  RtAudio *audio;
   std::string text;
-  Events() : callbacks( 0 ), inside( 0 ), errors( 0 ), result( 0 ), sleepUs( 0 ) {}
+  Events() : callbacks( 0 ), inside( 0 ), errors( 0 ), result( 0 ), sleepUs( 0 ), call( 0 ), audio( NULL ) {}
 
   RtAudioErrorCallback report()
   {
@@ -86,7 +88,9 @@ static int silence( void *output, void *, unsigned int frames, double, RtAudioSt
   if ( events->sleepUs ) std::this_thread::sleep_for( std::chrono::microseconds( events->sleepUs ) );
   if ( output ) memset( output, 0, frames * 2 * sizeof( float ) );
   events->callbacks++;
-  const int result = events->result;
+  const int result = events->result, call = events->call.exchange( 0 );
+  if ( call == 1 ) events->audio->stopStream();
+  if ( call == 2 ) events->audio->abortStream();
   events->inside--;
   return result;
 }
@@ -104,13 +108,15 @@ static unsigned int find( RtAudio &audio, const std::string &uid, bool input )
   return 0;
 }
 
-static RtAudioErrorType open( RtAudio &audio, Events &events, unsigned int frames = 256 )
+static RtAudioErrorType open( RtAudio &audio, Events &events, unsigned int frames = 256, bool interleaved = true )
 {
   RtAudio::StreamParameters output;
   output.deviceId = find( audio, outputUid, false );
   output.nChannels = 2;
   const unsigned int rate = audio.getDeviceInfo( output.deviceId ).preferredSampleRate;
-  return audio.openStream( &output, NULL, RTAUDIO_FLOAT32, rate, &frames, &silence, &events );
+  RtAudio::StreamOptions options;
+  if ( !interleaved ) options.flags = RTAUDIO_NONINTERLEAVED;
+  return audio.openStream( &output, NULL, RTAUDIO_FLOAT32, rate, &frames, &silence, &events, &options );
 }
 
 static void testRates()
@@ -158,6 +164,52 @@ static void testCallbackStops()
   if ( !CHECK( events.errors == 0 ) ) std::cout << "  " << events.text << std::endl;
 }
 
+// The callback calls the functions itself, instead of giving a result. The
+// stream ends the same way, and can be started again or closed.
+static void testStopsInside()
+{
+  std::cout << "stops inside of the callback" << std::endl;
+  Events events;
+  for ( int i=0; i<6; i++ ) {
+    RtAudio audio( api, events.report() );
+    events.audio = &audio;
+    if ( !CHECK( open( audio, events ) == RTAUDIO_NO_ERROR ) ) return;
+    for ( int start=0; start<2; start++ ) {
+      events.callbacks = 0;
+      if ( !CHECK( audio.startStream() == RTAUDIO_NO_ERROR ) ) return;
+      if ( !CHECK( waitFor( [&] { return events.callbacks > 4; } ) ) ) return;
+      events.call = 1 + i % 2;
+      if ( !CHECK( waitFor( [&] { return events.call == 0; } ) ) ) return;
+      if ( start == 0 || i % 3 == 0 ) CHECK( waitFor( [&] { return !audio.isStreamRunning(); } ) );
+    }
+    if ( i < 4 ) { // otherwise the destructor does it
+      audio.closeStream();
+      CHECK( !audio.isStreamOpen() );
+    }
+  }
+  if ( !CHECK( events.errors == 0 ) ) std::cout << "  " << events.text << std::endl;
+}
+
+// Nothing of a stream that could not be opened stays behind.
+static void testFailedOpen()
+{
+  std::cout << "open that fails" << std::endl;
+  Events events;
+  RtAudio audio( api, events.report() );
+  RtAudio::StreamParameters output;
+  output.deviceId = find( audio, outputUid, false );
+  output.nChannels = 2;
+  unsigned int frames = 256;
+  const RtAudioErrorType result = audio.openStream( &output, NULL, RTAUDIO_FLOAT32, 100000000, &frames, &silence, &events );
+  std::cout << "  result " << result << std::endl;
+  // Some systems convert each rate.
+  if ( result == RTAUDIO_NO_ERROR ) audio.closeStream();
+  else CHECK( events.errors == 1 );
+  CHECK( !audio.isStreamOpen() );
+  CHECK( open( audio, events ) == RTAUDIO_NO_ERROR );
+  audio.closeStream();
+}
+
 // All functions at random moments, while the callback ends the stream too.
 static void testRandom( double seconds )
 {
@@ -170,7 +222,7 @@ static void testRandom( double seconds )
     {
       RtAudio audio( api, events.report() );
       for ( int opened=0; opened<3; opened++ ) {
-        if ( !CHECK( open( audio, events, random() % 2 ? 128 : 1024 ) == RTAUDIO_NO_ERROR ) ) return;
+        if ( !CHECK( open( audio, events, random() % 2 ? 128 : 1024, random() % 2 ) == RTAUDIO_NO_ERROR ) ) return;
         for ( int i=0; i<4; i++ ) {
           events.result = 0;
           events.sleepUs = random() % 4 == 0 ? random() % 8000 : 0;
@@ -237,10 +289,11 @@ static void testMemory()
 struct Signal {
   long total;                       // frames that the callback gives before it ends the stream
   std::atomic<long> given, recorded;
+  std::atomic<bool> begin;          // silence is played until then
   std::atomic<bool> after;          // a buffer from after the end was heard
   std::vector<float> heard;
   std::atomic<size_t> count;
-  Signal( long frames ) : total( frames ), given( 0 ), recorded( 0 ), after( false ), heard( 2 * frames ), count( 0 ) {}
+  Signal( long frames ) : total( frames ), given( 0 ), recorded( 0 ), begin( false ), after( false ), heard( 2 * frames ), count( 0 ) {}
 };
 
 // The level says which frame it is, also when the system changes the rate.
@@ -248,6 +301,10 @@ static int play( void *output, void *, unsigned int frames, double, RtAudioStrea
 {
   Signal *signal = static_cast<Signal *>( data );
   float *samples = (float *) output;
+  if ( !signal->begin ) {
+    memset( output, 0, frames * 2 * sizeof( float ) );
+    return 0;
+  }
   for ( unsigned int i=0; i<frames; i++, signal->given++ )
     samples[2*i] = samples[2*i+1] = signal->given < signal->total ? 0.25f + 0.2f * signal->given / signal->total : -0.25f;
   return signal->given >= signal->total ? 1 : 0;
@@ -270,24 +327,27 @@ static int record( void *, void *input, unsigned int frames, double, RtAudioStre
 static void testEnd( const std::string &inputUid )
 {
   std::cout << "end of the sound" << std::endl;
-  int complete = 0;
-  for ( int round=0; round<5; round++ ) {
+  int complete = 0, disturbed = 0;
+  for ( int round=0; complete<5 && round<15; round++ ) {
     Events events;
-    RtAudio player( api, events.report() ), recorder( api, events.report() );
+    RtAudio player( api, events.report() );
     RtAudio::StreamParameters output, input;
     output.deviceId = find( player, outputUid, false );
-    input.deviceId = find( recorder, inputUid, true );
     output.nChannels = input.nChannels = 2;
     const unsigned int rate = player.getDeviceInfo( output.deviceId ).preferredSampleRate;
     unsigned int frames = 256, inputFrames = 256;
     Signal signal( ( 40 + round ) * 256 );
     if ( !CHECK( player.openStream( &output, NULL, RTAUDIO_FLOAT32, rate, &frames, &play, &signal ) == RTAUDIO_NO_ERROR ) ) return;
+    // With JACK, the player can be the input.
+    RtAudio recorder( api, events.report() );
+    input.deviceId = find( recorder, inputUid, true );
     if ( !CHECK( recorder.openStream( NULL, &input, RTAUDIO_FLOAT32, rate, &inputFrames, &record, &signal ) == RTAUDIO_NO_ERROR ) ) return;
     if ( !CHECK( frames == 256 ) ) return;
-    CHECK( recorder.startStream() == RTAUDIO_NO_ERROR );
-    // Some systems give no input before something is played.
-    waitFor( [&] { return signal.recorded > (long) rate / 5; }, 1000 );
+    // The player is first, because some systems give no input before.
     CHECK( player.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( recorder.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return signal.recorded > (long) rate / 2; } ) );
+    signal.begin = true;
     CHECK( waitFor( [&] { return !player.isStreamRunning(); } ) );
     sleepMs( 500 );
     recorder.closeStream();
@@ -306,11 +366,13 @@ static void testEnd( const std::string &inputUid )
     const long missing = signal.total - first - heard;
     std::cout << "  " << heard << " of " << signal.total << " frames, " << first << " missing at the start, " << missing
               << " at the end" << ( continuous ? "" : ", not continuous" ) << std::endl;
-    // The start is only printed: the monitor of a sink begins a little later.
-    if ( continuous && std::labs( missing ) <= 4 ) ++complete;
+    // A busy machine can lose samples in the middle. Such a round says
+    // nothing about the end and is done again; all others must be right.
+    if ( !continuous ) ++disturbed;
+    else if ( CHECK( std::labs( missing ) <= 4 && std::labs( first ) <= 4 ) ) ++complete;
   }
-  // A busy machine can lose samples in one round, but not in all of them.
-  CHECK( complete > 0 );
+  std::cout << "  " << complete << " rounds complete, " << disturbed << " with lost samples in the middle" << std::endl;
+  CHECK( complete == 5 );
 }
 
 int main( int argc, char *argv[] )
@@ -328,7 +390,7 @@ int main( int argc, char *argv[] )
   if ( argc > 3 ) outputUid = argv[3];
 
   std::thread( [seconds] { // a hang is a failure
-    std::this_thread::sleep_for( std::chrono::duration<double>( seconds + 60 ) );
+    std::this_thread::sleep_for( std::chrono::duration<double>( seconds + 90 ) );
     std::cout << "FAILED: hangs" << std::endl;
     std::_Exit( 1 );
   } ).detach();
@@ -344,6 +406,8 @@ int main( int argc, char *argv[] )
 
   testRates();
   testCallbackStops();
+  testStopsInside();
+  testFailedOpen();
   testRandom( seconds );
 #if defined(_WIN32)
   testMemory();

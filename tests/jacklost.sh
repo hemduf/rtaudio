@@ -56,7 +56,8 @@ done
 if [ -n "$stops" ]; then
   echo "== stops"
   start_server
-  "$stops" jack 10 || failures=$((failures + 1))
+  # The recorder is connected to the player itself, so it hears each sample.
+  "$stops" jack 10 "" RtApiJack || failures=$((failures + 1))
 fi
 
 [ $failures -eq 0 ] && echo passed || echo "$failures failed"
