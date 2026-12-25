@@ -3626,10 +3626,24 @@ static void jackLost( JackHandle *handle )
 static void jackShutdown( void *handlePointer )
 {
   JackHandle *handle = (JackHandle *) handlePointer;
-  handle->notices++;
+  Notice notice( handle->notices );
   handle->noticed = true;
+  // JACK can cancel this thread, which still runs the destructor.
+  struct Notice {
+    std::atomic<int> &count;
+    explicit Notice( std::atomic<int> &notices ) : count( notices ) { count++; }
+    ~Notice() { count--; }
+  };
   if ( !handle->leaving ) jackLost( handle ); // otherwise jackDeactivate() looks at it
-  handle->notices--;
+}
+
+// From now on JACK does not use the handle. The process thread must have
+// ended. JACK reads the function before its argument, so the argument stays.
+static void jackForget( JackHandle *handle )
+{
+  handle->leaving = true;
+  jack_on_shutdown( handle->client, NULL, (void *) handle );
+  while ( handle->notices > 0 ) usleep( 500 );
 }
 
 static int jackXrun( void *infoPointer )
@@ -3874,7 +3888,7 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
  error:
   if ( handle ) {
-    handle->leaving = true;
+    jackForget( handle );
     jack_client_close( handle->client );
     pthread_cond_destroy( &handle->condition );
 
@@ -3950,8 +3964,7 @@ void RtApiJack :: closeStream( void )
     jackQuiet( handle );
     if ( stream_.state == STREAM_RUNNING || stream_.state == STREAM_STOPPING )
       jack_deactivate( handle->client );
-    jack_on_shutdown( handle->client, NULL, NULL );
-    while ( handle->notices > 0 ) usleep( 500 );
+    jackForget( handle );
 
     if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
       for ( unsigned int i=0; i<stream_.nUserChannels[0]; i++ )
