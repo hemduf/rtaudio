@@ -1401,7 +1401,8 @@ struct CoreShared {
 // size they have from openStream(), so the samples pass through one block
 // for each direction then. Nothing is lost or repeated. A duplex stream on
 // one device needs some frames in reserve: they are silence, put into the
-// input once after the size has changed.
+// input once after the size has changed. With two devices, CoreQueue does
+// that.
 struct CoreBlocks {
   enum Result { NEXT, PAUSE, CLOSED };
 
@@ -1539,7 +1540,7 @@ struct CoreBlocks {
         fill[1] += missing;
       }
     }
-    cycle = count;
+    if ( hasInput && hasOutput ) cycle = count;
 
     UInt32 written = 0, taken = 0;
     bool pause = false;
@@ -1579,6 +1580,80 @@ struct CoreBlocks {
 };
 
 // A structure to hold various information related to the CoreAudio API
+// The input of a duplex stream on two devices, on its way from the thread
+// of one to the thread of the other.
+//
+// While both devices have the buffer size of the stream, each block goes
+// over in the buffer of the user. After another size was set, one device
+// gives or needs several blocks at once, and they wait here from then on
+// until the stream stops. The callback gets silence once, until so many
+// blocks wait that neither device has to wait for the other.
+struct CoreQueue {
+  std::atomic<bool> used;         // set by the first device with another size
+  std::atomic<bool> direct;       // the buffer of the user has a block that the callback did not get
+  std::atomic<UInt32> cycle[2];   // frames of the last cycle of each device
+  std::atomic<UInt32> head, tail; // number of blocks put in and taken out
+  UInt32 mask;                    // capacity - 1, a power of two
+  size_t blockBytes;
+  std::vector<char> data;         // the blocks, and one more for the silence
+  std::vector<UInt64> times;      // of the first frame of each block
+  UInt32 reserve;                 // blocks that waited when the callback got the first one, or 0
+
+  CoreQueue() : mask( 0 ), blockBytes( 0 ) { cycle[0] = cycle[1] = 0; reset(); }
+
+  void reset( void ) { used = direct = false; head = tail = 0; reserve = 0; }
+
+  // Throws std::bad_alloc. The device can have cycles of up to "largest" frames.
+  void setup( size_t bytes, UInt32 frames, UInt32 largest )
+  {
+    UInt32 capacity = 1;
+    while ( capacity < 4 * needed( frames, largest, largest ) ) capacity *= 2;
+    mask = capacity - 1;
+    blockBytes = bytes;
+    data.assign( bytes * ( capacity + 1 ), 0 );
+    times.assign( capacity, 0 );
+  }
+
+  // Blocks that must wait before a cycle of the output, whenever the next
+  // cycle of the input comes.
+  static UInt32 needed( UInt32 frames, UInt32 input, UInt32 output ) { return ( input + output + frames - 1 ) / frames + 1; }
+
+  // The place for the next block, or NULL if the output device has not
+  // taken any for a long time. Followed by pushed().
+  char *slot( void ) { return head - tail > mask ? NULL : &data[( head & mask ) * blockBytes]; }
+  void pushed( UInt64 time ) { times[head & mask] = time; head++; }
+
+  // The next block for the callback, or silence. It stays as it is until
+  // taken() is called.
+  char *next( UInt64 &time, UInt32 frames )
+  {
+    const UInt32 need = needed( frames, cycle[1], cycle[0] );
+    UInt32 waiting = head - tail;
+    if ( waiting == 0 || need > reserve ) {
+      reserve = waiting < need ? 0 : waiting;
+      if ( reserve == 0 ) {
+        time = 0;
+        return silence();
+      }
+    }
+    // The clocks of two devices differ, so the queue can get longer and
+    // longer. It is then cut back to its length at the start.
+    if ( waiting > 2 * reserve + 2 ) tail += waiting - reserve;
+    const UInt32 index = tail & mask;
+    time = times[index];
+    return &data[index * blockBytes];
+  }
+
+  void taken( void ) { if ( reserve ) tail++; }
+
+  char *silence( void )
+  {
+    char *block = &data[( (size_t) mask + 1 ) * blockBytes];
+    memset( block, 0, blockBytes );
+    return block;
+  }
+};
+
 // implementation.
 struct CoreHandle {
   AudioDeviceID id[2];    // device ids
@@ -1593,6 +1668,7 @@ struct CoreHandle {
   std::shared_ptr<CoreShared> shared;
   CoreBlocks blocks;      // used when the device has another buffer size than the stream
   dispatch_queue_t queue; // runs the listeners, one at a time
+  CoreQueue queued;       // the same for the input of a duplex stream on two devices
   AudioObjectPropertyListenerBlock xrunListener[2];
   AudioObjectPropertyListenerBlock disconnectListener[2];
 
@@ -2493,6 +2569,24 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   }
 
   // If possible, we will make use of the CoreAudio stream buffers as
+  if ( stream_.mode == OUTPUT && mode == INPUT && handle->id[0] != id ) {
+    UInt32 largest = 4096;
+    for ( int i=0; i<2; i++ ) {
+      AudioValueRange range = { 0, 0 };
+      UInt32 size = sizeof( range );
+      AudioObjectPropertyAddress address = { kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal, KAUDIOOBJECTPROPERTYELEMENT };
+      if ( AudioObjectGetPropertyData( handle->id[i], &address, 0, NULL, &size, &range ) == noErr && range.mMaximum < 65536 )
+        largest = std::max( largest, (UInt32) range.mMaximum );
+    }
+    try {
+      handle->queued.setup( bufferBytes, *bufferSize, largest );
+    }
+    catch ( std::bad_alloc& ) {
+      errorText_ = "RtApiCore::probeDeviceOpen: error allocating queue memory.";
+      goto error;
+    }
+  }
+
   // "device buffers".  However, we can't do this if using multiple
   // streams.
   if ( stream_.doConvertBuffer[mode] && handle->nStreams[mode] > 1 ) {
@@ -2713,6 +2807,7 @@ RtAudioErrorType RtApiCore :: startStream( void )
   handle->hostTime[1] = 0;
   handle->blocks.reset();
   {
+  handle->queued.reset();
     std::lock_guard<std::mutex> drainLock( handle->shared->mutex );
     handle->shared->drained = false;
   }
@@ -2870,13 +2965,19 @@ void RtApiCore :: cycleEvent( AudioDeviceID deviceId,
   const bool hasInput = stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[1] );
   if ( ( !hasOutput || handle->blocks.fits( outBufferList, 0 ) ) && ( !hasInput || handle->blocks.fits( inBufferList, 1 ) ) ) {
     callbackEvent( deviceId, inBufferList, inputTime, outBufferList, outputTime );
+    if ( hasInput != hasOutput ) handle->queued.cycle[hasInput] = stream_.bufferSize;
     return;
   }
 
   handle->blocks.run( inBufferList, inputTime, outBufferList, outputTime, hasInput, hasOutput,
+  if ( stream_.mode == DUPLEX && hasInput != hasOutput ) {
+    handle->queued.cycle[hasInput] = hasInput ? handle->blocks.available( inBufferList, 1 ) : handle->blocks.available( outBufferList, 0 );
+    handle->queued.used = true;
+  }
+  const unsigned long stream = guard_->stream;
     [&]( const AudioBufferList *in, const AudioTimeStamp *inTime, const AudioBufferList *out, const AudioTimeStamp *outTime ) {
       callbackEvent( deviceId, in, inTime, out, outTime );
-      if ( stream_.apiHandle != handle ) return CoreBlocks::CLOSED; // closed by the callback of the user
+      if ( guard_->stream != stream || stream_.apiHandle != handle ) return CoreBlocks::CLOSED; // closed by the callback of the user
       // The end of the sound is counted in cycles of the device, because
       // the device plays the last one while it asks for the next.
       return handle->drainCounter > 1 ? CoreBlocks::PAUSE : CoreBlocks::NEXT;
@@ -2914,7 +3015,10 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
   // the callback of the output device passes both on.
   if ( stream_.mode == OUTPUT || ( stream_.mode == DUPLEX && deviceId == outputDevice ) )
     handle->hostTime[0] = validHostTime( outputTime );
-  if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == inputDevice ) )
+  CoreQueue &queued = handle->queued;
+  const bool twoDevices = stream_.mode == DUPLEX && inputDevice != outputDevice;
+  const bool queueInput = twoDevices && deviceId == inputDevice && queued.used;
+  if ( ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == inputDevice ) ) && !queueInput )
     handle->hostTime[1] = validHostTime( inputTime );
 
   // Read the input before invoking the user callback, so that the
@@ -2922,23 +3026,24 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
   // of the previous one. With two different devices, this function
   // is called separately for the input device and only stores the
   // input here. Don't bother draining input.
-  if ( handle->drainCounter == 0 &&
+  char *inputBuffer = queueInput ? queued.slot() : stream_.userBuffer[1];
+  if ( handle->drainCounter == 0 && inputBuffer &&
        ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == inputDevice ) ) ) {
 
     if ( handle->nStreams[1] == 1 ) {
       if ( stream_.doConvertBuffer[1] ) { // convert directly from CoreAudio stream buffer
-        convertBuffer( stream_.userBuffer[1],
+        convertBuffer( inputBuffer,
                        (char *) inBufferList->mBuffers[handle->iStream[1]].mData,
                        stream_.convertInfo[1] );
       }
       else { // copy to user buffer
-        memcpy( stream_.userBuffer[1],
+        memcpy( inputBuffer,
                 inBufferList->mBuffers[handle->iStream[1]].mData,
                 inBufferList->mBuffers[handle->iStream[1]].mDataByteSize );
       }
     }
     else { // read from multiple streams
-      Float32 *outBuffer = (Float32 *) stream_.userBuffer[1];
+      Float32 *outBuffer = (Float32 *) inputBuffer;
       if ( stream_.doConvertBuffer[1] ) outBuffer = (Float32 *) stream_.deviceBuffer;
 
       if ( stream_.deviceInterleaved[1] == false ) { // mono mode
@@ -3004,12 +3109,15 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
       }
 
       if ( stream_.doConvertBuffer[1] ) { // convert from our internal "device" buffer
-        convertBuffer( stream_.userBuffer[1],
+        convertBuffer( inputBuffer,
                        stream_.deviceBuffer,
                        stream_.convertInfo[1] );
       }
     }
   }
+
+    if ( queueInput ) queued.pushed( validHostTime( inputTime ) );
+    else if ( twoDevices ) queued.direct = true;
 
   // Invoke user callback to get fresh output data UNLESS we are
   // draining stream or duplex mode AND the input/output devices are
@@ -3025,9 +3133,23 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     if ( stream_.mode != INPUT && outputXrun ) status |= RTAUDIO_OUTPUT_UNDERFLOW;
     if ( stream_.mode != OUTPUT && inputXrun ) status |= RTAUDIO_INPUT_OVERFLOW;
 
-    int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
+    // A block from before the change of the size comes first.
+    char *input = stream_.userBuffer[1];
+    bool fromQueue = false;
+    if ( twoDevices && !queued.direct.exchange( false ) ) {
+      UInt64 time = 0;
+      fromQueue = queued.used;
+      // The input device can be late, for example when it has just got a
+      // larger buffer. The last block is not given again.
+      input = fromQueue ? queued.next( time, stream_.bufferSize ) : queued.silence();
+      handle->hostTime[1] = time;
+    }
+
+    const unsigned long stream = guard_->stream;
+    int cbReturnValue = callback( stream_.userBuffer[0], input,
                                   stream_.bufferSize, streamTime, status, info->userData );
-    if ( stream_.apiHandle != handle ) return SUCCESS; // the callback has closed the stream
+    if ( guard_->stream != stream || stream_.apiHandle != handle ) return SUCCESS; // the callback has closed the stream
+    if ( fromQueue ) queued.taken();
     if ( cbReturnValue == 2 ) {
       // If an external stopStream() started a drain meanwhile, it is
       // waiting; we are aborting, so wake it now.

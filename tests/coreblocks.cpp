@@ -236,6 +236,132 @@ static void testEnd()
   CHECK( calls == 1 );
 }
 
+// A duplex stream on two devices: the input comes in the cycles of one, the
+// callback runs in those of the other. The test plays both, in the order of
+// their clocks, and changes the sizes at random moments.
+struct TwoDevices {
+  UInt32 frames;
+  CoreBlocks blocks[2];         // of the output and of the input; they share no data
+  CoreQueue queue;
+  std::vector<Float32> user;    // the buffer of the user
+  long recorded, produced;
+  long last;                    // number of the last frame that the callback got
+  bool inOrder, timed, exact;
+  long silent;                  // callbacks without input
+
+  TwoDevices( UInt32 blockFrames, UInt32 largest )
+    : frames( blockFrames ), user( blockFrames ), recorded( 0 ), produced( 0 ), last( 0 ), inOrder( true ), timed( true ), exact( true ), silent( 0 )
+  {
+    const std::vector<UInt32> one( 1, 1 );
+    for ( int side=0; side<2; side++ ) blocks[side].setup( side, 0, one, frames, 48000 );
+    queue.setup( frames * sizeof( Float32 ), frames, largest );
+  }
+
+  void input( UInt32 count )
+  {
+    Cycle cycle( 0, std::vector<UInt32>( 1, 1 ), count );
+    for ( UInt32 k=0; k<count; k++ ) cycle.data[0][k] = sample( recorded + k, 0, 0 );
+    const AudioTimeStamp time = stampAt( recorded, blocks[1].ticks );
+    recorded += count;
+    auto store = [&]( const AudioBufferList *in, const AudioTimeStamp *inTime, const AudioBufferList *, const AudioTimeStamp * ) {
+      const bool queued = queue.used;
+      Float32 *to = queued ? (Float32 *) queue.slot() : user.data();
+      if ( to ) {
+        memcpy( to, in->mBuffers[0].mData, frames * sizeof( Float32 ) );
+        if ( queued ) queue.pushed( inTime->mHostTime );
+        else queue.direct = true;
+      }
+      return CoreBlocks::NEXT;
+    };
+    queue.cycle[1] = count;
+    if ( blocks[1].fits( cycle.list(), 1 ) ) store( cycle.list(), &time, NULL, NULL );
+    else {
+      queue.used = true;
+      blocks[1].run( cycle.list(), &time, NULL, NULL, true, false, store );
+    }
+  }
+
+  void output( UInt32 count )
+  {
+    Cycle cycle( 0, std::vector<UInt32>( 1, 1 ), count );
+    const AudioTimeStamp time = stampAt( 0, blocks[0].ticks );
+    auto callback = [&]( const AudioBufferList *, const AudioTimeStamp *, const AudioBufferList *, const AudioTimeStamp * ) {
+      const bool direct = queue.direct.exchange( false ), fromQueue = !direct && queue.used;
+      UInt64 hostTime = 0;
+      const Float32 *block = direct ? user.data() : (const Float32 *) ( fromQueue ? queue.next( hostTime, frames ) : queue.silence() );
+      if ( block[0] == 0 ) {
+        ++silent;
+        timed = timed && hostTime == 0;
+        for ( UInt32 k=0; k<frames; k++ ) exact = exact && block[k] == 0;
+      }
+      else {
+        if ( fromQueue ) timed = timed && std::fabs( (double) hostTime - ( block[0] - 1 + 1e6 ) * blocks[0].ticks ) <= 2;
+        for ( UInt32 k=0; k<frames; k++ ) inOrder = inOrder && block[k] == (Float32) ++last;
+      }
+      if ( fromQueue ) queue.taken();
+      return CoreBlocks::NEXT;
+    };
+    queue.cycle[0] = count;
+    if ( blocks[0].fits( cycle.list(), 0 ) ) callback( NULL, NULL, cycle.list(), &time );
+    else {
+      queue.used = true;
+      blocks[0].run( NULL, NULL, cycle.list(), &time, false, true, callback );
+    }
+  }
+};
+
+static void testTwoDevices( std::mt19937 &random )
+{
+  static const UInt32 SIZES[] = { 64, 128, 256, 441, 480, 512, 1024, 2048, 4096 };
+  const UInt32 frames = SIZES[random() % 7];
+  TwoDevices stream( frames, 4096 );
+  UInt32 size[2] = { frames, frames };
+  UInt32 recording = frames;
+  long next[2] = { frames / 2, 0 }; // the output comes in the middle between two inputs
+  int changes = 0;
+  long silentBefore = 0;
+  bool silentOnlyAfterChange = true;
+  int quiet = 0;                    // cycles since the last change
+  for ( int step=0; step<600; step++ ) {
+    if ( random() % 100 == 0 && step > 4 ) {
+      size[random() % 2] = SIZES[random() % 9];
+      ++changes;
+      quiet = 0;
+    }
+    if ( next[1] <= next[0] ) { // these frames were recorded since the last time
+      stream.input( recording );
+      recording = size[1];
+      next[1] += recording;
+    }
+    else { stream.output( size[0] ); next[0] += size[0]; }
+    if ( ++quiet > 300 ) silentOnlyAfterChange = silentOnlyAfterChange && stream.silent == silentBefore;
+    silentBefore = stream.silent;
+  }
+  CHECK( stream.inOrder );
+  CHECK( stream.timed );
+  CHECK( stream.exact );
+  CHECK( silentOnlyAfterChange );
+  CHECK( changes > 0 || stream.silent == 0 );
+  if ( !stream.inOrder ) std::cout << "  block " << frames << ", last sizes " << size[0] << " and " << size[1] << std::endl;
+}
+
+// The same with a thread for each device, whose clocks are not in step.
+static void testThreads()
+{
+  TwoDevices stream( 128, 4096 );
+  std::atomic<bool> end( false );
+  std::thread input( [&] {
+    for ( int i=0; i<20000; i++ ) { stream.input( 512 ); std::this_thread::yield(); }
+    end = true;
+  } );
+  while ( !end ) stream.output( 128 );
+  input.join();
+  // When one thread is late, the queue may drop whole blocks or give
+  // silence. It never gives a mixture of two blocks.
+  CHECK( stream.queue.used );
+  CHECK( stream.timed );
+}
+
 // A notice about an earlier stream does not hide the loss of this one.
 struct Guards : public RtApi {
   static void test()
@@ -254,6 +380,8 @@ int main( int argc, char *argv[] )
   std::mt19937 random( 1822 );
   const int rounds = argc > 1 ? atoi( argv[1] ) : 300;
   for ( int i=0; i<rounds; i++ ) testRandom( random );
+  for ( int i=0; i<rounds; i++ ) testTwoDevices( random );
+  testThreads();
   testLayout();
   testEnd();
   Guards::test();

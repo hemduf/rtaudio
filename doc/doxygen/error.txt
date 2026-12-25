@@ -6,12 +6,12 @@ RtAudio no longer makes use of C++ exceptions.  Instead, the functions RtAudio::
 
 If the device of an open stream is unplugged or disappears for another reason, the stream is closed and RTAUDIO_DEVICE_DISCONNECT is reported once through the RtAudioErrorCallback(). With CoreAudio, WASAPI, ALSA, PulseAudio, PipeWire and Jack, the callback runs on a thread of its own after the stream was closed, so it can open a stream on another device or destroy the RtAudio object. RtAudio::openStream() starts this thread, and returns RTAUDIO_THREAD_ERROR if that is not possible, so a loss can always be reported. The thread ends with the RtAudio object. A function that finds the loss first, for example RtAudio::startStream(), can also return RTAUDIO_DEVICE_DISCONNECT.
 
-CoreAudio, PulseAudio and Jack report the loss at once, whether the stream runs or not. WASAPI, ALSA and PipeWire report the loss of a stopped stream when it is started. If the device is lost while RtAudio::openStream() runs, the function either returns an error and no stream is open, or it succeeds and the loss is reported as above. If the application closes the stream before the loss is reported, there is no report.
+CoreAudio, PulseAudio and Jack report the loss at once, whether the stream runs, stops or is stopped. WASAPI, ALSA and PipeWire report the loss of a stopped stream when it is started. If the device is lost while RtAudio::openStream() runs, the function either returns an error and no stream is open, or it succeeds and the loss is reported as above. If the application closes the stream before the loss is reported, there is no report.
 
 The PulseAudio server moves the streams of a device that is gone to another device. RtAudio closes the stream nevertheless, because it is no longer on the device that the application chose.
 
 \section bufferSizeChange Another Buffer Size of the Device
 
-With CoreAudio, other code in the same process can change the buffer size of the device while a stream is open. The callback still gets the number of frames that RtAudio::openStream() has given, and no sample is lost or repeated. A duplex stream on one device then gets a short silence in its input once, less than one buffer, and its input is later by the same time. The time stamps of RtAudio::getStreamTimestamps() include this.
+With CoreAudio, other code in the same process can change the buffer size of the device while a stream is open. The callback still gets the number of frames that RtAudio::openStream() has given, and no sample is lost or repeated. A duplex stream then gets a short silence in its input once, and its input is later by the same time: less than one buffer on one device, and about the two buffers of the devices on two. The clocks of two devices are never quite the same, so such a stream still loses or misses a buffer from time to time, as it does without a change. The time stamps of RtAudio::getStreamTimestamps() include this.
 
 */
