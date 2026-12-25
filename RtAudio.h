@@ -729,6 +729,17 @@ namespace audio {
 namespace rt {
 namespace audio {
 
+// Tells the callback thread to go on. An atomic flag that can be copied,
+// because CallbackInfo is.
+struct RunningFlag {
+  std::atomic<bool> value;
+  RunningFlag( bool running = false ) : value( running ) {}
+  RunningFlag( const RunningFlag &other ) : value( other.value.load() ) {}
+  RunningFlag &operator=( const RunningFlag &other ) { value = other.value.load(); return *this; }
+  RunningFlag &operator=( bool running ) { value = running; return *this; }
+  operator bool() const { return value; }
+};
+
 // This global structure type is used to pass callback information
 // between the private RtAudio stream structure and global callback
 // handling functions.
@@ -738,7 +749,7 @@ struct CallbackInfo {
   RtAudioCallback callback{};
   void *userData{};
   void *apiInfo{};   // void pointer for API specific callback information
-  bool isRunning{false};
+  RunningFlag isRunning{};
   bool doRealtime{false};
   int priority{};
   bool deviceDisconnected{false};
