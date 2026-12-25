@@ -305,15 +305,44 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   /*!
     Each value is in nanoseconds and comes from the system. If the system
     or the API gives none, its "has" member is false and the value is 0.
-    With CoreAudio the clock is the host clock of the system, the one of
-    mach_absolute_time() and CLOCK_UPTIME_RAW. The other APIs give no
-    values yet.
+    That is usual in the first callbacks after a start, and after an
+    underrun.
+
+    The clock is that of std::chrono::steady_clock, so that
+    time_since_epoch() in nanoseconds can be compared with it, except with
+    CoreAudio:
+
+    - CoreAudio: AudioTimeStamp::mHostTime, which the system gives to the
+      callback. The clock is mach_absolute_time() or CLOCK_UPTIME_RAW. It
+      stands still while the computer sleeps, and steady_clock does not.
+    - WASAPI: IAudioClock::GetPosition() for the output and
+      IAudioCaptureClient::GetBuffer() for the input. A conversion of the
+      sample rate by RtAudio is included. A virtual cable can have a delay
+      that it does not report.
+    - ALSA: snd_pcm_status(), with the time at which the pointer of the
+      device was read last, and the frames between it and the application.
+    - JACK: jack_get_cycle_times() and the latency of the ports, which
+      depends on what they are connected to. If JACK uses another clock,
+      the difference is measured in each callback, to about 1 us.
+    - PulseAudio: pa_stream_get_timing_info(). The library asks the server
+      from time to time, at least every 1.5 s, and the frames between
+      follow from the sample rate. The server gives the time of day, which
+      is converted. The values jump if the time of day is set, until the
+      server is asked again.
+    - PipeWire: pw_stream_get_time_n(), with the clock of the graph.
+    - DirectSound, ASIO, OSS and Web Audio give no values.
+
+    The values follow the clock of the device, and with it the drivers and
+    the server that read it. So the distance between two callbacks is the
+    length of the buffer on average, but not each time: it has been seen up
+    to 1 ms off. To place an event on an exact frame, count the frames, and
+    use the times of many callbacks to find the frame of a time.
   */
   struct StreamTimestamps {
     bool hasOutputTime{false};        /*!< true if outputTime is valid. */
-    unsigned long long outputTime{0}; /*!< When the device takes the first frame of the output buffer. The latency of the device itself comes after that. */
+    unsigned long long outputTime{0}; /*!< When the first frame of the output buffer is played. With CoreAudio the latency of the device itself comes after that; the others include what the system knows of it. */
     bool hasInputTime{false};         /*!< true if inputTime is valid. */
-    unsigned long long inputTime{0};  /*!< When the device delivered the first frame of the input buffer. The latency of the device itself came before that. */
+    unsigned long long inputTime{0};  /*!< When the first frame of the input buffer was recorded. With CoreAudio the latency of the device itself came before that; the others include what the system knows of it. */
   };
 
   //! The public device information structure for returning queried values.
@@ -685,8 +714,10 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   //! Returns the times of the buffers of the current callback.
   /*!
     To be called from within the callback function, on its thread.  All
-    values are absent if it is called from elsewhere.  The function does
-    not lock, wait or allocate.
+    values are absent if it is called from elsewhere.  The system is only
+    asked in the first call of each callback.  The function does not wait
+    or allocate.  With PulseAudio it takes the lock of the library for a
+    moment.
   */
   RtAudio::StreamTimestamps getStreamTimestamps( void ) const;
 
@@ -883,6 +914,7 @@ protected:
   struct StreamGuard;
   class StreamLock;
   class CallbackScope;
+  class TimesScope;
 
   static const unsigned int MAX_SAMPLE_RATES;
   static const unsigned int SAMPLE_RATES[];

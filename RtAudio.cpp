@@ -154,7 +154,10 @@ struct RtApi::StreamGuard {
   unsigned long finished;           // number of the stream whose callback asked for the end, or 0
   bool quit;
 
-  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false )
+  enum { NONE, UNREAD, READ } timesState; // the times below, only for the thread of the callback
+  RtAudio::StreamTimestamps times;        // of the buffers of the callback that runs now
+
+  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false ), timesState( NONE )
   {
     callbackThread[0] = std::thread::id();
     callbackThread[1] = std::thread::id();
@@ -164,6 +167,19 @@ struct RtApi::StreamGuard {
   {
     const std::thread::id self = std::this_thread::get_id();
     return callbackThread[0] == self || callbackThread[1] == self;
+  }
+
+  // The function gets the times from the system. That is done once in each
+  // callback, and only if the application asks for them.
+  template<typename Function> RtAudio::StreamTimestamps readTimes( Function read )
+  {
+    if ( !inCallback() || timesState == NONE ) return RtAudio::StreamTimestamps();
+    if ( timesState == UNREAD ) {
+      times = RtAudio::StreamTimestamps();
+      read( times );
+      timesState = READ;
+    }
+    return times;
   }
 
   void request( unsigned long &what, unsigned long number )
@@ -202,6 +218,34 @@ private:
   CallbackScope &operator=( const CallbackScope & );
   std::atomic<std::thread::id> &thread_;
 };
+
+// Exists while the callback of the user runs.
+class RtApi::TimesScope {
+public:
+  explicit TimesScope( StreamGuard &guard ) : guard_( guard ) { guard_.timesState = StreamGuard::UNREAD; }
+  ~TimesScope() { guard_.timesState = StreamGuard::NONE; }
+
+private:
+  TimesScope( const TimesScope & );
+  TimesScope &operator=( const TimesScope & );
+  StreamGuard &guard_;
+};
+
+#if defined(__UNIX_JACK__) || defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
+static unsigned long long steadyNanoseconds()
+{
+  return (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>( std::chrono::steady_clock::now().time_since_epoch() ).count();
+}
+#endif
+
+#if defined(__UNIX_JACK__) || defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__) || defined(__LINUX_PIPE__) || defined(__WINDOWS_WASAPI__)
+// The system gives the first value, in nanoseconds, and zero if it has none.
+static void setTime( bool &has, unsigned long long &time, unsigned long long system, double offset )
+{
+  has = system != 0;
+  time = has ? system + (unsigned long long) std::llround( offset ) : 0;
+}
+#endif
 
 // *************************************************** //
 //
