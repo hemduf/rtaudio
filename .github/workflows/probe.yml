@@ -1,0 +1,28 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy: { fail-fast: false, matrix: { include: [ { a: 'dup 256 45 4', m: 1 }, { a: 'dup 256 45 4', m: 2 }, { a: 'dup 256 45 4', m: 3 }, { a: 'dup 256 45 4', m: 4 }, { a: 'dup 256 1 240', m: 1 }, { a: 'dup 256 1 240', m: 2 }, { a: 'dup 256 1 240', m: 3 }, { a: 'dup 256 1 240', m: 4 }, { a: 'dup 256 1 240', m: 5 }, { a: 'dup 256 1 240', m: 6 }, { a: 'dup 256 1 240', m: 7 }, { a: 'out 256 45 4', m: 1 }, { a: 'out 256 45 4', m: 2 }, { a: 'out 256 1 240', m: 1 }, { a: 'out 256 1 240', m: 2 }, { a: 'dup 128 1 240', m: 1 }, { a: 'dup 480 1 240', m: 1 }, { a: 'dup 1024 1 240', m: 1 } ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - shell: bash
+      run: |
+        mv gaps.cpp tests/audioprobe.cpp
+        cmake -B b -DRTAUDIO_API_WASAPI=ON -DRTAUDIO_API_DS=OFF -DRTAUDIO_API_ASIO=OFF -DRTAUDIO_BUILD_TESTING=ON; cmake --build b --config Release --target audioprobe -j 4 2>&1 | grep -E "error|audioprobe"
+    - shell: pwsh
+      run: |
+        Invoke-WebRequest https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip -OutFile v.zip
+        Expand-Archive v.zip v
+        $c = (Get-AuthenticodeSignature (Get-ChildItem v/*.cat | Select-Object -First 1)).SignerCertificate
+        $s = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher','LocalMachine')
+        $s.Open('ReadWrite'); $s.Add($c); $s.Close()
+        $p = Start-Process -FilePath v\VBCABLE_Setup_x64.exe -ArgumentList '-i','-h' -PassThru
+        $p.WaitForExit(90000)
+        Start-Service Audiosrv
+        Start-Sleep 5
+        foreach ($r in 'HKLM','HKCU') { $k = "${r}:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+          foreach ($p in $k, "$k\NonPackaged") { New-Item $p -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty $p Value Allow } }
+        $E = (Get-ChildItem -Recurse b -Filter audioprobe.exe).FullName
+        $a = '${{matrix.a}}'; & $E $a.Split(' ') 2>&1 | % { "$_" }; "exit $LASTEXITCODE"; exit 0
