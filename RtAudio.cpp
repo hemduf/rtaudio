@@ -3635,16 +3635,16 @@ static void jackLost( JackHandle *handle )
 // returned, because JACK does not always do that.
 static void jackShutdown( void *handlePointer )
 {
-  // JACK can cancel this thread, which still runs the destructor.
-  struct Notice {
-    std::atomic<int> &count;
-    explicit Notice( std::atomic<int> &notices ) : count( notices ) { count++; }
-    ~Notice() { count--; }
-  };
+  // JACK can cancel this thread at any place. Not in here, where it would
+  // leave a mutex locked and closeStream() waiting.
+  int before;
+  pthread_setcancelstate( PTHREAD_CANCEL_DISABLE, &before );
   JackHandle *handle = (JackHandle *) handlePointer;
-  Notice notice( handle->notices );
+  handle->notices++;
   handle->noticed = true;
   if ( !handle->leaving ) jackLost( handle ); // otherwise jackDeactivate() looks at it
+  handle->notices--; // the last use of the handle
+  pthread_setcancelstate( before, NULL );
 }
 
 // From now on JACK does not use the handle. The process thread must have

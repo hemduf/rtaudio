@@ -329,14 +329,15 @@ static int record( void *, void *input, unsigned int frames, double, RtAudioStre
 static void testEnd( const std::string &inputUid, int result )
 {
   std::cout << "end of the sound, result " << result << std::endl;
-  int complete = 0, disturbed = 0;
+  int complete = 0, disturbed = 0, late = 0;
   for ( int round=0; complete<5 && round<10; round++ ) {
     Events events;
     RtAudio player( api, events.report() );
     RtAudio::StreamParameters output, input;
     output.deviceId = find( player, outputUid, false );
     output.nChannels = input.nChannels = 2;
-    const unsigned int rate = player.getDeviceInfo( output.deviceId ).preferredSampleRate;
+    const RtAudio::DeviceInfo device = player.getDeviceInfo( output.deviceId );
+    const unsigned int rate = device.preferredSampleRate;
     unsigned int frames = 256, inputFrames = 256;
     Signal signal( ( 40 + round ) * 256, result );
     if ( !CHECK( player.openStream( &output, NULL, RTAUDIO_FLOAT32, rate, &frames, &play, &signal ) == RTAUDIO_NO_ERROR ) ) return;
@@ -389,15 +390,18 @@ static void testEnd( const std::string &inputUid, int result )
     // A busy machine can lose samples in the middle, and at the start of the
     // sound, because the stream runs before it. Such a round says nothing
     // about the end and is done again; all others must be right, and at
-    // least half of all rounds.
-    // The loopback driver of Linux (snd-aloop) mixes up the last 200 frames
-    // or so when it drains, also for a program without RtAudio.
-    const bool driver = api == RtAudio::LINUX_ALSA && where >= heard - 512;
+    // least half of all rounds. The start may be missing in two of them.
+    // The loopback driver of Linux (snd-aloop) mixes up some of the last 200
+    // frames or so when it drains, also for a program without RtAudio.
+    const bool driver = api == RtAudio::LINUX_ALSA && device.name.find( "Loopback" ) != std::string::npos
+                        && where >= heard - 256 && wrong <= 160;
+    if ( std::labs( first ) > 4 ) ++late;
     if ( ( wrong && !driver ) || std::labs( first ) > 4 ) ++disturbed;
     else if ( CHECK( std::labs( missing ) <= 4 ) ) ++complete;
   }
   std::cout << "  " << complete << " rounds complete, " << disturbed << " with samples lost before the end" << std::endl;
   CHECK( complete == 5 );
+  CHECK( late <= 2 );
 }
 
 int main( int argc, char *argv[] )

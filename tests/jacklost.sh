@@ -2,10 +2,14 @@
 # Checks what RtAudio does when the JACK server is gone, without a sound
 # card: a server of its own runs with the "dummy" driver, and is killed.
 #
-# usage: jacklost.sh <path of the devicelost program> [path of streamstops]
+# usage: jacklost.sh <path of the devicelost program> [path of streamstops] [--realtime]
+#
+# "--realtime" needs the right to it (ulimit -r). JACK then also cancels its
+# threads, which it does not do otherwise.
 
 program=$1
 stops=${2:-}
+realtime=${3:---no-realtime}
 work=$(mktemp -d)
 export JACK_DEFAULT_SERVER="rtaudio-test-$$" JACK_NO_START_SERVER=1
 failures=0
@@ -14,11 +18,11 @@ server=
 "${CC:-cc}" -shared -fPIC -o "$work/jackkill.so" "$(dirname "$0")/jackkill.c" -ldl || exit 2
 
 start_server() {
-  jackd --no-realtime -d dummy -r 48000 -p 256 > "$work/jackd" 2>&1 & server=$!
+  jackd $realtime -d dummy -r 48000 -p 256 > "$work/jackd" 2>&1 & server=$!
   jack_wait -w -t 10 > /dev/null || { cat "$work/jackd"; exit 2; }
 }
-# "jackd" sometimes runs on without its socket after the first client has
-# left, and then refuses each program (2 of 1440 times). The program under
+# "jackd" sometimes runs on but refuses each program after the first client
+# has left (2 of 1440 times). The program under
 # test says so with 77, before it has a stream. The case is only done again
 # if a program of JACK itself does not get an answer either.
 is_deaf() {
