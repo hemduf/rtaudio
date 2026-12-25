@@ -9615,8 +9615,9 @@ static void rt_pa_set_server_info( pa_context *context, const pa_server_info *in
 
   ss = info->sample_spec;
   paProbeInfo->defaultRate = ss.rate;
-  paProbeInfo->defaultSinkName = info->default_sink_name;
-  paProbeInfo->defaultSourceName = info->default_source_name;
+  // The server gives none when it has no device.
+  if ( info->default_sink_name ) paProbeInfo->defaultSinkName = info->default_sink_name;
+  if ( info->default_source_name ) paProbeInfo->defaultSourceName = info->default_source_name;
 }
 
 // Used to get output device information.
