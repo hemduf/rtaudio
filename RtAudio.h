@@ -79,6 +79,7 @@
   #endif
 #endif
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <iostream>
@@ -868,7 +869,7 @@ protected:
     unsigned int deviceId[2];  // Playback and record, respectively.
     void *apiHandle;           // void pointer for API specific stream handle information
     StreamMode mode;           // OUTPUT, INPUT, or DUPLEX.
-    StreamState state;         // STOPPED, RUNNING, or CLOSED
+    std::atomic<StreamState> state; // STOPPED, RUNNING, or CLOSED (read by the audio thread and by isStreamRunning())
     char *userBuffer[2];       // Playback and record, respectively.
     char *deviceBuffer;
     bool doConvertBuffer[2];   // Playback and record, respectively.
