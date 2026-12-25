@@ -282,6 +282,9 @@ RTAUDIOAPI unsigned int rtaudio_get_default_output_device(rtaudio_t audio);
 RTAUDIOAPI unsigned int rtaudio_get_default_input_device(rtaudio_t audio);
 
 //! Opens a stream with the specified parameters.  See \ref RtAudio::openStream().
+//! errcb, if not NULL, is called for each error and warning from now on,
+//! until the next call of this function.  The loss of the device is reported
+//! on a thread of its own.
 //! \return an \ref rtaudio_error.
 RTAUDIOAPI rtaudio_error_t
 rtaudio_open_stream(rtaudio_t audio, rtaudio_stream_parameters_t *output_params,

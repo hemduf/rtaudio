@@ -234,7 +234,42 @@ static void testFailedStart()
   CHECK( waitFor( [&] { return events.callbacks > callbacks + 5; } ) );
 }
 
+static std::atomic<int> cLost( 0 ), cErrors( 0 );
+static void cError( rtaudio_error_t type, const char *text )
+{
+  if ( text == NULL || *text == 0 ) return;
+  if ( type == RTAUDIO_ERROR_DEVICE_DISCONNECT ) cLost++;
+  else cErrors++;
+}
+
 static int cCallback( void *, void *, unsigned int, double, rtaudio_stream_status_t, void * ) { return 0; }
+
+static void testCErrors()
+{
+  std::cout << "error callback of the C functions" << std::endl;
+  rtaudio_t audio = rtaudio_create( RTAUDIO_API_LINUX_ALSA );
+  rtaudio_stream_parameters_t output = { rtaudio_get_default_output_device( audio ), 2, 0 }, none = { 12345, 2, 0 };
+  unsigned int frames = 256;
+  CHECK( rtaudio_open_stream( audio, &none, NULL, RTAUDIO_FORMAT_FLOAT32, 48000, &frames, cCallback, NULL, NULL, cError ) != RTAUDIO_ERROR_NONE );
+  CHECK( cErrors == 1 );
+  CHECK( cLost == 0 );
+  CHECK( rtaudio_open_stream( audio, &output, NULL, RTAUDIO_FORMAT_FLOAT32, 48000, &frames, cCallback, NULL, NULL, cError ) == RTAUDIO_ERROR_NONE );
+  CHECK( rtaudio_start_stream( audio ) == RTAUDIO_ERROR_NONE );
+  gone = true;
+  CHECK( waitFor( [] { return cLost > 0; } ) );
+  CHECK( !rtaudio_is_stream_open( audio ) );
+  gone = false;
+  // The next stream is opened without one.
+  CHECK( rtaudio_open_stream( audio, &output, NULL, RTAUDIO_FORMAT_FLOAT32, 48000, &frames, cCallback, NULL, NULL, NULL ) == RTAUDIO_ERROR_NONE );
+  CHECK( rtaudio_start_stream( audio ) == RTAUDIO_ERROR_NONE );
+  gone = true;
+  CHECK( waitFor( [&] { return !rtaudio_is_stream_open( audio ); } ) );
+  sleepMs( 50 );
+  CHECK( cLost == 1 );
+  rtaudio_destroy( audio );
+  gone = false;
+  CHECK( opened == 0 );
+}
 
 static void testC()
 {
@@ -350,6 +385,7 @@ int main()
 
   testNoThreads();
   testFailedStart();
+  testCErrors();
   testC();
 
   std::cout << "loss while a duplex stream opens" << std::endl;
