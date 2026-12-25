@@ -442,6 +442,13 @@ public:
  private:
   std::vector< PaDeviceInfo > paDeviceList_;
 
+  // Watches the device of the open stream.
+  struct DeviceWatch;
+  DeviceWatch *watch_ = nullptr;
+  void watchDevice( StreamMode mode, const char *name );
+  void stopWatching( void );
+  RtAudioErrorType streamFailed( int paError );
+
   void probeDevices( void ) override;
   bool probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels,
                         unsigned int firstChannel, unsigned int sampleRate,
@@ -9779,8 +9786,136 @@ static void rt_pa_context_state_callback( pa_context *context, void *userdata )
   }
 }
 
+// The server moves the stream of a device that is gone to another device
+// and tells the simple API nothing.  This connection of its own gets the
+// notice that the device was removed.  Its functions run on the thread of
+// its main loop, which closeStream() stops.
+struct RtApiPulse::DeviceWatch {
+  pa_threaded_mainloop *loop;
+  pa_context *context;
+  bool ready;
+  std::string name[2];   // of the sink and of the source; empty if not used
+  uint32_t index[2];     // PA_INVALID_INDEX until the server has given it
+  std::shared_ptr<StreamGuard> guard;
+  unsigned long stream;
+
+  DeviceWatch() : loop( 0 ), context( 0 ), ready( false ), stream( 0 )
+  {
+    index[0] = index[1] = PA_INVALID_INDEX;
+  }
+
+  void lost( void ) { RtApi::reportLostDevice( guard, stream ); }
+
+  void query( int mode )
+  {
+    if ( name[mode].empty() ) return;
+    pa_operation *operation = mode == OUTPUT ?
+      pa_context_get_sink_info_by_name( context, name[mode].c_str(), sinkInfo, this ) :
+      pa_context_get_source_info_by_name( context, name[mode].c_str(), sourceInfo, this );
+    if ( operation ) pa_operation_unref( operation );
+  }
+
+  void setIndex( int mode, bool found, uint32_t value, int eol )
+  {
+    if ( found ) index[mode] = value;
+    // The stream was opened on it, so it was there a moment ago.
+    else if ( eol < 0 && pa_context_errno( context ) == PA_ERR_NOENTITY ) lost();
+  }
+
+  static void sinkInfo( pa_context *, const pa_sink_info *info, int eol, void *data )
+  {
+    static_cast<DeviceWatch *>( data )->setIndex( OUTPUT, info != 0, info ? info->index : 0, eol );
+  }
+
+  static void sourceInfo( pa_context *, const pa_source_info *info, int eol, void *data )
+  {
+    static_cast<DeviceWatch *>( data )->setIndex( INPUT, info != 0, info ? info->index : 0, eol );
+  }
+
+  static void changed( pa_context *, pa_subscription_event_type_t event, uint32_t which, void *data )
+  {
+    if ( ( event & PA_SUBSCRIPTION_EVENT_TYPE_MASK ) != PA_SUBSCRIPTION_EVENT_REMOVE ) return;
+    DeviceWatch *watch = static_cast<DeviceWatch *>( data );
+    const unsigned int facility = event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+    if ( ( facility == PA_SUBSCRIPTION_EVENT_SINK && which == watch->index[OUTPUT] ) ||
+         ( facility == PA_SUBSCRIPTION_EVENT_SOURCE && which == watch->index[INPUT] ) )
+      watch->lost();
+  }
+
+  static void stateChanged( pa_context *context, void *data )
+  {
+    DeviceWatch *watch = static_cast<DeviceWatch *>( data );
+    const pa_context_state_t state = pa_context_get_state( context );
+    if ( state == PA_CONTEXT_READY ) {
+      watch->ready = true;
+      // Subscribe first, so that no removal can fall between the two.
+      pa_context_set_subscribe_callback( context, changed, watch );
+      pa_operation *operation = pa_context_subscribe( context,
+        (pa_subscription_mask_t) ( PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE ), NULL, NULL );
+      if ( operation ) pa_operation_unref( operation );
+      watch->query( OUTPUT );
+      watch->query( INPUT );
+    }
+    else if ( watch->ready && !PA_CONTEXT_IS_GOOD( state ) )
+      watch->lost(); // the server is gone, and the stream with it
+  }
+};
+
+void RtApiPulse::watchDevice( StreamMode mode, const char *name )
+{
+  if ( !name ) return;
+  if ( !watch_ ) {
+    watch_ = new DeviceWatch;
+    watch_->guard = guard_;
+    watch_->stream = guard_->stream;
+    watch_->name[mode] = name;
+    watch_->loop = pa_threaded_mainloop_new();
+    if ( watch_->loop )
+      watch_->context = pa_context_new( pa_threaded_mainloop_get_api( watch_->loop ), "RtAudio" );
+    if ( watch_->context ) {
+      pa_context_set_state_callback( watch_->context, DeviceWatch::stateChanged, watch_ );
+      if ( pa_context_connect( watch_->context, NULL, PA_CONTEXT_NOAUTOSPAWN, NULL ) >= 0 &&
+           pa_threaded_mainloop_start( watch_->loop ) >= 0 )
+        return;
+    }
+    stopWatching();
+    errorText_ = "RtApiPulse::probeDeviceOpen: unable to watch the device, its removal may not be reported.";
+    error( RTAUDIO_WARNING );
+    return;
+  }
+
+  pa_threaded_mainloop_lock( watch_->loop );
+  watch_->name[mode] = name;
+  if ( watch_->ready && PA_CONTEXT_IS_GOOD( pa_context_get_state( watch_->context ) ) ) watch_->query( mode );
+  pa_threaded_mainloop_unlock( watch_->loop );
+}
+
+void RtApiPulse::stopWatching( void )
+{
+  if ( !watch_ ) return;
+  // Nothing else touches the context once the thread has ended.
+  if ( watch_->loop ) pa_threaded_mainloop_stop( watch_->loop );
+  if ( watch_->context ) {
+    pa_context_set_state_callback( watch_->context, NULL, NULL );
+    pa_context_set_subscribe_callback( watch_->context, NULL, NULL );
+    pa_context_disconnect( watch_->context );
+    pa_context_unref( watch_->context );
+  }
+  if ( watch_->loop ) pa_threaded_mainloop_free( watch_->loop );
+  delete watch_;
+  watch_ = nullptr;
+}
+
+// True if the stream was killed, because its device is gone and there is
+// no other one to move it to, or if the server is gone.
+static bool pulseStreamIsLost( int paError )
+{
+  return paError == PA_ERR_KILLED || paError == PA_ERR_CONNECTIONTERMINATED;
+}
+
 RtApiPulse::~RtApiPulse()
 {
+  detachGuard();
   if ( stream_.state != STREAM_CLOSED )
     closeStream();
 }
@@ -10046,6 +10181,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting input to PulseAudio server.";
       goto error;
     }
+    watchDevice( INPUT, dev_input );
     break;
   case OUTPUT: {
     pa_buffer_attr * attr_ptr;
@@ -10068,6 +10204,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting output to PulseAudio server.";
       goto error;
     }
+    watchDevice( OUTPUT, dev_output );
     break;
   }
   case DUPLEX:
@@ -10141,6 +10278,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
   return SUCCESS;
  
  error:
+  stopWatching();
   if ( pah && stream_.callbackInfo.isRunning ) {
     // The callback thread started for the first half of a duplex stream is
     // waiting on runnable_cv: stop and join it before destroying the
@@ -10176,6 +10314,8 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
 
 void RtApiPulse::closeStream( void )
 {
+  StreamLock lock( guard_ );
+  stopWatching();
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
 
   stream_.callbackInfo.isRunning = false;
@@ -10212,8 +10352,18 @@ void RtApiPulse::closeStream( void )
   clearStreamInfo();
 }
 
+// The result of a function that could not control the stream.
+RtAudioErrorType RtApiPulse::streamFailed( int paError )
+{
+  if ( !pulseStreamIsLost( paError ) ) return error( RTAUDIO_SYSTEM_ERROR );
+  errorStream_.str("");
+  reportLostDevice( guard_, guard_->stream );
+  return RTAUDIO_DEVICE_DISCONNECT;
+}
+
 void RtApiPulse::callbackEvent( void )
 {
+  CallbackScope scope( *guard_ );
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
 
   if ( stream_.state == STREAM_STOPPED ) {
@@ -10268,6 +10418,7 @@ void RtApiPulse::callbackEvent( void )
                 formatBytes( stream_.userFormat );
 
     if ( pa_simple_write( pah->s_play, pulse_out, bytes, &pa_error ) < 0 ) {
+      if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio write error, " <<
         pa_strerror( pa_error ) << ".";
       errorText_ = errorStream_.str();
@@ -10284,6 +10435,7 @@ void RtApiPulse::callbackEvent( void )
         formatBytes( stream_.userFormat );
             
     if ( pa_simple_read( pah->s_rec, pulse_in, bytes, &pa_error ) < 0 ) {
+      if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio read error, " <<
         pa_strerror( pa_error ) << ".";
       errorText_ = errorStream_.str();
@@ -10302,10 +10454,18 @@ void RtApiPulse::callbackEvent( void )
 
   if ( doStopStream == 1 )
     stopStream();
+  return;
+
+ lost:
+  // This thread ends here, and closeStream() joins it.
+  stream_.callbackInfo.isRunning = false;
+  MUTEX_UNLOCK( &stream_.mutex );
+  reportLostDevice( guard_, guard_->stream );
 }
 
 RtAudioErrorType RtApiPulse::startStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
       errorText_ = "RtApiPulse::startStream(): the stream is already running!";
@@ -10334,6 +10494,7 @@ RtAudioErrorType RtApiPulse::startStream( void )
 
 RtAudioErrorType RtApiPulse::stopStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiPulse::stopStream(): the stream is already stopped!";
@@ -10356,7 +10517,7 @@ RtAudioErrorType RtApiPulse::stopStream( void )
           pa_strerror( pa_error ) << ".";
         errorText_ = errorStream_.str();
         MUTEX_UNLOCK( &stream_.mutex );
-        return error( RTAUDIO_SYSTEM_ERROR );
+        return streamFailed( pa_error );
       }
     }
   }
@@ -10368,6 +10529,7 @@ RtAudioErrorType RtApiPulse::stopStream( void )
 
 RtAudioErrorType RtApiPulse::abortStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiPulse::abortStream(): the stream is already stopped!";
@@ -10390,7 +10552,7 @@ RtAudioErrorType RtApiPulse::abortStream( void )
           pa_strerror( pa_error ) << ".";
         errorText_ = errorStream_.str();
         MUTEX_UNLOCK( &stream_.mutex );
-        return error( RTAUDIO_SYSTEM_ERROR );
+        return streamFailed( pa_error );
       }
     }
   }
