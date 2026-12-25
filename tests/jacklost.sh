@@ -11,6 +11,8 @@ export JACK_DEFAULT_SERVER="rtaudio-test-$$" JACK_NO_START_SERVER=1
 failures=0
 server=
 
+"${CC:-cc}" -shared -fPIC -o "$work/jackkill.so" "$(dirname "$0")/jackkill.c" -ldl || exit 2
+
 start_server() {
   jackd --no-realtime -d dummy -r 48000 -p 256 > "$work/jackd" 2>&1 & server=$!
   jack_wait -w -t 10 > /dev/null || { cat "$work/jackd"; exit 2; }
@@ -39,6 +41,16 @@ run_case() {
 trap '' PIPE
 for signal in TERM KILL; do
   for mode in running stopped restart start; do run_case $mode $signal; done
+done
+
+# The server ends while stopStream() waits for it.
+for late in "" 1; do
+  echo "== the server ends inside of jack_deactivate()${late:+, after its work}"
+  start_server
+  echo | JACK_KILL_PID=$server ${late:+env JACK_KILL_LATE=1} env LD_PRELOAD="$work/jackkill.so" \
+    timeout 30 "$program" system output stop 8 > "$work/log" 2>&1 || { failures=$((failures + 1)); echo "FAILED"; }
+  wait $server 2> /dev/null
+  sed 's/^/   /' "$work/log"
 done
 
 if [ -n "$stops" ]; then

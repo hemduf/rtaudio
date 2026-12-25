@@ -285,6 +285,7 @@ public:
   bool processBuffer( unsigned long nframes, bool &written );
 
   private:
+  RtAudioErrorType deviceIsLost( void );
   void probeDevices( void ) override;
   bool probeDeviceInfo( RtAudio::DeviceInfo &info, jack_client_t *client );
   bool probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels, 
@@ -3374,14 +3375,16 @@ struct JackHandle {
   std::atomic<int> drainCounter; // Tracks callback counts when draining; shared with the JACK process thread
   std::atomic<bool> internalDrain; // Indicates if stop is initiated from callback or not.
   bool drained;           // Set by the process thread once an external stop has drained; guarded by stream_.mutex
-  std::atomic<bool> leaving; // We deactivate or close the client, so that a shutdown notice is not a loss.
+  std::atomic<bool> leaving; // We deactivate or close the client: a shutdown notice is perhaps not a loss.
+  std::atomic<bool> noticed; // There was such a notice.
   std::atomic<bool> lost;    // The server is gone, or has thrown the client out.
   std::atomic<bool> closing; // From now on the process thread does not touch the stream, it only plays silence.
   std::atomic<int> active;   // Process callbacks that are running
   std::function<void()> report; // Reports the loss, without the RtApiJack object.
+  pthread_mutex_t *mutex; // stream_.mutex
 
   JackHandle()
-    :client(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), lost(false), closing(false), active(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
+    :client(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
 };
 
 std::string escapeJackPortRegex(std::string &str)
@@ -3566,15 +3569,25 @@ static void jackClientChange( const char *name, int registered, void *infoPointe
 }
 */
 
+static void jackLost( JackHandle *handle )
+{
+  handle->lost = true;
+  handle->report();
+  // A stopStream() that waits for the end of the sound goes on at once.
+  MUTEX_LOCK( handle->mutex );
+  pthread_cond_signal( &handle->condition );
+  MUTEX_UNLOCK( handle->mutex );
+}
+
 // Called on a thread of JACK when the server ends or throws the client out,
 // also while the stream is stopped.  jack_client_close() waits for that
 // thread, so the handle is there.
 static void jackShutdown( void *handlePointer )
 {
   JackHandle *handle = (JackHandle *) handlePointer;
-  if ( handle->leaving ) return;
-  handle->lost = true;
-  handle->report();
+  handle->noticed = true;
+  if ( handle->leaving ) return; // jackDeactivate() looks at it
+  jackLost( handle );
 }
 
 static int jackXrun( void *infoPointer )
@@ -3721,6 +3734,7 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     const std::shared_ptr<StreamGuard> guard = guard_;
     const unsigned long stream = guard_->stream;
     handle->report = [guard, stream] { reportLostDevice( guard, stream ); };
+    handle->mutex = &stream_.mutex;
 
     pthread_condattr_t conditionAttr;
     pthread_condattr_init( &conditionAttr );
@@ -3846,22 +3860,39 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
 // JACK cancels the process thread, even in the middle of the callback of
 // the user. So let that return before, and start no other.
-static void jackQuiet( JackHandle *handle, bool inCallback )
+static void jackQuiet( JackHandle *handle )
 {
   handle->closing = true;
-  while ( handle->active > ( inCallback ? 1 : 0 ) ) usleep( 500 );
+  while ( handle->active > 0 ) usleep( 500 );
 }
 
-static void jackDeactivate( JackHandle *handle, bool inCallback )
+// Not for the process thread, which JACK would cancel and wait for.
+static void jackDeactivate( JackHandle *handle )
 {
-  jackQuiet( handle, inCallback );
+  jackQuiet( handle );
+  handle->noticed = false;
   handle->leaving = true;
-  jack_deactivate( handle->client );
+  const int result = jack_deactivate( handle->client );
   handle->leaving = false;
+  // The thread is gone, perhaps from a cycle that it did not finish.
+  handle->active = 0;
+
+  // JACK 2 can call jackShutdown() for the end of its thread although the
+  // server is there, and it never calls it again. So ask the server.
+  if ( ( result != 0 || handle->noticed ) && !handle->lost ) {
+    if ( jack_recompute_total_latencies( handle->client ) != 0 ) jackLost( handle );
+    else jack_on_shutdown( handle->client, jackShutdown, (void *) handle );
+  }
 }
 
 void RtApiJack :: closeStream( void )
 {
+  if ( guard_->inCallback() ) { // this thread would wait for its own end
+    errorText_ = "RtApiJack::closeStream(): the stream cannot be closed by its own callback.";
+    error( RTAUDIO_WARNING );
+    return;
+  }
+
   StreamLock lock( guard_ );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiJack::closeStream(): no open stream to close!";
@@ -3872,7 +3903,7 @@ void RtApiJack :: closeStream( void )
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
   if ( handle ) {
     handle->leaving = true;
-    jackQuiet( handle, guard_->inCallback() );
+    jackQuiet( handle );
     if ( stream_.state == STREAM_RUNNING || stream_.state == STREAM_STOPPING )
       jack_deactivate( handle->client );
 
@@ -3930,7 +3961,7 @@ RtAudioErrorType RtApiJack :: startStream( void )
   */
 
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
-  if ( handle->lost ) return RTAUDIO_DEVICE_DISCONNECT; // reported on its own
+  if ( handle->lost ) return deviceIsLost(); // reported on its own
 
   // Reset the drain state before jack_activate(), so the process thread
   // never sees these being written concurrently.
@@ -3999,9 +4030,25 @@ RtAudioErrorType RtApiJack :: startStream( void )
 
  unlock:
   if ( result == 0 ) return RTAUDIO_NO_ERROR;
-  jackDeactivate( handle, guard_->inCallback() );
-  if ( handle->lost ) return RTAUDIO_DEVICE_DISCONNECT;
+  jackDeactivate( handle );
+  if ( handle->lost ) return deviceIsLost();
   return error( RTAUDIO_SYSTEM_ERROR );
+}
+
+// Called from the JACK process thread to wake a stopStream() that is
+// waiting for the output to drain.
+static void jackSignalDrained( JackHandle *handle, pthread_mutex_t *mutex )
+{
+  MUTEX_LOCK( mutex );
+  handle->drained = true;
+  pthread_cond_signal( &handle->condition );
+  MUTEX_UNLOCK( mutex );
+}
+
+RtAudioErrorType RtApiJack :: deviceIsLost( void )
+{
+  errorText_ = "RtApiJack: the JACK server is gone.";
+  return RTAUDIO_DEVICE_DISCONNECT;
 }
 
 RtAudioErrorType  RtApiJack :: stopStream( void )
@@ -4016,6 +4063,12 @@ RtAudioErrorType  RtApiJack :: stopStream( void )
   }
 
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
+  if ( guard_->inCallback() ) { // the same as if the callback returned 1
+    int expected = 0;
+    if ( handle->drainCounter.compare_exchange_strong( expected, 1 ) ) handle->internalDrain = true;
+    return RTAUDIO_NO_ERROR;
+  }
+
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
 
     // The process thread signals under stream_.mutex once the output
@@ -4042,9 +4095,9 @@ RtAudioErrorType  RtApiJack :: stopStream( void )
     MUTEX_UNLOCK( &stream_.mutex );
   }
 
-  jackDeactivate( handle, guard_->inCallback() );
+  jackDeactivate( handle );
   stream_.state = STREAM_STOPPED;
-  if ( handle->lost ) return RTAUDIO_DEVICE_DISCONNECT;
+  if ( handle->lost ) return deviceIsLost();
   return RTAUDIO_NO_ERROR;
 }
 
@@ -4060,21 +4113,17 @@ RtAudioErrorType RtApiJack :: abortStream( void )
   }
 
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
+  if ( guard_->inCallback() ) { // the same as if the callback returned 2
+    if ( handle->drainCounter.exchange( 2 ) != 0 ) jackSignalDrained( handle, &stream_.mutex );
+    stopFromCallback();
+    return RTAUDIO_NO_ERROR;
+  }
+
   // Skip the drain, unless a drain or stop is already in progress.
   int expected = 0;
   handle->drainCounter.compare_exchange_strong( expected, 2 );
 
   return stopStream();
-}
-
-// Called from the JACK process thread to wake a stopStream() that is
-// waiting for the output to drain.
-static void jackSignalDrained( JackHandle *handle, pthread_mutex_t *mutex )
-{
-  MUTEX_LOCK( mutex );
-  handle->drained = true;
-  pthread_cond_signal( &handle->condition );
-  MUTEX_UNLOCK( mutex );
 }
 
 // JACK leaves the buffer of an output port as it was, so a cycle in which

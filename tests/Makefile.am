@@ -33,6 +33,6 @@ devicelost_LDADD = $(top_builddir)/librtaudio.la
 streamstops_SOURCES = streamstops.cpp
 streamstops_LDADD = $(top_builddir)/librtaudio.la
 
-EXTRA_DIST = Windows CMakeLists.txt alsalost.cpp coredevice.cpp coreblocks.cpp jacklost.sh pulselost.sh pipelost.sh pipedevice.c
+EXTRA_DIST = Windows CMakeLists.txt alsalost.cpp coredevice.cpp coreblocks.cpp jacklost.sh pulselost.sh pipelost.sh pipedevice.c jackkill.c
 
 TESTS = apinames
