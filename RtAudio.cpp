@@ -13714,7 +13714,7 @@ void RtApiPipe :: processInput( void *data )
   if ( api->output )
   {
     api->inputFrames = frames;
-    if ( pw_stream_get_time_n( api->input, &api->inputTime, sizeof( api->inputTime ) ) != 0 )
+    if ( frames == 0 || pw_stream_get_time_n( api->input, &api->inputTime, sizeof( api->inputTime ) ) != 0 )
     {
       api->inputTime = {};
     }
