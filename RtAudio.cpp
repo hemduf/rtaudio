@@ -282,6 +282,7 @@ public:
   // which is not a member of RtAudio.  External use of this function
   // will most likely produce highly undesirable results!
   bool callbackEvent( unsigned long nframes );
+  bool processBuffer( unsigned long nframes, bool &written );
 
   private:
   void probeDevices( void ) override;
@@ -3251,9 +3252,14 @@ struct JackHandle {
   std::atomic<int> drainCounter; // Tracks callback counts when draining; shared with the JACK process thread
   std::atomic<bool> internalDrain; // Indicates if stop is initiated from callback or not.
   bool drained;           // Set by the process thread once an external stop has drained; guarded by stream_.mutex
+  std::atomic<bool> leaving; // We deactivate or close the client, so that a shutdown notice is not a loss.
+  std::atomic<bool> lost;    // The server is gone, or has thrown the client out.
+  std::atomic<bool> closing; // From now on the process thread does not touch the stream, it only plays silence.
+  std::atomic<int> active;   // Process callbacks that are running
+  std::function<void()> report; // Reports the loss, without the RtApiJack object.
 
   JackHandle()
-    :client(0), drainCounter(0), internalDrain(false), drained(false) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
+    :client(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), lost(false), closing(false), active(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
 };
 
 std::string escapeJackPortRegex(std::string &str)
@@ -3276,7 +3282,7 @@ static void jackSilentError( const char * ) {};
 
 RtApiJack :: RtApiJack()
     :shouldAutoconnect_(true) {
-  // Nothing to do here.
+  usesWorker_ = true;
 #if !defined(__RTAUDIO_DEBUG__)
   // Turn off Jack's internal error reporting.
   jack_set_error_function( &jackSilentError );
@@ -3285,6 +3291,7 @@ RtApiJack :: RtApiJack()
 
 RtApiJack :: ~RtApiJack()
 {
+  detachGuard();
   if ( stream_.state != STREAM_CLOSED ) closeStream();
 }
 
@@ -3429,20 +3436,6 @@ static int jackCallbackHandler( jack_nframes_t nframes, void *infoPointer )
   return 0;
 }
 
-// This function will be called by a spawned thread when the Jack
-// server signals that it is shutting down.  It is necessary to handle
-// it this way because the jackShutdown() function must return before
-// the jack_deactivate() function (in closeStream()) will return.
-static void *jackCloseStream( void *ptr )
-{
-  CallbackInfo *info = (CallbackInfo *) ptr;
-  RtApiJack *object = (RtApiJack *) info->object;
-
-  info->deviceDisconnected = true;
-  object->closeStream();
-  pthread_exit( NULL );
-}
-
 /*
 // Could be used to catch client connections but requires open client.
 static void jackClientChange( const char *name, int registered, void *infoPointer )
@@ -3451,20 +3444,15 @@ static void jackClientChange( const char *name, int registered, void *infoPointe
 }
 */
 
-static void jackShutdown( void *infoPointer )
+// Called on a thread of JACK when the server ends or throws the client out,
+// also while the stream is stopped.  jack_client_close() waits for that
+// thread, so the handle is there.
+static void jackShutdown( void *handlePointer )
 {
-  CallbackInfo *info = (CallbackInfo *) infoPointer;
-  RtApiJack *object = (RtApiJack *) info->object;
-
-  // Check current stream state.  If stopped, then we'll assume this
-  // was called as a result of a call to RtApiJack::stopStream (the
-  // deactivation of a client handle causes this function to be called).
-  // If not, we'll assume the Jack server is shutting down or some
-  // other problem occurred and we should close the stream.
-  if ( object->isStreamRunning() == false ) return;
-
-  ThreadHandle threadId;
-  pthread_create( &threadId, NULL, jackCloseStream, info );
+  JackHandle *handle = (JackHandle *) handlePointer;
+  if ( handle->leaving ) return;
+  handle->lost = true;
+  handle->report();
 }
 
 static int jackXrun( void *infoPointer )
@@ -3503,6 +3491,8 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     // The handle must have been created on an earlier pass.
     client = handle->client;
   }
+  // After an error, closeStream() closes the client of an earlier pass.
+  auto closeNewClient = [handle, client] { if ( handle == 0 ) jack_client_close( client ); };
 
   std::string deviceName;
   for ( unsigned int m=0; m<deviceList_.size(); m++ ) {
@@ -3513,6 +3503,7 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   }
 
   if ( deviceName.empty() ) {
+    closeNewClient();
     errorText_ = "RtApiJack::probeDeviceOpen: device ID is invalid!";
     return FAILURE;
   }
@@ -3532,6 +3523,7 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
     // Compare the jack ports for specified client to the requested number of channels.
     if ( nChannels < (channels + firstChannel) ) {
+      closeNewClient();
       errorStream_ << "RtApiJack::probeDeviceOpen: requested number of channels (" << channels << ") + offset (" << firstChannel << ") not found for specified device (" << deviceName << ").";
       errorText_ = errorStream_.str();
       return FAILURE;
@@ -3541,7 +3533,7 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // Check the jack server sample rate.
   unsigned int jackRate = jack_get_sample_rate( client );
   if ( sampleRate != jackRate ) {
-    jack_client_close( client );
+    closeNewClient();
     errorStream_ << "RtApiJack::probeDeviceOpen: the requested sample rate (" << sampleRate << ") is different than the JACK server rate (" << jackRate << ").";
     errorText_ = errorStream_.str();
     return FAILURE;
@@ -3550,7 +3542,7 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   // Get the latency of the JACK port.
   ports = jack_get_ports( client, escapeJackPortRegex(deviceName).c_str(), JACK_DEFAULT_AUDIO_TYPE, flag );
-  if ( ports[ firstChannel ] ) {
+  if ( ports && ports[ firstChannel ] ) {
     // Added by Ge Wang
     jack_latency_callback_mode_t cbmode = (mode == INPUT ? JackCaptureLatency : JackPlaybackLatency);
     // the range (usually the min and max are equal)
@@ -3598,9 +3590,15 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       handle = new JackHandle;
     }
     catch ( std::bad_alloc& ) {
+      closeNewClient();
       errorText_ = "RtApiJack::probeDeviceOpen: error allocating JackHandle memory.";
       goto error;
     }
+
+    handle->client = client;
+    const std::shared_ptr<StreamGuard> guard = guard_;
+    const unsigned long stream = guard_->stream;
+    handle->report = [guard, stream] { reportLostDevice( guard, stream ); };
 
     pthread_condattr_t conditionAttr;
     pthread_condattr_init( &conditionAttr );
@@ -3612,7 +3610,6 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       goto error;
     }
     stream_.apiHandle = (void *) handle;
-    handle->client = client;
   }
   handle->deviceName[mode] = deviceName;
 
@@ -3667,7 +3664,7 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     stream_.mode = mode;
     jack_set_process_callback( handle->client, jackCallbackHandler, (void *) &stream_.callbackInfo );
     jack_set_xrun_callback( handle->client, jackXrun, (void *) &stream_.apiHandle );
-    jack_on_shutdown( handle->client, jackShutdown, (void *) &stream_.callbackInfo );
+    jack_on_shutdown( handle->client, jackShutdown, (void *) handle );
     //jack_set_client_registration_callback( handle->client, jackClientChange, (void *) &stream_.callbackInfo );
   }
 
@@ -3699,8 +3696,9 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
  error:
   if ( handle ) {
-    pthread_cond_destroy( &handle->condition );
+    handle->leaving = true;
     jack_client_close( handle->client );
+    pthread_cond_destroy( &handle->condition );
 
     if ( handle->ports[0] ) free( handle->ports[0] );
     if ( handle->ports[1] ) free( handle->ports[1] );
@@ -3724,8 +3722,25 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   return FAILURE;
 }
 
+// JACK cancels the process thread, even in the middle of the callback of
+// the user. So let that return before, and start no other.
+static void jackQuiet( JackHandle *handle, bool inCallback )
+{
+  handle->closing = true;
+  while ( handle->active > ( inCallback ? 1 : 0 ) ) usleep( 500 );
+}
+
+static void jackDeactivate( JackHandle *handle, bool inCallback )
+{
+  jackQuiet( handle, inCallback );
+  handle->leaving = true;
+  jack_deactivate( handle->client );
+  handle->leaving = false;
+}
+
 void RtApiJack :: closeStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiJack::closeStream(): no open stream to close!";
     error( RTAUDIO_WARNING );
@@ -3734,7 +3749,9 @@ void RtApiJack :: closeStream( void )
 
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
   if ( handle ) {
-    if ( stream_.state == STREAM_RUNNING )
+    handle->leaving = true;
+    jackQuiet( handle, guard_->inCallback() );
+    if ( stream_.state == STREAM_RUNNING || stream_.state == STREAM_STOPPING )
       jack_deactivate( handle->client );
 
     if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
@@ -3754,12 +3771,6 @@ void RtApiJack :: closeStream( void )
     stream_.apiHandle = 0;
   }
 
-  CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
-  if ( info->deviceDisconnected ) {
-    errorText_ = "RtApiJack: the Jack server is shutting down this client ... stream stopped and closed!";
-    error( RTAUDIO_DEVICE_DISCONNECT );
-  }
-
   for ( int i=0; i<2; i++ ) {
     if ( stream_.userBuffer[i] ) {
       free( stream_.userBuffer[i] );
@@ -3775,8 +3786,13 @@ void RtApiJack :: closeStream( void )
   clearStreamInfo();
 }
 
+// Some versions of JACK call jackShutdown() for this.
 RtAudioErrorType RtApiJack :: startStream( void )
 {
+  StreamLock lock( guard_ );
+  // The callback asked for a stop, and the thread for it did not run yet.
+  if ( stream_.state == STREAM_STOPPING ) stopStream();
+
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
       errorText_ = "RtApiJack::startStream(): the stream is already running!";
@@ -3792,28 +3808,30 @@ RtAudioErrorType RtApiJack :: startStream( void )
   */
 
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
+  if ( handle->lost ) return RTAUDIO_DEVICE_DISCONNECT; // reported on its own
 
   // Reset the drain state before jack_activate(), so the process thread
   // never sees these being written concurrently.
   handle->drainCounter = 0;
   handle->internalDrain = false;
+  handle->closing = false;
   MUTEX_LOCK( &stream_.mutex );
   handle->drained = false;
   MUTEX_UNLOCK( &stream_.mutex );
 
+  const char **ports = NULL;
   int result = jack_activate( handle->client );
   if ( result ) {
     errorText_ = "RtApiJack::startStream(): unable to activate JACK client!";
     goto unlock;
   }
 
-  const char **ports;
-
   // Get the list of available ports.
   if ( shouldAutoconnect_ && (stream_.mode == OUTPUT || stream_.mode == DUPLEX) ) {
     ports = jack_get_ports( handle->client, escapeJackPortRegex(handle->deviceName[0]).c_str(), JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput);
     if ( ports == NULL) {
       errorText_ = "RtApiJack::startStream(): error determining available JACK input ports!";
+      result = 1;
       goto unlock;
     }
 
@@ -3837,6 +3855,7 @@ RtAudioErrorType RtApiJack :: startStream( void )
     ports = jack_get_ports( handle->client, escapeJackPortRegex(handle->deviceName[1]).c_str(), JACK_DEFAULT_AUDIO_TYPE, JackPortIsOutput );
     if ( ports == NULL) {
       errorText_ = "RtApiJack::startStream(): error determining available JACK output ports!";
+      result = 1;
       goto unlock;
     }
 
@@ -3858,11 +3877,14 @@ RtAudioErrorType RtApiJack :: startStream( void )
 
  unlock:
   if ( result == 0 ) return RTAUDIO_NO_ERROR;
+  jackDeactivate( handle, guard_->inCallback() );
+  if ( handle->lost ) return RTAUDIO_DEVICE_DISCONNECT;
   return error( RTAUDIO_SYSTEM_ERROR );
 }
 
 RtAudioErrorType  RtApiJack :: stopStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiJack::stopStream(): the stream is already stopped!";
@@ -3890,7 +3912,7 @@ RtAudioErrorType  RtApiJack :: stopStream( void )
       deadline.tv_sec += (time_t) seconds;
       deadline.tv_nsec += (long) ( ( seconds - (time_t) seconds ) * 1e9 );
       if ( deadline.tv_nsec >= 1000000000L ) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
-      while ( !handle->drained ) {
+      while ( !handle->drained && !handle->lost ) {
         if ( pthread_cond_timedwait( &handle->condition, &stream_.mutex, &deadline ) != 0 )
           break; // timed out (or failed): deactivate anyway
       }
@@ -3898,13 +3920,15 @@ RtAudioErrorType  RtApiJack :: stopStream( void )
     MUTEX_UNLOCK( &stream_.mutex );
   }
 
-  jack_deactivate( handle->client );
+  jackDeactivate( handle, guard_->inCallback() );
   stream_.state = STREAM_STOPPED;
+  if ( handle->lost ) return RTAUDIO_DEVICE_DISCONNECT;
   return RTAUDIO_NO_ERROR;
 }
 
 RtAudioErrorType RtApiJack :: abortStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiJack::abortStream(): the stream is already stopped!";
@@ -3931,21 +3955,35 @@ static void jackSignalDrained( JackHandle *handle, pthread_mutex_t *mutex )
   MUTEX_UNLOCK( mutex );
 }
 
-// This function will be called by a spawned thread when the user
-// callback function signals that the stream should be stopped or
-// aborted.  It is necessary to handle it this way because the
-// callbackEvent() function must return before the jack_deactivate()
-// function will return.
-static void *jackStopStream( void *ptr )
+// JACK leaves the buffer of an output port as it was, so a cycle in which
+// the stream gives nothing would repeat an old one.
+static void jackSilence( JackHandle *handle, unsigned int channels, unsigned long nframes )
 {
-  CallbackInfo *info = (CallbackInfo *) ptr;
-  RtApiJack *object = (RtApiJack *) info->object;
-
-  object->stopStream();
-  return NULL;
+  for ( unsigned int i=0; i<channels; i++ ) {
+    void *buffer = jack_port_get_buffer( handle->ports[0][i], (jack_nframes_t) nframes );
+    if ( buffer ) memset( buffer, 0, nframes * sizeof( jack_default_audio_sample_t ) );
+  }
 }
 
 bool RtApiJack :: callbackEvent( unsigned long nframes )
+{
+  JackHandle *handle = (JackHandle *) stream_.apiHandle;
+  const unsigned int outputs = stream_.mode == INPUT ? 0 : stream_.nUserChannels[0];
+  bool result = SUCCESS;
+  handle->active++;
+  if ( handle->closing ) jackSilence( handle, outputs, nframes );
+  else {
+    CallbackScope scope( *guard_ );
+    bool written = false;
+    result = processBuffer( nframes, written );
+    if ( !written ) jackSilence( handle, outputs, nframes );
+  }
+  handle->active--;
+  return result;
+}
+
+// "written" becomes true when the output ports have got their samples.
+bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
 {
   if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) return SUCCESS;
   if ( stream_.state == STREAM_CLOSED ) {
@@ -3964,17 +4002,12 @@ bool RtApiJack :: callbackEvent( unsigned long nframes )
 
   // Check if we were draining the stream and signal is finished.
   if ( handle->drainCounter > 3 ) {
-    ThreadHandle threadId;
-
     int expected = 4;
     if ( !handle->drainCounter.compare_exchange_strong( expected, 5 ) )
       return SUCCESS; // already handled for this stop
 
-    if ( handle->internalDrain == true ) {
-      stream_.state = STREAM_STOPPING;
-      if ( pthread_create( &threadId, NULL, jackStopStream, info ) == 0 )
-        pthread_detach( threadId );
-    }
+    if ( handle->internalDrain == true )
+      stopFromCallback();
     else // external call to stopStream(), which is waiting for this
       jackSignalDrained( handle, &stream_.mutex );
     return SUCCESS;
@@ -3996,14 +4029,11 @@ bool RtApiJack :: callbackEvent( unsigned long nframes )
     int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                   stream_.bufferSize, streamTime, status, info->userData );
     if ( cbReturnValue == 2 ) {
-      stream_.state = STREAM_STOPPING;
       // If an external stopStream() started a drain meanwhile, it is
       // waiting; we are aborting, so wake it now.
       if ( handle->drainCounter.exchange( 2 ) != 0 )
         jackSignalDrained( handle, &stream_.mutex );
-      ThreadHandle id;
-      if ( pthread_create( &id, NULL, jackStopStream, info ) == 0 )
-        pthread_detach( id );
+      stopFromCallback();
       return SUCCESS;
     }
     else if ( cbReturnValue == 1 ) {
@@ -4041,6 +4071,7 @@ bool RtApiJack :: callbackEvent( unsigned long nframes )
         memcpy( jackbuffer, &stream_.userBuffer[0][i*bufferBytes], bufferBytes );
       }
     }
+    written = true;
   }
 
   // Don't bother draining input
