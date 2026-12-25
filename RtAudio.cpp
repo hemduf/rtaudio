@@ -398,8 +398,6 @@ private:
                         RtAudio::StreamOptions* options ) override;
 
   static DWORD WINAPI runWasapiThread( void* wasapiPtr );
-  static DWORD WINAPI stopWasapiThread( void* wasapiPtr );
-  static DWORD WINAPI abortWasapiThread( void* wasapiPtr );
   void wasapiThread();
   void joinStreamThread( void );
 };
@@ -6008,6 +6006,12 @@ void RtApiWasapi::joinStreamThread( void )
 
 void RtApiWasapi::closeStream( void )
 {
+  if ( guard_->inCallback() ) { // this thread would wait for its own end
+    errorText_ = "RtApiWasapi::closeStream: the stream cannot be closed by its own callback.";
+    error( RTAUDIO_WARNING );
+    return;
+  }
+
   StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state == STREAM_CLOSED ) {
@@ -6058,6 +6062,12 @@ RtAudioErrorType RtApiWasapi::startStream( void )
 {
   StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
+  // The callback asked for a stop, and its thread is about to end.
+  if ( stream_.state == STREAM_STOPPING && !guard_->inCallback() ) {
+    joinStreamThread();
+    stream_.state = STREAM_STOPPED;
+  }
+
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
       errorText_ = "RtApiWasapi::startStream(): the stream is already running!";
@@ -6082,6 +6092,7 @@ RtAudioErrorType RtApiWasapi::startStream( void )
   stream_.callbackInfo.thread = ( ThreadHandle ) CreateThread( NULL, 0, runWasapiThread, this, CREATE_SUSPENDED, NULL );
 
   if ( !stream_.callbackInfo.thread ) {
+    stream_.state = STREAM_STOPPED;
     errorText_ = "RtApiWasapi::startStream: Unable to instantiate callback thread.";
     MUTEX_UNLOCK( &stream_.mutex );
     return error( RTAUDIO_THREAD_ERROR );
@@ -6098,6 +6109,11 @@ RtAudioErrorType RtApiWasapi::startStream( void )
 
 RtAudioErrorType RtApiWasapi::stopStream( void )
 {
+  if ( guard_->inCallback() ) { // the thread ends after this callback
+    stream_.state = STREAM_STOPPING;
+    return RTAUDIO_NO_ERROR;
+  }
+
   StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
@@ -6111,17 +6127,8 @@ RtAudioErrorType RtApiWasapi::stopStream( void )
 
   // inform stream thread by setting stream state to STREAM_STOPPING
   stream_.state = STREAM_STOPPING;
-
-  WaitForSingleObject( ( void* ) stream_.callbackInfo.thread, INFINITE );
-
-  // close thread handle
-  if ( stream_.callbackInfo.thread && !CloseHandle( ( void* ) stream_.callbackInfo.thread ) ) {
-    errorText_ = "RtApiWasapi::stopStream: Unable to close callback thread.";
-    MUTEX_UNLOCK( &stream_.mutex );
-    return error( RTAUDIO_THREAD_ERROR );
-  }
-
-  stream_.callbackInfo.thread = (ThreadHandle) NULL;
+  joinStreamThread();
+  stream_.state = STREAM_STOPPED; // the thread may have ended before by itself
   MUTEX_UNLOCK( &stream_.mutex );
   return RTAUDIO_NO_ERROR;
 }
@@ -6130,6 +6137,11 @@ RtAudioErrorType RtApiWasapi::stopStream( void )
 
 RtAudioErrorType RtApiWasapi::abortStream( void )
 {
+  if ( guard_->inCallback() ) { // the thread ends after this callback
+    stream_.state = STREAM_STOPPING;
+    return RTAUDIO_NO_ERROR;
+  }
+
   StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_RUNNING ) {
@@ -6143,17 +6155,8 @@ RtAudioErrorType RtApiWasapi::abortStream( void )
     
   // inform stream thread by setting stream state to STREAM_STOPPING
   stream_.state = STREAM_STOPPING;
-
-  WaitForSingleObject( ( void* ) stream_.callbackInfo.thread, INFINITE );
-
-  // close thread handle
-  if ( stream_.callbackInfo.thread && !CloseHandle( ( void* ) stream_.callbackInfo.thread ) ) {
-    errorText_ = "RtApiWasapi::abortStream: Unable to close callback thread.";
-    MUTEX_UNLOCK( &stream_.mutex );
-    return error( RTAUDIO_THREAD_ERROR );
-  }
-
-  stream_.callbackInfo.thread = (ThreadHandle) NULL;
+  joinStreamThread();
+  stream_.state = STREAM_STOPPED; // the thread may have ended before by itself
   MUTEX_UNLOCK( &stream_.mutex );
   return RTAUDIO_NO_ERROR;
 }
@@ -6380,22 +6383,6 @@ DWORD WINAPI RtApiWasapi::runWasapiThread( void* wasapiPtr )
   return 0;
 }
 
-DWORD WINAPI RtApiWasapi::stopWasapiThread( void* wasapiPtr )
-{
-  if ( wasapiPtr )
-    ( ( RtApiWasapi* ) wasapiPtr )->stopStream();
-
-  return 0;
-}
-
-DWORD WINAPI RtApiWasapi::abortWasapiThread( void* wasapiPtr )
-{
-  if ( wasapiPtr )
-    ( ( RtApiWasapi* ) wasapiPtr )->abortStream();
-
-  return 0;
-}
-
 //-----------------------------------------------------------------------------
 
 void RtApiWasapi::wasapiThread()
@@ -6433,6 +6420,9 @@ void RtApiWasapi::wasapiThread()
   bool callbackPulled = false;
   bool callbackStopped = false;
   int callbackResult = 0;
+  unsigned long long renderPushed = 0;   // frames of the callback given to renderBuffer
+  unsigned long long renderReleased = 0; // frames of renderBuffer given to WASAPI
+  unsigned long long renderEnd = 0;      // renderPushed after the last buffer of the callback
 
   // convBuffer is used to store converted buffers between WASAPI and the user
   char* convBuffer = NULL;
@@ -6691,6 +6681,7 @@ void RtApiWasapi::wasapiThread()
 
   convBuffSize *= 2; // allow overflow for *SrRatio remainders
   convBuffer = ( char* ) calloc( convBuffSize, 1 );
+  free( stream_.deviceBuffer ); // of an earlier start
   stream_.deviceBuffer = ( char* ) calloc( deviceBuffSize, 1 );
   if ( !convBuffer || !stream_.deviceBuffer ) {
     errorType = RTAUDIO_MEMORY_ERROR;
@@ -6767,49 +6758,32 @@ void RtApiWasapi::wasapiThread()
       // if callback has not requested the stream to stop
       if ( callbackPulled && !callbackStopped ) {
         // Execute user callback method
-        callbackResult = callback( stream_.userBuffer[OUTPUT],
-                                   stream_.userBuffer[INPUT],
-                                   stream_.bufferSize,
-                                   getStreamTime(),
-                                   captureFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY ? RTAUDIO_INPUT_OVERFLOW : 0,
-                                   stream_.callbackInfo.userData );
+        {
+          CallbackScope scope( *guard_ );
+          callbackResult = callback( stream_.userBuffer[OUTPUT],
+                                     stream_.userBuffer[INPUT],
+                                     stream_.bufferSize,
+                                     getStreamTime(),
+                                     captureFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY ? RTAUDIO_INPUT_OVERFLOW : 0,
+                                     stream_.callbackInfo.userData );
+        }
 
         // tick stream time
         RtApi::tickStreamTime();
 
         // Handle return value from callback
-        if ( callbackResult == 1 ) {
-          // instantiate a thread to stop this thread
-          HANDLE threadHandle = CreateThread( NULL, 0, stopWasapiThread, this, 0, NULL );
-          if ( !threadHandle ) {
-            errorType = RTAUDIO_THREAD_ERROR;
-            errorText = "RtApiWasapi::wasapiThread: Unable to instantiate stream stop thread.";
-            goto Exit;
-          }
-          else if ( !CloseHandle( threadHandle ) ) {
-            errorType = RTAUDIO_THREAD_ERROR;
-            errorText = "RtApiWasapi::wasapiThread: Unable to close stream stop thread handle.";
-            goto Exit;
-          }
-
-          callbackStopped = true;
+        // This thread ends by itself, and the state is STREAM_STOPPED then.
+        // With 1, the output that the callback has given is played before.
+        if ( callbackResult == 2 || ( callbackResult == 1 && !renderAudioClient ) ) {
+          stream_.state = STREAM_STOPPING;
+          break;
         }
-        else if ( callbackResult == 2 ) {
-          // instantiate a thread to stop this thread
-          HANDLE threadHandle = CreateThread( NULL, 0, abortWasapiThread, this, 0, NULL );
-          if ( !threadHandle ) {
-            errorType = RTAUDIO_THREAD_ERROR;
-            errorText = "RtApiWasapi::wasapiThread: Unable to instantiate stream abort thread.";
-            goto Exit;
-          }
-          else if ( !CloseHandle( threadHandle ) ) {
-            errorType = RTAUDIO_THREAD_ERROR;
-            errorText = "RtApiWasapi::wasapiThread: Unable to close stream abort thread handle.";
-            goto Exit;
-          }
-
-          callbackStopped = true;
-        }
+        callbackStopped = callbackResult == 1;
+      }
+      else if ( callbackPulled && stream_.userBuffer[OUTPUT] ) {
+        // Silence follows the last buffer of the callback.
+        memset( stream_.userBuffer[OUTPUT], 0,
+                stream_.bufferSize * stream_.nUserChannels[OUTPUT] * formatBytes( stream_.userFormat ) );
       }
     }
 
@@ -6850,6 +6824,10 @@ void RtApiWasapi::wasapiThread()
       callbackPushed = renderBuffer.pushBuffer( convBuffer,
                                                 convBufferSize * stream_.nDeviceChannels[OUTPUT],
                                                 stream_.deviceFormat[OUTPUT] );
+      if ( callbackPushed ) {
+        renderPushed += convBufferSize;
+        if ( callbackStopped && renderEnd == 0 ) renderEnd = renderPushed;
+      }
     }
     else {
       // if there is no render stream, set callbackPushed flag
@@ -6943,6 +6921,11 @@ void RtApiWasapi::wasapiThread()
 
       bufferFrameCount -= numFramesPadding;
 
+      if ( renderEnd && renderReleased >= renderEnd + numFramesPadding ) {
+        stream_.state = STREAM_STOPPING; // the last buffer has been played
+        break;
+      }
+
       if ( bufferFrameCount != 0 ) {
         hr = renderClient->GetBuffer( bufferFrameCount, &streamBuffer );
         if ( FAILED( hr ) ) {
@@ -6962,6 +6945,7 @@ void RtApiWasapi::wasapiThread()
             errorText = "RtApiWasapi::wasapiThread: Unable to release render buffer.";
             goto Exit;
           }
+          renderReleased += bufferFrameCount;
         }
         else
         {
