@@ -13020,7 +13020,8 @@ void RtApiPipe :: processInput( void *data )
   if ( api->output || planar )
   {
     frames = std::min( frames, staging.capacity / stride );
-    samples = staging.data;
+    char *target = staging.data;
+    samples = target;
 
     if ( planar )
     {
@@ -13028,13 +13029,13 @@ void RtApiPipe :: processInput( void *data )
 
       for ( size_t i = 0; frames && i < channels; i++ )
       {
-        memcpy( staging.data + i * frames * size, source.datas[i].data, frames * size );
+        memcpy( target + i * frames * size, source.datas[i].data, frames * size );
       }
     }
 
     else if ( frames )
     {
-      memcpy( staging.data, source.datas[0].data, frames * stride );
+      memcpy( target, source.datas[0].data, frames * stride );
     }
   }
 
@@ -13068,6 +13069,7 @@ void RtApiPipe :: processInput( void *data )
 // be evenly interleaved for linked streams, it does not guarantee that the
 // input callback will be called first.
 void RtApiPipe :: processOutput( void *data )
+    // in this order: a larger buffer can come at any moment.
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
