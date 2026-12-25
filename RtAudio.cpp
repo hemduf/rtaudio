@@ -10182,6 +10182,12 @@ static void rt_pa_set_source_info_and_quit( pa_context * /*c*/, const pa_source_
   paProbeInfo->paDeviceList->push_back( painfo );
 }
 
+// The context keeps an operation until it is done. We do not need it.
+static void rt_pa_release( pa_operation *operation )
+{
+  if ( operation ) pa_operation_unref( operation );
+}
+
 // This is the initial function that is called when the callback is
 // set. This one then calls the functions above.
 static void rt_pa_context_state_callback( pa_context *context, void *userdata )
@@ -10195,9 +10201,9 @@ static void rt_pa_context_state_callback( pa_context *context, void *userdata )
       break;
 
     case PA_CONTEXT_READY:
-      pa_context_get_server_info( context, rt_pa_set_server_info, userdata ); // server info
-      pa_context_get_sink_info_list( context, rt_pa_set_sink_info, userdata ); // output info ... needs to be before input
-      pa_context_get_source_info_list( context, rt_pa_set_source_info_and_quit, userdata ); // input info
+      rt_pa_release( pa_context_get_server_info( context, rt_pa_set_server_info, userdata ) ); // server info
+      rt_pa_release( pa_context_get_sink_info_list( context, rt_pa_set_sink_info, userdata ) ); // output info ... needs to be before input
+      rt_pa_release( pa_context_get_source_info_list( context, rt_pa_set_source_info_and_quit, userdata ) ); // input info
       break;
 
     case PA_CONTEXT_TERMINATED:
@@ -10448,7 +10454,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
                                   unsigned int sampleRate, RtAudioFormat format,
                                   unsigned int *bufferSize, RtAudio::StreamOptions *options )
 {
-  PulseAudioHandle *pah = 0;
+  PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle ); // of the first half of a duplex stream
   unsigned long bufferBytes = 0;
   pa_sample_spec ss;
 
@@ -10575,16 +10581,12 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
 
   if ( !stream_.apiHandle ) {
     PulseAudioHandle *pah2 = new PulseAudioHandle;
-    if ( !pah2 ) {
-      errorText_ = "RtApiPulse::probeDeviceOpen: error allocating memory for handle.";
-      goto error;
-    }
-
-    stream_.apiHandle = pah2;
     if ( pthread_cond_init( &pah2->runnable_cv, NULL ) != 0 ) {
+      delete pah2;
       errorText_ = "RtApiPulse::probeDeviceOpen: error creating condition variable.";
       goto error;
     }
+    stream_.apiHandle = pah2;
   }
   pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
 
@@ -10703,16 +10705,18 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
  
  error:
   stopWatching();
-  if ( pah && stream_.callbackInfo.isRunning ) {
+  if ( pah ) {
     // The callback thread started for the first half of a duplex stream is
     // waiting on runnable_cv: stop and join it before destroying the
     // condition variable (as closeStream does), then free the open streams.
-    stream_.callbackInfo.isRunning = false;
-    MUTEX_LOCK( &stream_.mutex );
-    pah->runnable = true;
-    pthread_cond_signal( &pah->runnable_cv );
-    MUTEX_UNLOCK( &stream_.mutex );
-    pthread_join( pah->thread, 0 );
+    if ( stream_.callbackInfo.isRunning ) {
+      stream_.callbackInfo.isRunning = false;
+      MUTEX_LOCK( &stream_.mutex );
+      pah->runnable = true;
+      pthread_cond_signal( &pah->runnable_cv );
+      MUTEX_UNLOCK( &stream_.mutex );
+      pthread_join( pah->thread, 0 );
+    }
     if ( pah->s_play ) pa_simple_free( pah->s_play );
     if ( pah->s_rec ) pa_simple_free( pah->s_rec );
     pthread_cond_destroy( &pah->runnable_cv );
@@ -10771,6 +10775,11 @@ void RtApiPulse::closeStream( void )
   if ( stream_.userBuffer[1] ) {
     free( stream_.userBuffer[1] );
     stream_.userBuffer[1] = 0;
+  }
+
+  if ( stream_.deviceBuffer ) {
+    free( stream_.deviceBuffer );
+    stream_.deviceBuffer = 0;
   }
 
   clearStreamInfo();
