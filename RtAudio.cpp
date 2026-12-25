@@ -169,7 +169,7 @@ struct RtApi::StreamGuard {
   void request( unsigned long &what, unsigned long number )
   {
     std::lock_guard<std::mutex> lock( workMutex );
-    what = number;
+    if ( number > what ) what = number; // a late notice about an earlier stream hides nothing
     work.notify_one();
   }
 };

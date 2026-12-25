@@ -236,6 +236,19 @@ static void testEnd()
   CHECK( calls == 1 );
 }
 
+// A notice about an earlier stream does not hide the loss of this one.
+struct Guards : public RtApi {
+  static void test()
+  {
+    StreamGuard guard( NULL );
+    guard.request( guard.lost, 6 );
+    guard.request( guard.lost, 5 );
+    CHECK( guard.lost == 6 );
+    guard.request( guard.lost, 7 );
+    CHECK( guard.lost == 7 );
+  }
+};
+
 int main( int argc, char *argv[] )
 {
   std::mt19937 random( 1822 );
@@ -243,6 +256,7 @@ int main( int argc, char *argv[] )
   for ( int i=0; i<rounds; i++ ) testRandom( random );
   testLayout();
   testEnd();
+  Guards::test();
   std::cout << rounds << " streams, " << ( failures ? "FAILED" : "passed" ) << std::endl;
   return failures ? 1 : 0;
 }
