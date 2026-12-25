@@ -1,0 +1,26 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+jobs:
+  links:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy: { fail-fast: false, matrix: { v: [base], loops: [1, 2] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        set +e
+        sudo apt-get update -qq; sudo apt-get install -yqq libpipewire-0.3-dev pipewire pipewire-bin wireplumber > /dev/null 2>&1; pipewire --version; wireplumber --version
+        if [ ${{matrix.v}} = base ]; then cp base/RtAudio.cpp RtAudio.cpp; fi
+        g++ -std=c++11 -g -O2 -D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3) -I. tests/duplexgaps.cpp RtAudio.cpp -o duplexgaps $(pkg-config --libs libpipewire-0.3) -lpthread -ldl
+        grep -n "data-loops" -r /usr/share/pipewire/*.conf | head
+        # the devices of streamtimes.sh, then only a stream and the links
+        python3 - <<'P'
+        s=open('tests/streamtimes.sh').read(); i=s.index('  run fake.device fake.device\n')
+        k='echo "context.properties = { context.num-data-loops = ${LOOPS:-1} }" > /dev/null; mkdir -p $work/pipewire/client-rt.conf.d $work/pipewire/client.conf.d; for d in client-rt client; do echo "context.properties = { context.num-data-loops = ${LOOPS:-1} }" > $work/pipewire/$d.conf.d/l.conf; done\n'
+        s=s[:i]+k+'''  for t in 1 2 3; do "$program" pipe 3 1 & sleep 2; echo "links $t"; pw-link -l; pw-top -b -n 2 | tail -12; ps -T -p $(pgrep -f "duplexgaps pipe" | head -1) | tail -8; wait $!; done
+          ;;
+        esac
+        '''
+        open('tests/links.sh','w').write(s)
+        P
+        LOOPS=${{matrix.loops}} timeout 100 dbus-run-session -- bash tests/links.sh pipe $PWD/duplexgaps 2>&1 | tail -150
