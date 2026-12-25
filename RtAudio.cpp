@@ -5581,6 +5581,7 @@ public:
   WasapiBuffer()
     : buffer_( NULL ),
       bufferSize_( 0 ),
+      formatBytes_( 0 ),
       inIndex_( 0 ),
       outIndex_( 0 ) {}
 
@@ -5595,8 +5596,33 @@ public:
     buffer_ = ( char* ) calloc( bufferSize, formatBytes );
 
     bufferSize_ = bufferSize;
+    formatBytes_ = formatBytes;
     inIndex_ = 0;
     outIndex_ = 0;
+  }
+
+  // true if so many samples can be pushed
+  bool fits( unsigned int samples ) const { return level() + samples < bufferSize_; }
+
+  // the samples that can be pulled
+  unsigned int level() const
+  {
+    return inIndex_ >= outIndex_ ? inIndex_ - outIndex_ : inIndex_ + bufferSize_ - outIndex_;
+  }
+
+  // forgets the oldest samples that can be pulled
+  void drop( unsigned int samples )
+  {
+    outIndex_ = ( outIndex_ + std::min( samples, level() ) ) % bufferSize_;
+  }
+
+  // puts silence before the samples that can be pulled
+  void pushSilenceInFront( unsigned int samples )
+  {
+    for ( ; samples > 0 && level() + 1 < bufferSize_; samples-- ) {
+      outIndex_ = ( outIndex_ == 0 ? bufferSize_ : outIndex_ ) - 1;
+      memset( buffer_ + outIndex_ * formatBytes_, 0, formatBytes_ );
+    }
   }
 
   // attempt to push a buffer into the ring buffer at the current "in" index
@@ -5726,6 +5752,7 @@ public:
 private:
   char* buffer_;
   unsigned int bufferSize_;
+  unsigned int formatBytes_;
   unsigned int inIndex_;
   unsigned int outIndex_;
 };
@@ -6021,6 +6048,12 @@ public:
   // for it, and silence is surely being played now, so that a start makes no
   // new gap.
   bool lost() const { return clock_ && used_ && gap_ && silent_; }
+
+  // True if WASAPI surely plays silence now, because it got no more frames.
+  bool silent() const { return silent_; }
+
+  // The frames that WASAPI takes at once.
+  unsigned int period() const { return period_; }
 
   // A time in nanoseconds, or zero, and the seconds from then until the next
   // frame that is released is played.
@@ -7020,6 +7053,12 @@ void RtApiWasapi::wasapiThread()
   unsigned long long callbackFrames = 0; // frames that the callback has given or got
   WasapiHandle* handle = ( WasapiHandle* ) stream_.apiHandle;
 
+  // for the output of a duplex stream
+  bool outputBegun = false;              // there is enough of it to go on without a gap
+  bool inputWaited = false;              // all input was taken, and then the thread has waited for more
+  unsigned int inputTogether = 0;        // frames of WASAPI that came since then
+  long long renderSilence = 0;           // frames of silence put before those of the callback, less those dropped
+
   // convBuffer is used to store converted buffers between WASAPI and the user
   char* convBuffer = NULL;
   unsigned int convBuffSize = 0;
@@ -7270,7 +7309,8 @@ void RtApiWasapi::wasapiThread()
     outBufferSize *= stream_.nDeviceChannels[OUTPUT];
 
     // set renderBuffer size
-    renderBuffer.setBufferSize( inBufferSize + outBufferSize, formatBytes( stream_.deviceFormat[OUTPUT] ) );
+    // A duplex stream keeps more here than fits into the buffer of WASAPI.
+    renderBuffer.setBufferSize( ( inBufferSize + outBufferSize ) * ( captureAudioClient ? 2 : 1 ), formatBytes( stream_.deviceFormat[OUTPUT] ) );
   }
 
   // malloc buffer memory
@@ -7373,7 +7413,7 @@ void RtApiWasapi::wasapiThread()
       if ( callbackPulled && !callbackStopped ) {
         // The resamplers keep some frames back, so count at the rate of the stream.
         if ( renderAudioClient )
-          handle->waiting = ( double ) callbackFrames * handle->deviceRate[OUTPUT] / stream_.sampleRate - ( double ) renderReleased;
+          handle->waiting = ( double ) callbackFrames * handle->deviceRate[OUTPUT] / stream_.sampleRate + ( double ) renderSilence - ( double ) renderReleased;
         if ( captureAudioClient )
           handle->inputFrame = ( double ) callbackFrames * handle->deviceRate[INPUT] / stream_.sampleRate;
         callbackFrames += stream_.bufferSize;
@@ -7442,6 +7482,20 @@ void RtApiWasapi::wasapiThread()
                                   convBufferSize );
       }
 
+      // Nothing is played before the output begins. After a stall it can take
+      // much input to come that far, so make room, or go on with what is there.
+      if ( captureAudioClient && !outputBegun ) {
+        const unsigned int samples = convBufferSize * stream_.nDeviceChannels[OUTPUT];
+        if ( !renderBuffer.fits( samples ) ) {
+          if ( renderEnd == 0 && convBufferSize <= renderPushed ) {
+            renderBuffer.drop( samples );
+            renderSilence -= convBufferSize;
+            renderPushed -= convBufferSize;
+          }
+          else outputBegun = true;
+        }
+      }
+
       // Push callback buffer into outputBuffer
       callbackPushed = renderBuffer.pushBuffer( convBuffer,
                                                 convBufferSize * stream_.nDeviceChannels[OUTPUT],
@@ -7454,81 +7508,6 @@ void RtApiWasapi::wasapiThread()
     else {
       // if there is no render stream, set callbackPushed flag
       callbackPushed = true;
-    }
-
-    // Stream Capture
-    // ==============
-    // 1. Get capture buffer from stream
-    // 2. Push capture buffer into inputBuffer
-    // 3. If 2. was successful: Release capture buffer
-
-    if ( captureAudioClient ) {
-      // if the callback input buffer was not pulled from captureBuffer, wait for next capture event
-      if ( !callbackPulled ) {
-        // Bounded, as in Microsoft's event-driven WASAPI samples: a device that
-        // stops signaling (one removed mid-stream) must not hold this thread, and
-        // stopStream() waiting for it, for good. After a timeout the loop goes on
-        // and finds the stream stopping or the device gone.
-        // One event can stand for several packets, so first take those that are there.
-        UINT32 packet = 0;
-        hr = captureClient->GetNextPacketSize( &packet );
-        if ( FAILED( hr ) ) {
-          errorText = "RtApiWasapi::wasapiThread: Unable to retrieve capture packet size.";
-          goto Exit;
-        }
-        if ( packet == 0 ) WaitForSingleObject( loopbackEnabled ? renderEvent : captureEvent, 2000 );
-      }
-
-      // Get capture buffer from stream
-      UINT64 captureTime = 0;
-      hr = captureClient->GetBuffer( &streamBuffer,
-                                     &bufferFrameCount,
-                                     &captureFlags, NULL, &captureTime );
-      if ( FAILED( hr ) ) {
-        errorText = "RtApiWasapi::wasapiThread: Unable to retrieve capture buffer.";
-        goto Exit;
-      }
-
-      if ( bufferFrameCount != 0 ) {
-        // Push capture buffer into inputBuffer
-        if ( captureBuffer.pushBuffer( ( char* ) streamBuffer,
-                                       bufferFrameCount * stream_.nDeviceChannels[INPUT],
-                                       stream_.deviceFormat[INPUT] ) )
-        {
-          if ( captureFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY ) {
-            handle->beforeGap = handle->anchor;
-            handle->gap = ( double ) capturePushed;
-          }
-          handle->anchor.frame = ( double ) capturePushed;
-          handle->anchor.time = captureFlags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR ? 0 : captureTime * 100;
-          capturePushed += bufferFrameCount;
-
-          // Release capture buffer
-          hr = captureClient->ReleaseBuffer( bufferFrameCount );
-          if ( FAILED( hr ) ) {
-            errorText = "RtApiWasapi::wasapiThread: Unable to release capture buffer.";
-            goto Exit;
-          }
-        }
-        else
-        {
-          // Inform WASAPI that capture was unsuccessful
-          hr = captureClient->ReleaseBuffer( 0 );
-          if ( FAILED( hr ) ) {
-            errorText = "RtApiWasapi::wasapiThread: Unable to release capture buffer.";
-            goto Exit;
-          }
-        }
-      }
-      else
-      {
-        // Inform WASAPI that capture was unsuccessful
-        hr = captureClient->ReleaseBuffer( 0 );
-        if ( FAILED( hr ) ) {
-          errorText = "RtApiWasapi::wasapiThread: Unable to release capture buffer.";
-          goto Exit;
-        }
-      }
     }
 
     // Stream Render
@@ -7564,6 +7543,9 @@ void RtApiWasapi::wasapiThread()
         break;
       }
 
+      // The output of a duplex stream has run empty, so begin as after a start.
+      if ( outputBegun && renderEnd == 0 && handle->outputClock.silent() ) outputBegun = inputWaited = false;
+
       if ( handle->outputClock.lost() ) {
         // The sound has a gap already, and there would be no time stamps later.
         hr = handle->outputClock.restart( renderEvent, !captureAudioClient );
@@ -7571,6 +7553,54 @@ void RtApiWasapi::wasapiThread()
           errorText = "RtApiWasapi::wasapiThread: Unable to restart render stream.";
           goto Exit;
         }
+      }
+
+      if ( captureAudioClient ) {
+        // Begin when all input is used, just after some has come.
+        UINT32 packet = 0;
+        if ( !outputBegun && !callbackPulled && inputWaited && inputTogether > 0 && renderPushed > 0 ) {
+          hr = captureClient->GetNextPacketSize( &packet );
+          if ( FAILED( hr ) ) {
+            errorText = "RtApiWasapi::wasapiThread: Unable to retrieve capture packet size.";
+            goto Exit;
+          }
+          if ( packet == 0 ) {
+            // The next output comes with the next input. Until then WASAPI
+            // takes as much as there was input together, and a period more if
+            // it is sooner and the input later. Its buffer has room for two
+            // periods and a little more for the error of the timers. Some
+            // devices, as virtual cables, now and then leave out a period and
+            // give two together then, also if they did not do so until now.
+            const double ratio = ( double ) handle->deviceRate[OUTPUT] / handle->deviceRate[INPUT];
+            const unsigned int period = handle->outputClock.period();
+            const unsigned int together = std::max( ( unsigned int ) ceil( inputTogether * ratio ), 2 * period );
+            unsigned int need = numFramesPadding + bufferFrameCount + together - period;
+
+            // At other times more of the input can wait for a full buffer of the
+            // callback than now, and that much less output is there.
+            const unsigned int rest = capturedFrames + ( unsigned int ) ( captureBuffer.level() / stream_.nDeviceChannels[INPUT] / captureSrRatio );
+            unsigned int step = stream_.bufferSize, other = ( unsigned int ) ( period / renderSrRatio + 0.5f );
+            while ( other != 0 ) { const unsigned int next = step % other; step = other; other = next; }
+            unsigned int most = stream_.bufferSize - step + rest % step;
+            // The resampler does not give the same number of frames each time.
+            if ( handle->deviceRate[INPUT] != stream_.sampleRate && ( rest % step < 4 || rest % step + 4 > step ) ) most = stream_.bufferSize;
+            if ( most > rest ) need += ( unsigned int ) ceilf( ( most - rest ) * renderSrRatio );
+
+            const unsigned int waiting = numFramesPadding + renderBuffer.level() / stream_.nDeviceChannels[OUTPUT];
+            if ( need > waiting ) {
+              const unsigned int before = renderBuffer.level();
+              renderBuffer.pushSilenceInFront( ( need - waiting ) * stream_.nDeviceChannels[OUTPUT] );
+              const unsigned int silence = ( renderBuffer.level() - before ) / stream_.nDeviceChannels[OUTPUT];
+              renderSilence += silence;
+              renderPushed += silence;
+              if ( renderEnd ) renderEnd += silence;
+            }
+            outputBegun = true;
+          }
+        }
+
+        // Give what is there. The rest of the room is for the next input.
+        bufferFrameCount = outputBegun ? std::min( bufferFrameCount, renderBuffer.level() / stream_.nDeviceChannels[OUTPUT] ) : 0;
       }
 
       if ( bufferFrameCount != 0 ) {
@@ -7611,6 +7641,92 @@ void RtApiWasapi::wasapiThread()
         hr = renderClient->ReleaseBuffer( 0, 0 );
         if ( FAILED( hr ) ) {
           errorText = "RtApiWasapi::wasapiThread: Unable to release render buffer.";
+          goto Exit;
+        }
+      }
+    }
+
+    // Stream Capture
+    // ==============
+    // 1. Get capture buffer from stream
+    // 2. Push capture buffer into inputBuffer
+    // 3. If 2. was successful: Release capture buffer
+
+    if ( captureAudioClient ) {
+      // if the callback input buffer was not pulled from captureBuffer, wait for next capture event
+      if ( !callbackPulled ) {
+        // Bounded, as in Microsoft's event-driven WASAPI samples: a device that
+        // stops signaling (one removed mid-stream) must not hold this thread, and
+        // stopStream() waiting for it, for good. After a timeout the loop goes on
+        // and finds the stream stopping or the device gone.
+        // One event can stand for several packets, so first take those that are there.
+        UINT32 packet = 0;
+        hr = captureClient->GetNextPacketSize( &packet );
+        if ( FAILED( hr ) ) {
+          errorText = "RtApiWasapi::wasapiThread: Unable to retrieve capture packet size.";
+          goto Exit;
+        }
+        if ( packet == 0 ) {
+          inputWaited = true;
+          inputTogether = 0;
+          // The output that does not yet fit into the buffer of WASAPI follows
+          // when there is room, also if the input is late.
+          HANDLE events[] = { captureEvent, renderEvent };
+          if ( loopbackEnabled )
+            WaitForSingleObject( renderEvent, 2000 );
+          else
+            WaitForMultipleObjects( renderAudioClient && renderBuffer.level() > 0 ? 2 : 1, events, FALSE, 2000 );
+        }
+      }
+
+      // Get capture buffer from stream
+      UINT64 captureTime = 0;
+      hr = captureClient->GetBuffer( &streamBuffer,
+                                     &bufferFrameCount,
+                                     &captureFlags, NULL, &captureTime );
+      if ( FAILED( hr ) ) {
+        errorText = "RtApiWasapi::wasapiThread: Unable to retrieve capture buffer.";
+        goto Exit;
+      }
+
+      if ( bufferFrameCount != 0 ) {
+        // Push capture buffer into inputBuffer
+        if ( captureBuffer.pushBuffer( ( char* ) streamBuffer,
+                                       bufferFrameCount * stream_.nDeviceChannels[INPUT],
+                                       stream_.deviceFormat[INPUT] ) )
+        {
+          if ( captureFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY ) {
+            handle->beforeGap = handle->anchor;
+            handle->gap = ( double ) capturePushed;
+          }
+          handle->anchor.frame = ( double ) capturePushed;
+          handle->anchor.time = captureFlags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR ? 0 : captureTime * 100;
+          capturePushed += bufferFrameCount;
+          inputTogether += bufferFrameCount;
+
+          // Release capture buffer
+          hr = captureClient->ReleaseBuffer( bufferFrameCount );
+          if ( FAILED( hr ) ) {
+            errorText = "RtApiWasapi::wasapiThread: Unable to release capture buffer.";
+            goto Exit;
+          }
+        }
+        else
+        {
+          // Inform WASAPI that capture was unsuccessful
+          hr = captureClient->ReleaseBuffer( 0 );
+          if ( FAILED( hr ) ) {
+            errorText = "RtApiWasapi::wasapiThread: Unable to release capture buffer.";
+            goto Exit;
+          }
+        }
+      }
+      else
+      {
+        // Inform WASAPI that capture was unsuccessful
+        hr = captureClient->ReleaseBuffer( 0 );
+        if ( FAILED( hr ) ) {
+          errorText = "RtApiWasapi::wasapiThread: Unable to release capture buffer.";
           goto Exit;
         }
       }
