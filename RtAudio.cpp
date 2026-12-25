@@ -128,24 +128,33 @@ std::string convertCharPointerToStdString(const wchar_t* text)
 
 // *************************************************** //
 //
-// Loss of the open device.
+// Work on the open stream that another thread asks for.
 //
 // *************************************************** //
 
 // The system tells about a lost device on a thread of its own, at any
 // moment, also while the application opens, stops, closes or destroys the
-// stream. Everything that can still run then holds this guard, and never
-// a bare pointer to the RtApi object.
+// stream. The audio callback can ask for the end of its stream. Neither of
+// them can close or stop the stream itself, because these functions wait
+// for it. The thread of this guard does it. It is started before the stream
+// is opened, so there is nothing left that can fail when it is needed.
+//
+// Everything that can run at such a moment holds this guard, and never a
+// bare pointer to the RtApi object.
 struct RtApi::StreamGuard {
   std::recursive_mutex mutex;       // held while the stream is opened, started, stopped or closed
-  std::condition_variable_any idle; // signaled when no report is running any more
   RtApi *api;                       // null as soon as the object is being destroyed
   unsigned long stream;             // number of the open stream, so that a late notice about an earlier one has no effect
-  bool reporting;                   // the error callback is running for a lost device ...
-  std::thread::id reporter;         // ... on this thread
   std::atomic<std::thread::id> callbackThread[2]; // threads that are in the audio callback now
 
-  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), reporting( false )
+  std::thread worker;
+  std::mutex workMutex;             // guards the members below, and is held only to read or write them
+  std::condition_variable work;
+  unsigned long lost;               // number of the stream whose device is gone, or 0
+  unsigned long finished;           // number of the stream whose callback asked for the end, or 0
+  bool quit;
+
+  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false )
   {
     callbackThread[0] = std::thread::id();
     callbackThread[1] = std::thread::id();
@@ -155,6 +164,13 @@ struct RtApi::StreamGuard {
   {
     const std::thread::id self = std::this_thread::get_id();
     return callbackThread[0] == self || callbackThread[1] == self;
+  }
+
+  void request( unsigned long &what, unsigned long number )
+  {
+    std::lock_guard<std::mutex> lock( workMutex );
+    what = number;
+    work.notify_one();
   }
 };
 
@@ -233,7 +249,6 @@ public:
   void updateLatency( StreamMode mode );
   OSStatus addCallbacks( AudioDeviceID id, StreamMode mode );
   bool streamIsLost( void );
-  void stopFromCallback( void );
   static const char* getErrorCode( OSStatus code );
   std::vector< AudioDeviceID > deviceIds_;
 };
@@ -426,6 +441,7 @@ public:
 class RtApiPulse: public RtApi
 {
 public:
+  RtApiPulse() { usesWorker_ = true; }
   ~RtApiPulse();
   RtAudio::Api getCurrentApi() override { return RtAudio::LINUX_PULSE; }
   void closeStream( void ) override;
@@ -884,20 +900,40 @@ void RtApi :: setErrorCallback( RtAudioErrorCallback errorCallback )
   errorCallback_ = errorCallback;
 }
 
-// Called first in the destructor of a backend that reports lost devices.
+// Called first in the destructor of a backend that has a worker thread.
+// The error callback of the application can be running on that thread, and
+// may use things that the application frees after this object. It may also
+// be the one that destroys the object; then the thread ends after it.
 void RtApi :: detachGuard( void )
 {
-  std::unique_lock<std::recursive_mutex> lock( guard_->mutex );
-  guard_->api = 0;
-  // The error callback of the application may use things that it frees
-  // after this object. It may also be the one that destroys the object.
-  while ( guard_->reporting && guard_->reporter != std::this_thread::get_id() )
-    guard_->idle.wait( lock );
+  {
+    std::lock_guard<std::recursive_mutex> lock( guard_->mutex );
+    guard_->api = 0;
+  }
+  {
+    std::lock_guard<std::mutex> lock( guard_->workMutex );
+    guard_->quit = true;
+    guard_->work.notify_one();
+  }
+  if ( !guard_->worker.joinable() ) return;
+  if ( guard_->worker.get_id() == std::this_thread::get_id() ) guard_->worker.detach();
+  else guard_->worker.join();
 }
 
-// Closes the stream of a lost device and reports it, once. Runs on a
-// thread that is neither the audio thread nor one of the application.
-void RtApi :: closeLostStream( std::shared_ptr<StreamGuard> guard, unsigned long stream )
+// Called by openStream(), before there is a stream that can need it.
+bool RtApi :: startWorker( void )
+{
+  if ( guard_->worker.joinable() ) return true;
+  try {
+    guard_->worker = std::thread( runWorker, guard_ );
+  }
+  catch ( std::system_error& ) {
+    return false;
+  }
+  return true;
+}
+
+void RtApi :: runWorker( std::shared_ptr<StreamGuard> guard )
 {
 #if defined(__WINDOWS_WASAPI__)
   // For the interfaces that closeStream() releases, and for an error
@@ -907,19 +943,43 @@ void RtApi :: closeLostStream( std::shared_ptr<StreamGuard> guard, unsigned long
     ComScope() : result( CoInitializeEx( NULL, COINIT_MULTITHREADED ) ) {}
     ~ComScope() { if ( SUCCEEDED( result ) ) CoUninitialize(); }
   } com;
-#endif
-
-#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
-  // The audio thread starts this one, and passes on its realtime priority.
+#elif defined(__linux__)
+  // Linux passes on the realtime priority of a thread that opens the stream.
+  // Its only priority for SCHED_OTHER is 0; elsewhere that can be the lowest
+  // of many, and this thread would not run on a busy system.
   struct sched_param normal = {};
   pthread_setschedparam( pthread_self(), SCHED_OTHER, &normal );
 #endif
 
-  std::unique_lock<std::recursive_mutex> lock( guard->mutex );
-  while ( guard->reporting ) guard->idle.wait( lock );
+  for ( ;; ) {
+    unsigned long lost, finished;
+    {
+      std::unique_lock<std::mutex> lock( guard->workMutex );
+      guard->work.wait( lock, [&guard] { return guard->quit || guard->lost || guard->finished; } );
+      if ( guard->quit ) return;
+      lost = guard->lost;
+      finished = guard->finished;
+      guard->lost = guard->finished = 0;
+    }
 
-  RtApi *api = guard->api;
-  if ( api == 0 || guard->stream != stream || api->stream_.state == STREAM_CLOSED )
+    if ( finished ) {
+      // The application may be faster and stop, start, close or destroy the
+      // stream itself; then there is nothing left to do.
+      std::lock_guard<std::recursive_mutex> lock( guard->mutex );
+      RtApi *api = guard->api;
+      if ( api && guard->stream == finished && api->stream_.state == STREAM_STOPPING )
+        api->stopStream();
+    }
+    if ( lost ) closeLostStream( *guard, lost );
+  }
+}
+
+// Closes the stream of a lost device and reports it, once.
+void RtApi :: closeLostStream( StreamGuard &guard, unsigned long stream )
+{
+  std::unique_lock<std::recursive_mutex> lock( guard.mutex );
+  RtApi *api = guard.api;
+  if ( api == 0 || guard.stream != stream || api->stream_.state == STREAM_CLOSED )
     return; // the application was faster
 
   api->stream_.callbackInfo.deviceDisconnected = true;
@@ -929,29 +989,26 @@ void RtApi :: closeLostStream( std::shared_ptr<StreamGuard> guard, unsigned long
   // callback may open another stream or destroy the object.
   const std::string text = "RtAudio: the stream device was disconnected (and closed)!";
   RtAudioErrorCallback callback = api->errorCallback_;
-  guard->reporting = true;
-  guard->reporter = std::this_thread::get_id();
   lock.unlock();
 
   if ( callback ) callback( RTAUDIO_DEVICE_DISCONNECT, text );
   else std::cerr << '\n' << text << "\n\n";
-
-  lock.lock();
-  guard->reporting = false;
-  guard->idle.notify_all();
 }
 
 // For the thread that finds that the device is gone: the audio thread of
-// a backend, or a listener of the system. It cannot close the stream
-// itself, because closeStream() waits for it.
+// a backend, or a listener of the system.
 void RtApi :: reportLostDevice( std::shared_ptr<StreamGuard> guard, unsigned long stream )
 {
-  try {
-    std::thread( closeLostStream, guard, stream ).detach();
-  }
-  catch ( std::system_error& ) {
-    std::cerr << "\nRtApi::reportLostDevice: the stream device was disconnected, and no thread could be started to close the stream!\n\n";
-  }
+  guard->request( guard->lost, stream );
+}
+
+// For the audio callback: the user callback asked for the end of the stream.
+// A later stopStream(), startStream() or closeStream() of the application
+// finds the state and does the same.
+void RtApi :: stopFromCallback( void )
+{
+  stream_.state = STREAM_STOPPING;
+  guard_->request( guard_->finished, guard_->stream );
 }
 
 RtAudioErrorType RtApi :: openStream( RtAudio::StreamParameters *oParams,
@@ -970,6 +1027,11 @@ RtAudioErrorType RtApi :: openStream( RtAudio::StreamParameters *oParams,
   // Clear stream information potentially left from a previously open stream.
   clearStreamInfo();
   guard_->stream++;
+
+  if ( usesWorker_ && !startWorker() ) {
+    errorText_ = "RtApi::openStream: unable to start the thread that closes the stream of a lost device!";
+    return error( RTAUDIO_THREAD_ERROR );
+  }
 
   if ( oParams && oParams->nChannels < 1 ) {
     errorText_ = "RtApi::openStream: a non-NULL output StreamParameters structure cannot have an nChannels value less than one.";
@@ -1335,6 +1397,7 @@ struct CoreHandle {
 
 RtApiCore:: RtApiCore()
 {
+  usesWorker_ = true;
 #if defined( AVAILABLE_MAC_OS_X_VERSION_10_6_AND_LATER )
   // This is a largely undocumented but absolutely necessary
   // requirement starting with OS-X 10.6.  If not called, queries and
@@ -2544,30 +2607,6 @@ RtAudioErrorType RtApiCore :: abortStream( void )
 
   stream_.state = STREAM_STOPPING;
   return stopStream();
-}
-
-// The user callback function signals that the stream should be stopped or
-// aborted.  A thread of its own does it, because the callbackEvent()
-// function probably should return before the AudioDeviceStop() function is
-// called.  The application may be faster and stop, start, close or destroy
-// the stream itself; then there is nothing left to do.
-void RtApiCore :: stopFromCallback( void )
-{
-  stream_.state = STREAM_STOPPING;
-  const std::shared_ptr<StreamGuard> guard = guard_;
-  const unsigned long stream = guard_->stream;
-  try {
-    std::thread( [guard, stream] {
-      std::lock_guard<std::recursive_mutex> lock( guard->mutex );
-      RtApiCore *object = static_cast<RtApiCore *>( guard->api );
-      if ( object && guard->stream == stream && object->stream_.state == STREAM_STOPPING )
-        object->stopStream();
-    } ).detach();
-  }
-  catch ( std::system_error& ) {
-    errorText_ = "RtApiCore::callbackEvent: unable to start the thread that stops the stream!";
-    error( RTAUDIO_THREAD_ERROR );
-  }
 }
 
 static UInt64 validHostTime( const AudioTimeStamp *time )
@@ -5298,6 +5337,7 @@ static bool wasapiDeviceIsLost( HRESULT hr )
 RtApiWasapi::RtApiWasapi()
   : coInitialized_( false ), deviceEnumerator_( NULL )
 {
+  usesWorker_ = true;
   // WASAPI can run either apartment or multi-threaded
   HRESULT hr = CoInitialize( NULL );
   if ( !FAILED( hr ) )
@@ -8404,7 +8444,7 @@ static bool alsaDeviceIsLost( snd_pcm_t *handle, int result )
 
 RtApiAlsa :: RtApiAlsa()
 {
-  // Nothing to do here.
+  usesWorker_ = true;
 }
 
 RtApiAlsa :: ~RtApiAlsa()
@@ -12097,6 +12137,8 @@ void nodeParam( void *data, int seq, uint32_t id, uint32_t index, uint32_t next,
 
 RtApiPipe :: RtApiPipe()
 {
+  usesWorker_ = true;
+
   inputEvents.version = PW_VERSION_STREAM_EVENTS;
   inputEvents.process = processInput;
   inputEvents.state_changed = inputStateChanged;

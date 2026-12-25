@@ -253,8 +253,8 @@ enum RtAudioErrorType {
 
     #RTAUDIO_DEVICE_DISCONNECT is reported once for a stream whose device
     is gone, after the stream was closed.  With CoreAudio, WASAPI, ALSA,
-    PulseAudio and PipeWire, the callback then runs on a thread of its
-    own, never on the audio thread.  It may open another stream, or
+    PulseAudio and PipeWire, the callback then runs on a thread of
+    its own, never on the audio thread.  It may open another stream, or
     destroy the RtAudio object.  If another thread destroys the object at
     that moment, it waits until the callback has returned, so the callback
     must not wait for that thread.
@@ -959,6 +959,7 @@ protected:
   unsigned int currentDeviceId_;
   RtApiStream stream_;
   std::shared_ptr<StreamGuard> guard_; // shared with the threads that can close the stream of a lost device
+  bool usesWorker_ = false;  // the backend needs the worker thread of the guard
 
   /*!
     Protected, api-specific method that attempts to probe all device
@@ -984,8 +985,11 @@ protected:
 
   //! Protected common methods to close the stream of a lost device and report RTAUDIO_DEVICE_DISCONNECT.
   void detachGuard( void );
+  bool startWorker( void );
+  static void runWorker( std::shared_ptr<StreamGuard> guard );
   static void reportLostDevice( std::shared_ptr<StreamGuard> guard, unsigned long stream );
-  static void closeLostStream( std::shared_ptr<StreamGuard> guard, unsigned long stream );
+  static void closeLostStream( StreamGuard &guard, unsigned long stream );
+  void stopFromCallback( void );
 
   //! Protected common method that closes what is open after a failed probeDeviceOpen().
   RtAudioErrorType openFailed( void );
