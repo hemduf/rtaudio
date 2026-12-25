@@ -1,0 +1,148 @@
+/******************************************/
+/*
+  devicelost.cpp
+
+  Opens a device and waits until it is gone. The stream must then be
+  closed, and RTAUDIO_DEVICE_DISCONNECT reported once, on a thread that is
+  not the one of the audio callback. The program plays only silence.
+
+  usage: devicelost <uid> [output|input] [running|stopped|restart|start] [seconds]
+
+  "stopped" does not start the stream. "restart" starts it again after the
+  program has read a line, for the APIs that find the loss only then.
+  "start" does the same with a stream that has never run.
+  Unplug the device when the program prints "ready".
+
+  Returns 0 if everything was as it must be.
+*/
+/******************************************/
+
+#include "RtAudio.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <thread>
+
+struct Events {
+  std::atomic<int> callbacks, lost, others, inside;
+  std::atomic<bool> insideAtReport;
+  std::atomic<std::thread::id> audioThread, reporter;
+  Events() : callbacks( 0 ), lost( 0 ), others( 0 ), inside( 0 ), insideAtReport( false )
+  {
+    audioThread = std::thread::id();
+    reporter = std::thread::id();
+  }
+};
+
+static int silence( void *output, void * /*input*/, unsigned int frames, double /*time*/,
+                    RtAudioStreamStatus /*status*/, void *data )
+{
+  Events *events = static_cast<Events *>( data );
+  events->inside++;
+  events->audioThread = std::this_thread::get_id();
+  if ( output ) memset( output, 0, frames * 2 * sizeof( float ) );
+  events->callbacks++;
+  events->inside--;
+  return 0;
+}
+
+template <typename Condition> static bool waitFor( Condition condition, double seconds )
+{
+  const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>( seconds );
+  while ( !condition() ) {
+    if ( std::chrono::steady_clock::now() > end ) return false;
+    std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+  }
+  return true;
+}
+
+static int failures = 0;
+#define CHECK( condition ) \
+  do { if ( !( condition ) ) { failures++; std::cout << "FAILED, line " << __LINE__ << ": " #condition << std::endl; } } while ( 0 )
+
+int main( int argc, char *argv[] )
+{
+  if ( argc < 2 ) {
+    std::cout << "usage: devicelost <uid> [output|input] [running|stopped|restart|start] [seconds]\n";
+    return 2;
+  }
+  const std::string uid = argv[1];
+  const bool input = argc > 2 && std::string( argv[2] ) == "input";
+  const std::string mode = argc > 3 ? argv[3] : "running";
+  const double seconds = argc > 4 ? atof( argv[4] ) : 30.0;
+
+  Events events;
+  RtAudio audio( RtAudio::UNSPECIFIED, [&events]( RtAudioErrorType type, const std::string &text ) {
+    std::cout << "error callback, type " << type << ": " << text << std::endl;
+    if ( type != RTAUDIO_DEVICE_DISCONNECT ) { events.others++; return; }
+    events.insideAtReport = events.inside > 0;
+    events.reporter = std::this_thread::get_id();
+    events.lost++;
+  } );
+
+  RtAudio::StreamParameters parameters;
+  bool found = false;
+  for ( unsigned int id : audio.getDeviceIds() ) {
+    const RtAudio::DeviceInfo info = audio.getDeviceInfo( id );
+    std::cout << "device " << info.uid << " = " << info.name << std::endl;
+    if ( info.uid != uid || ( input ? info.inputChannels : info.outputChannels ) == 0 ) continue;
+    parameters.deviceId = id;
+    parameters.nChannels = 2;
+    found = true;
+  }
+  if ( !found ) {
+    std::cout << "no device " << uid << std::endl;
+    return 2;
+  }
+  events.others = 0;
+
+  unsigned int frames = 256;
+  CHECK( audio.openStream( input ? NULL : &parameters, input ? &parameters : NULL, RTAUDIO_FLOAT32,
+                           48000, &frames, silence, &events ) == RTAUDIO_NO_ERROR );
+  if ( failures ) return 1;
+  if ( mode != "stopped" && mode != "start" ) {
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return events.callbacks > 10; }, 5 ) );
+    CHECK( audio.isStreamRunning() );
+  }
+  if ( mode == "restart" ) {
+    CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+  }
+  std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) );
+  CHECK( events.lost == 0 );
+
+  std::cout << "ready" << std::endl;
+  if ( mode == "restart" || mode == "start" ) {
+    std::string line;
+    std::getline( std::cin, line );
+    if ( audio.isStreamOpen() ) {
+      const RtAudioErrorType result = audio.startStream();
+      CHECK( result == RTAUDIO_NO_ERROR || result == RTAUDIO_DEVICE_DISCONNECT );
+    }
+  }
+
+  const auto start = std::chrono::steady_clock::now();
+  CHECK( waitFor( [&] { return events.lost > 0; }, seconds ) );
+  std::cout << "reported after "
+            << std::chrono::duration<double>( std::chrono::steady_clock::now() - start ).count() << " s" << std::endl;
+
+  const int callbacks = events.callbacks;
+  CHECK( !audio.isStreamOpen() );
+  CHECK( !audio.isStreamRunning() );
+  CHECK( !events.insideAtReport );
+  CHECK( events.reporter.load() != events.audioThread.load() );
+  std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) );
+  CHECK( events.callbacks == callbacks );
+  CHECK( events.lost == 1 );
+
+  // The object can still be used.
+  audio.getDeviceIds();
+  CHECK( audio.stopStream() == RTAUDIO_WARNING );
+
+  std::cout << ( failures ? "failed" : "passed" ) << std::endl;
+  return failures ? 1 : 0;
+}

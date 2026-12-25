@@ -229,8 +229,13 @@ RTAUDIOAPI const char *rtaudio_api_display_name(rtaudio_api_t api);
 //! RtAudio::getCompiledApiByName().
 RTAUDIOAPI rtaudio_api_t rtaudio_compiled_api_by_name(const char *name);
 
+//! Returns the text of the last error, or NULL if there is none.  The
+//! text is valid until the next call of this function.
 RTAUDIOAPI const char *rtaudio_error(rtaudio_t audio);
 
+//! Returns the type of the last error.  The loss of the open device is
+//! reported here at any time, also a moment after another stream was
+//! opened: rtaudio_is_stream_open() tells if the stream is lost.
 RTAUDIOAPI rtaudio_error_t rtaudio_error_type(rtaudio_t audio);
 
 //! Create an instance of struct rtaudio.
@@ -258,6 +263,15 @@ RTAUDIOAPI unsigned int rtaudio_get_device_id(rtaudio_t audio, int i);
 //! See \ref RtAudio::getDeviceInfo().
 RTAUDIOAPI rtaudio_device_info_t rtaudio_get_device_info(rtaudio_t audio,
                                                          unsigned int id);
+
+//! Copies the identifier that the system gives to a device into \c uid,
+//! a buffer of \c size bytes, as a null-terminated UTF-8 string.
+//! \return the length of the identifier without the terminator, or 0 if
+//! the device or its identifier does not exist.  An identifier is never
+//! cut: if \c size is not greater than the returned length, \c uid is
+//! set to an empty string.  See \ref RtAudio::DeviceInfo.
+RTAUDIOAPI unsigned int rtaudio_get_device_uid(rtaudio_t audio, unsigned int id,
+                                               char *uid, unsigned int size);
 
 //! Returns the device id of the default output device.  See \ref
 //! RtAudio::getDefaultOutputDevice().
@@ -309,6 +323,28 @@ RTAUDIOAPI void rtaudio_set_stream_time(rtaudio_t audio, double time);
 //! Returns the internal stream latency in sample frames.  See \ref
 //! RtAudio::getStreamLatency().
 RTAUDIOAPI long rtaudio_get_stream_latency(rtaudio_t audio);
+
+//! Returns the output part of the stream latency.  See \ref
+//! RtAudio::getStreamOutputLatency().
+RTAUDIOAPI long rtaudio_get_stream_output_latency(rtaudio_t audio);
+
+//! Returns the input part of the stream latency.  See \ref
+//! RtAudio::getStreamInputLatency().
+RTAUDIOAPI long rtaudio_get_stream_input_latency(rtaudio_t audio);
+
+//! The times of the buffers of one callback, in nanoseconds.  See \ref
+//! RtAudio::StreamTimestamps.
+typedef struct rtaudio_stream_timestamps {
+  int has_output_time;            //!< 1 if output_time is valid.
+  unsigned long long output_time; //!< See \ref RtAudio::StreamTimestamps::outputTime.
+  int has_input_time;             //!< 1 if input_time is valid.
+  unsigned long long input_time;  //!< See \ref RtAudio::StreamTimestamps::inputTime.
+} rtaudio_stream_timestamps_t;
+
+//! Returns the times of the buffers of the current callback.  To be
+//! called from within the callback function.  See \ref
+//! RtAudio::getStreamTimestamps().
+RTAUDIOAPI rtaudio_stream_timestamps_t rtaudio_get_stream_timestamps(rtaudio_t audio);
 
 //! Returns actual sample rate in use by the stream.  See \ref
 //! RtAudio::getStreamSampleRate().

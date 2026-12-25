@@ -49,7 +49,13 @@
 #include <climits>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <locale>
+#include <mutex>
+#include <system_error>
+#include <thread>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -122,6 +128,67 @@ std::string convertCharPointerToStdString(const wchar_t* text)
 
 // *************************************************** //
 //
+// Loss of the open device.
+//
+// *************************************************** //
+
+// The system tells about a lost device on a thread of its own, at any
+// moment, also while the application opens, stops, closes or destroys the
+// stream. Everything that can still run then holds this guard, and never
+// a bare pointer to the RtApi object.
+struct RtApi::StreamGuard {
+  std::recursive_mutex mutex;       // held while the stream is opened, started, stopped or closed
+  std::condition_variable_any idle; // signaled when no report is running any more
+  RtApi *api;                       // null as soon as the object is being destroyed
+  unsigned long stream;             // number of the open stream, so that a late notice about an earlier one has no effect
+  bool reporting;                   // the error callback is running for a lost device ...
+  std::thread::id reporter;         // ... on this thread
+  std::atomic<std::thread::id> callbackThread[2]; // threads that are in the audio callback now
+
+  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), reporting( false )
+  {
+    callbackThread[0] = std::thread::id();
+    callbackThread[1] = std::thread::id();
+  }
+
+  bool inCallback() const
+  {
+    const std::thread::id self = std::this_thread::get_id();
+    return callbackThread[0] == self || callbackThread[1] == self;
+  }
+};
+
+// Held by the functions that control the stream. The audio callback may
+// call some of them, and does not take the lock: closeStream() holds it
+// while it waits for the callback to return.
+class RtApi::StreamLock {
+public:
+  explicit StreamLock( const std::shared_ptr<StreamGuard> &guard )
+    : guard_( guard ), locked_( !guard->inCallback() ) { if ( locked_ ) guard_->mutex.lock(); }
+  ~StreamLock() { if ( locked_ ) guard_->mutex.unlock(); }
+
+private:
+  StreamLock( const StreamLock & );
+  StreamLock &operator=( const StreamLock & );
+  std::shared_ptr<StreamGuard> guard_;
+  bool locked_;
+};
+
+// Marks the calling thread as being in the audio callback.
+class RtApi::CallbackScope {
+public:
+  explicit CallbackScope( StreamGuard &guard, int slot = 0 )
+    : thread_( guard.callbackThread[slot] ) { thread_ = std::this_thread::get_id(); }
+  ~CallbackScope() { thread_ = std::thread::id(); }
+
+private:
+  CallbackScope( const CallbackScope & );
+  CallbackScope &operator=( const CallbackScope & );
+  std::atomic<std::thread::id> &thread_;
+};
+
+// *************************************************** //
+//
 // RtApi subclass prototypes.
 //
 // *************************************************** //
@@ -129,6 +196,7 @@ std::string convertCharPointerToStdString(const wchar_t* text)
 #if defined(__MACOSX_CORE__)
 
 #include <CoreAudio/AudioHardware.h>
+#include <CoreAudio/HostTime.h>
 
 class RtApiCore: public RtApi
 {
@@ -143,6 +211,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
   // This function is intended for internal use only.  It must be
   // public because it is called by an internal callback handler,
@@ -150,7 +219,9 @@ public:
   // will most likely produce highly undesirable results!
   bool callbackEvent( AudioDeviceID deviceId,
                       const AudioBufferList *inBufferList,
-                      const AudioBufferList *outBufferList );
+                      const AudioTimeStamp *inputTime,
+                      const AudioBufferList *outBufferList,
+                      const AudioTimeStamp *outputTime );
 
  private:
   void probeDevices( void ) override;
@@ -159,6 +230,10 @@ public:
                         unsigned int firstChannel, unsigned int sampleRate,
                         RtAudioFormat format, unsigned int *bufferSize,
                         RtAudio::StreamOptions *options ) override;
+  void updateLatency( StreamMode mode );
+  OSStatus addCallbacks( AudioDeviceID id, StreamMode mode );
+  bool streamIsLost( void );
+  void stopFromCallback( void );
   static const char* getErrorCode( OSStatus code );
   std::vector< AudioDeviceID > deviceIds_;
 };
@@ -305,6 +380,7 @@ private:
   static DWORD WINAPI stopWasapiThread( void* wasapiPtr );
   static DWORD WINAPI abortWasapiThread( void* wasapiPtr );
   void wasapiThread();
+  void joinStreamThread( void );
 };
 
 #endif
@@ -333,6 +409,7 @@ public:
   std::vector<std::pair<std::string, unsigned int>> deviceIdPairs_;
   
   void probeDevices( void ) override;
+  RtAudioErrorType streamFailed( int result );
   bool probeDeviceInfo( RtAudio::DeviceInfo &info, std::string name );
   bool probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels, 
                         unsigned int firstChannel, unsigned int sampleRate,
@@ -369,6 +446,13 @@ public:
 
  private:
   std::vector< PaDeviceInfo > paDeviceList_;
+
+  // Watches the device of the open stream.
+  struct DeviceWatch;
+  DeviceWatch *watch_ = nullptr;
+  void watchDevice( StreamMode mode, const char *name );
+  void stopWatching( void );
+  RtAudioErrorType streamFailed( int paError );
 
   void probeDevices( void ) override;
   bool probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels,
@@ -448,6 +532,8 @@ private:
   static void processInput( void *data );
   static void processOutput( void *data );
 
+  RtAudioErrorType deactivate( bool flush );
+
   void probeDevices( void ) override;
   bool probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels, 
                         unsigned int firstChannel, unsigned int sampleRate,
@@ -490,6 +576,27 @@ private:
   pw_link *link = nullptr;
 
   void *inputBuffer = nullptr;
+
+  // tell when the device or the server goes away.
+  static void globalFound( void *data, uint32_t id, uint32_t permissions,
+                           const char *type, uint32_t version, const spa_dict *props );
+  static void registryDone( void *data, uint32_t id, int seq );
+  static void globalRemoved( void *data, uint32_t id );
+  static void coreError( void *data, uint32_t id, int seq, int result, const char *message );
+
+  pw_registry *registry = nullptr;
+
+  spa_hook registryListener = {};
+  spa_hook coreListener = {};
+
+  pw_registry_events registryEvents = { 0 };
+  pw_core_events coreEvents = { 0 };
+
+  // the devices of the stream that the registry has listed, and the number of
+  // the request whose answer comes after the whole list.
+  bool found[2] = { false, false };
+  std::string openedUid[2];
+  int registrySync = 0;
 
 };
 
@@ -756,6 +863,7 @@ RtAudioErrorType RtAudio :: openStream( RtAudio::StreamParameters *outputParamet
 // *************************************************** //
 
 RtApi :: RtApi()
+  : guard_( new StreamGuard( this ) )
 {
   clearStreamInfo();
   MUTEX_INITIALIZE( &stream_.mutex );
@@ -769,6 +877,83 @@ RtApi :: ~RtApi()
   MUTEX_DESTROY( &stream_.mutex );
 }
 
+// The thread that reports a lost device takes the callback under the lock.
+void RtApi :: setErrorCallback( RtAudioErrorCallback errorCallback )
+{
+  StreamLock lock( guard_ );
+  errorCallback_ = errorCallback;
+}
+
+// Called first in the destructor of a backend that reports lost devices.
+void RtApi :: detachGuard( void )
+{
+  std::unique_lock<std::recursive_mutex> lock( guard_->mutex );
+  guard_->api = 0;
+  // The error callback of the application may use things that it frees
+  // after this object. It may also be the one that destroys the object.
+  while ( guard_->reporting && guard_->reporter != std::this_thread::get_id() )
+    guard_->idle.wait( lock );
+}
+
+// Closes the stream of a lost device and reports it, once. Runs on a
+// thread that is neither the audio thread nor one of the application.
+void RtApi :: closeLostStream( std::shared_ptr<StreamGuard> guard, unsigned long stream )
+{
+#if defined(__WINDOWS_WASAPI__)
+  // For the interfaces that closeStream() releases, and for an error
+  // callback that opens another stream.
+  struct ComScope {
+    HRESULT result;
+    ComScope() : result( CoInitializeEx( NULL, COINIT_MULTITHREADED ) ) {}
+    ~ComScope() { if ( SUCCEEDED( result ) ) CoUninitialize(); }
+  } com;
+#endif
+
+#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
+  // The audio thread starts this one, and passes on its realtime priority.
+  struct sched_param normal = {};
+  pthread_setschedparam( pthread_self(), SCHED_OTHER, &normal );
+#endif
+
+  std::unique_lock<std::recursive_mutex> lock( guard->mutex );
+  while ( guard->reporting ) guard->idle.wait( lock );
+
+  RtApi *api = guard->api;
+  if ( api == 0 || guard->stream != stream || api->stream_.state == STREAM_CLOSED )
+    return; // the application was faster
+
+  api->stream_.callbackInfo.deviceDisconnected = true;
+  api->closeStream();
+
+  // Report without the lock and without touching the object again: the
+  // callback may open another stream or destroy the object.
+  const std::string text = "RtAudio: the stream device was disconnected (and closed)!";
+  RtAudioErrorCallback callback = api->errorCallback_;
+  guard->reporting = true;
+  guard->reporter = std::this_thread::get_id();
+  lock.unlock();
+
+  if ( callback ) callback( RTAUDIO_DEVICE_DISCONNECT, text );
+  else std::cerr << '\n' << text << "\n\n";
+
+  lock.lock();
+  guard->reporting = false;
+  guard->idle.notify_all();
+}
+
+// For the thread that finds that the device is gone: the audio thread of
+// a backend, or a listener of the system. It cannot close the stream
+// itself, because closeStream() waits for it.
+void RtApi :: reportLostDevice( std::shared_ptr<StreamGuard> guard, unsigned long stream )
+{
+  try {
+    std::thread( closeLostStream, guard, stream ).detach();
+  }
+  catch ( std::system_error& ) {
+    std::cerr << "\nRtApi::reportLostDevice: the stream device was disconnected, and no thread could be started to close the stream!\n\n";
+  }
+}
+
 RtAudioErrorType RtApi :: openStream( RtAudio::StreamParameters *oParams,
                                       RtAudio::StreamParameters *iParams,
                                       RtAudioFormat format, unsigned int sampleRate,
@@ -776,6 +961,7 @@ RtAudioErrorType RtApi :: openStream( RtAudio::StreamParameters *oParams,
                                       RtAudioCallback callback, void *userData,
                                       RtAudio::StreamOptions *options )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_CLOSED ) {
     errorText_ = "RtApi::openStream: a stream is already open!";
     return error( RTAUDIO_INVALID_USE );
@@ -783,6 +969,7 @@ RtAudioErrorType RtApi :: openStream( RtAudio::StreamParameters *oParams,
 
   // Clear stream information potentially left from a previously open stream.
   clearStreamInfo();
+  guard_->stream++;
 
   if ( oParams && oParams->nChannels < 1 ) {
     errorText_ = "RtApi::openStream: a non-NULL output StreamParameters structure cannot have an nChannels value less than one.";
@@ -839,7 +1026,7 @@ RtAudioErrorType RtApi :: openStream( RtAudio::StreamParameters *oParams,
     result = probeDeviceOpen( oParams->deviceId, OUTPUT, oChannels, oParams->firstChannel,
                               sampleRate, format, bufferFrames, options );
     if ( result == false )
-      return error( RTAUDIO_SYSTEM_ERROR );
+      return openFailed();
   }
 
   if ( iChannels > 0 ) {
@@ -847,7 +1034,7 @@ RtAudioErrorType RtApi :: openStream( RtAudio::StreamParameters *oParams,
     result = probeDeviceOpen( iParams->deviceId, INPUT, iChannels, iParams->firstChannel,
                               sampleRate, format, bufferFrames, options );
     if ( result == false )
-      return error( RTAUDIO_SYSTEM_ERROR );
+      return openFailed();
   }
 
   stream_.callbackInfo.callback = callback;
@@ -856,6 +1043,18 @@ RtAudioErrorType RtApi :: openStream( RtAudio::StreamParameters *oParams,
   if ( options ) options->numberOfBuffers = stream_.nBuffers;
   stream_.state = STREAM_STOPPED;
   return RTAUDIO_NO_ERROR;
+}
+
+// The first direction of a duplex stream can be open already when the
+// second one fails, for example because its device was just unplugged.
+RtAudioErrorType RtApi :: openFailed( void )
+{
+  if ( stream_.state != STREAM_CLOSED ) {
+    const std::string text = errorText_;
+    closeStream();
+    errorText_ = text;
+  }
+  return error( RTAUDIO_SYSTEM_ERROR );
 }
 
 void RtApi :: probeDevices( void )
@@ -1058,6 +1257,8 @@ unsigned int RtApi :: getStreamSampleRate( void )
 #if defined(__MACOSX_CORE__)
 
 #include <unistd.h>
+#include <Block.h>
+#include <dispatch/dispatch.h>
 
 // The OS X CoreAudio API is designed to use a separate callback
 // procedure for each of its audio devices.  A single RtAudio duplex
@@ -1073,26 +1274,57 @@ unsigned int RtApi :: getStreamSampleRate( void )
 // quite a bit of extra code and most likely, a user program wouldn't
 // be prepared for the result anyway.  However, we do provide a flag
 // to the client callback function to inform of an over/underrun.
+//
+// The one exception is a device that is gone: the stream is then closed
+// and RTAUDIO_DEVICE_DISCONNECT is reported.
+
+// What the callback and the listeners share with the stream. They hold a
+// reference, because the HAL can call them once more after they were
+// removed: for a device that is gone, AudioDeviceStop() fails and does
+// not wait for a callback that is running.
+struct CoreShared {
+  std::atomic<bool> xrun[2];   // set by the overload listener, read and cleared by callbackEvent()
+  std::atomic<bool> closing;   // from now on the callback does not touch the stream
+  std::atomic<int> active;     // callbacks that are running
+  std::mutex mutex;            // guards the two flags below
+  std::condition_variable condition;
+  bool drained;                // the callback has played out the buffers for stopStream()
+  bool lost;                   // the device is gone: no callback will drain anything
+
+  CoreShared() : closing( false ), active( 0 ), drained( false ), lost( false ) { xrun[0] = false; xrun[1] = false; }
+
+  void signal( bool &flag )
+  {
+    std::lock_guard<std::mutex> lock( mutex );
+    flag = true;
+    condition.notify_all();
+  }
+};
 
 // A structure to hold various information related to the CoreAudio API
 // implementation.
 struct CoreHandle {
   AudioDeviceID id[2];    // device ids
-#if defined( MAC_OS_X_VERSION_10_5 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_5 )
   AudioDeviceIOProcID procId[2];
-#endif
   UInt32 iStream[2];      // device stream index (or first if using multiple)
   UInt32 nStreams[2];     // number of streams to use
-  bool xrun[2];
   char *deviceBuffer;
-  pthread_cond_t condition;
-  int drainCounter;       // Tracks callback counts when draining
-  bool internalDrain;     // Indicates if stop is initiated from callback or not.
-  bool xrunListenerAdded[2];
-  bool disconnectListenerAdded[2];
+  std::atomic<int> drainCounter;   // Tracks callback counts when draining
+  std::atomic<bool> internalDrain; // Indicates if stop is initiated from callback or not.
+  std::atomic<bool> drainHandled;  // The end of the drain was signaled, by one of the callbacks
+  std::atomic<UInt64> hostTime[2]; // of the buffers of the current callback, 0 if the system gives none
+  std::shared_ptr<CoreShared> shared;
+  dispatch_queue_t queue; // runs the listeners, one at a time
+  AudioObjectPropertyListenerBlock xrunListener[2];
+  AudioObjectPropertyListenerBlock disconnectListener[2];
 
   CoreHandle()
-    :deviceBuffer(0), drainCounter(0), internalDrain(false) { nStreams[0] = 1; nStreams[1] = 1; id[0] = 0; id[1] = 0; procId[0] = 0; procId[1] = 0; xrun[0] = false; xrun[1] = false; xrunListenerAdded[0] = false; xrunListenerAdded[1] = false; disconnectListenerAdded[0] = false; disconnectListenerAdded[1] = false; }
+    :deviceBuffer(0), drainCounter(0), internalDrain(false), drainHandled(false), shared(new CoreShared), queue(0)
+  {
+    for ( int i=0; i<2; i++ ) {
+      id[i] = 0; procId[i] = 0; hostTime[i] = 0; iStream[i] = 0; nStreams[i] = 1; xrunListener[i] = 0; disconnectListener[i] = 0;
+    }
+  }
 };
 
 #if defined( MAC_OS_VERSION_12_0 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_12_0 )
@@ -1125,6 +1357,7 @@ RtApiCore :: ~RtApiCore()
   // The subclass destructor gets called before the base class
   // destructor, so close an existing stream before deallocating
   // apiDeviceId memory.
+  detachGuard();
   if ( stream_.state != STREAM_CLOSED ) closeStream();
 }
 
@@ -1196,23 +1429,15 @@ unsigned int RtApiCore :: getDefaultInputDevice( void )
   return 0;
 }
 
-// If a device used in an open stream is disconnected, close the stream.
-static OSStatus streamDisconnectListener( AudioObjectID /*id*/,
-                                          UInt32 nAddresses,
-                                          const AudioObjectPropertyAddress properties[],
-                                          void* infoPointer )
+// Returns true if the device does not exist any more. An error counts as
+// gone: the HAL gives one for the ID of a device that was removed.
+static bool deviceIsGone( AudioDeviceID id )
 {
-  for ( UInt32 i=0; i<nAddresses; i++ ) {
-    if ( properties[i].mSelector == kAudioDevicePropertyDeviceIsAlive ) {
-      CallbackInfo *info = (CallbackInfo *) infoPointer;
-      RtApiCore *object = (RtApiCore *) info->object;
-      info->deviceDisconnected = true;
-      object->closeStream();
-      return kAudioHardwareUnspecifiedError;
-    }
-  }
-  
-  return kAudioHardwareNoError;
+  UInt32 alive = 0;
+  UInt32 dataSize = sizeof( alive );
+  AudioObjectPropertyAddress property = { kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, KAUDIOOBJECTPROPERTYELEMENT };
+  OSStatus result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &alive );
+  return result != noErr || alive == 0;
 }
 
 void RtApiCore :: probeDevices( void )
@@ -1357,6 +1582,19 @@ bool RtApiCore :: probeDeviceInfo( AudioDeviceID id, RtAudio::DeviceInfo& info )
   info.name.append( (const char *)name, strlen(name) );
   CFRelease( cfname );
   free(name);
+
+  // Get the persistent identifier.  A device without one is still usable.
+  info.uid.clear();
+  CFStringRef cfuid = NULL;
+  dataSize = sizeof( CFStringRef );
+  property.mSelector = kAudioDevicePropertyDeviceUID;
+  result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &cfuid );
+  if ( result == noErr && cfuid != NULL ) {
+    std::vector<char> uid( CFStringGetMaximumSizeForEncoding( CFStringGetLength( cfuid ), kCFStringEncodingUTF8 ) + 1 );
+    if ( CFStringGetCString( cfuid, uid.data(), uid.size(), kCFStringEncodingUTF8 ) )
+      info.uid = uid.data();
+    CFRelease( cfuid );
+  }
 
   // Get the output stream "configuration".
   AudioBufferList	*bufferList = nil;
@@ -1518,41 +1756,65 @@ bool RtApiCore :: probeDeviceInfo( AudioDeviceID id, RtAudio::DeviceInfo& info )
   return true;
 }
 
-static OSStatus callbackHandler( AudioDeviceID inDevice,
-                                 const AudioTimeStamp* /*inNow*/,
-                                 const AudioBufferList* inInputData,
-                                 const AudioTimeStamp* /*inInputTime*/,
-                                 AudioBufferList* outOutputData,
-                                 const AudioTimeStamp* /*inOutputTime*/,
-                                 void* infoPointer )
+// Installs the callback and the listeners of one device. In case of an
+// error, closeStream() removes what is there.
+OSStatus RtApiCore :: addCallbacks( AudioDeviceID id, StreamMode mode )
 {
-  CallbackInfo *info = (CallbackInfo *) infoPointer;
-  if(info == NULL || info->object == NULL)
-    return kAudioHardwareUnspecifiedError;
+  CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
+  std::shared_ptr<CoreShared> shared = handle->shared;
+  std::shared_ptr<StreamGuard> guard = guard_;
+  const unsigned long stream = guard_->stream;
+  RtApiCore *object = this;
 
-  RtApiCore *object = (RtApiCore *) info->object;
-  if ( object->callbackEvent( inDevice, inInputData, outOutputData ) == false )
-    return kAudioHardwareUnspecifiedError;
-  else
-    return kAudioHardwareNoError;
-}
-
-static OSStatus xrunListener( AudioObjectID /*inDevice*/,
-                              UInt32 nAddresses,
-                              const AudioObjectPropertyAddress properties[],
-                              void* handlePointer )
-{
-  CoreHandle *handle = (CoreHandle *) handlePointer;
-  for ( UInt32 i=0; i<nAddresses; i++ ) {
-    if ( properties[i].mSelector == kAudioDeviceProcessorOverload ) {
-      if ( properties[i].mScope == kAudioDevicePropertyScopeInput )
-        handle->xrun[1] = true;
-      else
-        handle->xrun[0] = true;
-    }
+  // Without a queue, the HAL runs the block on its IO thread, like an
+  // AudioDeviceIOProc.
+  OSStatus result = AudioDeviceCreateIOProcIDWithBlock( &handle->procId[mode], id, NULL,
+    ^( const AudioTimeStamp * /*inNow*/, const AudioBufferList *inInputData, const AudioTimeStamp *inInputTime,
+       AudioBufferList *outOutputData, const AudioTimeStamp *inOutputTime ) {
+      shared->active++;
+      if ( !shared->closing ) {
+        CallbackScope scope( *guard, mode );
+        object->callbackEvent( id, inInputData, inInputTime, outOutputData, inOutputTime );
+      }
+      shared->active--;
+    } );
+  if ( result != noErr ) {
+    handle->procId[mode] = 0;
+    return result;
   }
 
-  return kAudioHardwareNoError;
+  if ( handle->queue == 0 ) handle->queue = dispatch_queue_create( "RtAudio.CoreAudio", DISPATCH_QUEUE_SERIAL );
+
+  // Setup the device property listener for over/underload.
+  AudioObjectPropertyAddress property = { kAudioDeviceProcessorOverload, kAudioObjectPropertyScopeGlobal, KAUDIOOBJECTPROPERTYELEMENT };
+  AudioObjectPropertyListenerBlock listener = Block_copy( ^( UInt32, const AudioObjectPropertyAddress * ) {
+    shared->xrun[mode] = true;
+  } );
+  result = AudioObjectAddPropertyListenerBlock( id, &property, handle->queue, listener );
+  if ( result != noErr ) {
+    Block_release( listener );
+    return result;
+  }
+  handle->xrunListener[mode] = listener;
+
+  // Setup a listener to detect a possible device disconnect.
+  property.mSelector = kAudioDevicePropertyDeviceIsAlive;
+  listener = Block_copy( ^( UInt32, const AudioObjectPropertyAddress * ) {
+    // The HAL waits for this block, and closeStream() waits for the HAL,
+    // so the block must not wait for the guard.
+    if ( !deviceIsGone( id ) ) return;
+    shared->signal( shared->lost ); // wakes stopStream()
+    reportLostDevice( guard, stream );
+  } );
+  result = AudioObjectAddPropertyListenerBlock( id, &property, handle->queue, listener );
+  if ( result != noErr ) {
+    Block_release( listener );
+    return result;
+  }
+  handle->disconnectListener[mode] = listener;
+
+  // There is no notice for a device that was lost before this point.
+  return deviceIsGone( id ) ? (OSStatus) kAudioHardwareBadDeviceError : (OSStatus) noErr;
 }
 
 bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels,
@@ -1877,20 +2139,6 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
   } // done setting virtual/physical formats.
 
-  // Get the stream / device latency.
-  UInt32 latency;
-  dataSize = sizeof( UInt32 );
-  property.mSelector = kAudioDevicePropertyLatency;
-  if ( AudioObjectHasProperty( id, &property ) == true ) {
-    result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &latency );
-    if ( result == kAudioHardwareNoError ) stream_.latency[ mode ] = latency;
-    else {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting device latency for device (" << deviceId << ").";
-      errorText_ = errorStream_.str();
-      error( RTAUDIO_WARNING );
-    }
-  }
-
   // Byte-swapping: According to AudioHardware.h, the stream data will
   // always be presented in native-endian format, so we should never
   // need to byte swap.
@@ -1937,10 +2185,6 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       goto error;
     }
 
-    if ( pthread_cond_init( &handle->condition, NULL ) ) {
-      errorText_ = "RtApiCore::probeDeviceOpen: error initializing pthread condition variable.";
-      goto error;
-    }
     stream_.apiHandle = (void *) handle;
   }
   else
@@ -1948,6 +2192,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   handle->iStream[mode] = firstStream;
   handle->nStreams[mode] = streamCount;
   handle->id[mode] = id;
+  updateLatency( mode );
 
   // Allocate necessary internal buffers.
   unsigned long bufferBytes;
@@ -1998,14 +2243,9 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     // Only one callback procedure and property listener per device.
     stream_.mode = DUPLEX;
   else {
-#if defined( MAC_OS_X_VERSION_10_5 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_5 )
-    result = AudioDeviceCreateIOProcID( id, callbackHandler, (void *) &stream_.callbackInfo, &handle->procId[mode] );
-#else
-    // deprecated in favor of AudioDeviceCreateIOProcID()
-    result = AudioDeviceAddIOProc( id, callbackHandler, (void *) &stream_.callbackInfo );
-#endif
+    result = addCallbacks( id, mode );
     if ( result != noErr ) {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error setting callback for device (" << deviceId << ").";
+      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting callback and listeners for device (" << deviceId << ").";
       errorText_ = errorStream_.str();
       goto error;
     }
@@ -2013,39 +2253,76 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       stream_.mode = DUPLEX;
     else
       stream_.mode = mode;
-
-    // Setup the device property listener for over/underload.
-    property.mSelector = kAudioDeviceProcessorOverload;
-    property.mScope = kAudioObjectPropertyScopeGlobal;
-    result = AudioObjectAddPropertyListener( id, &property, xrunListener, (void *) handle );
-    if ( result != noErr ) {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error setting xrun listener for device (" << deviceId << ").";
-      errorText_ = errorStream_.str();
-      goto error;
-    }
-    handle->xrunListenerAdded[mode] = true;
-
-    // Setup a listener to detect a possible device disconnect.
-    property.mSelector = kAudioDevicePropertyDeviceIsAlive;
-    result = AudioObjectAddPropertyListener( id , &property, streamDisconnectListener, (void *) &stream_.callbackInfo );
-    if ( result != noErr ) {
-      AudioObjectRemovePropertyListener( id, &property, xrunListener, (void *) handle );
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error setting disconnect listener for device (" << deviceId << ").";
-      errorText_ = errorStream_.str();
-      goto error;
-    }
-    handle->disconnectListenerAdded[mode] = true;
   }
 
   return SUCCESS;
 
  error:
-  closeStream(); // this should safely clear out procedures, listeners and memory, even for duplex stream
+  // This should safely clear out procedures, listeners and memory, even
+  // for a duplex stream, and for one that is not completely open.
+  const std::string text = errorText_;
+  stream_.state = STREAM_STOPPED;
+  closeStream();
+  errorText_ = text;
   return FAILURE;
+}
+
+// Reads one UInt32 property. A property that the object does not have
+// counts as 0; an error of the system does not.
+static OSStatus getUInt32Property( AudioObjectID id, AudioObjectPropertySelector selector,
+                                   AudioObjectPropertyScope scope, UInt32 &value )
+{
+  value = 0;
+  AudioObjectPropertyAddress property = { selector, scope, KAUDIOOBJECTPROPERTYELEMENT };
+  if ( !AudioObjectHasProperty( id, &property ) ) return noErr;
+  UInt32 dataSize = sizeof( value );
+  return AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &value );
+}
+
+// The latency of one direction is the sum of four parts: the buffer, the
+// safety offset (how far from the hardware the HAL reads or writes), the
+// device and the stream. If the system fails to give one of them, the
+// latency is 0, which means "not reported", and not a sum with a hole.
+void RtApiCore :: updateLatency( StreamMode mode )
+{
+  CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
+  AudioObjectPropertyScope scope = ( mode == INPUT ) ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput;
+  AudioDeviceID id = handle->id[mode];
+  UInt32 buffer, safetyOffset, device, streamMax = 0;
+
+  OSStatus result = getUInt32Property( id, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, buffer );
+  if ( result == noErr ) result = getUInt32Property( id, kAudioDevicePropertySafetyOffset, scope, safetyOffset );
+  if ( result == noErr ) result = getUInt32Property( id, kAudioDevicePropertyLatency, scope, device );
+
+  // Of the streams that we use, the slowest one counts.
+  std::vector<AudioStreamID> streams;
+  AudioObjectPropertyAddress property = { kAudioDevicePropertyStreams, scope, KAUDIOOBJECTPROPERTYELEMENT };
+  UInt32 dataSize = 0;
+  if ( result == noErr ) result = AudioObjectGetPropertyDataSize( id, &property, 0, NULL, &dataSize );
+  if ( result == noErr && dataSize >= sizeof( AudioStreamID ) ) {
+    streams.resize( dataSize / sizeof( AudioStreamID ) );
+    result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, streams.data() );
+    if ( result == noErr ) streams.resize( dataSize / sizeof( AudioStreamID ) );
+  }
+  for ( UInt32 i=handle->iStream[mode]; result == noErr && i<handle->iStream[mode]+handle->nStreams[mode] && i<streams.size(); i++ ) {
+    UInt32 latency;
+    result = getUInt32Property( streams[i], kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal, latency );
+    if ( latency > streamMax ) streamMax = latency;
+  }
+
+  if ( result == noErr )
+    stream_.latency[mode] = (unsigned long) buffer + safetyOffset + device + streamMax;
+  else {
+    stream_.latency[mode] = 0;
+    errorStream_ << "RtApiCore::updateLatency: system error (" << getErrorCode( result ) << ") getting the latency of device (" << stream_.deviceId[mode] << ").";
+    errorText_ = errorStream_.str();
+    error( RTAUDIO_WARNING );
+  }
 }
 
 void RtApiCore :: closeStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiCore::closeStream(): no open stream to close!";
     error( RTAUDIO_WARNING );
@@ -2053,74 +2330,47 @@ void RtApiCore :: closeStream( void )
   }
 
   CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
-  if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
-    if ( handle ) {
-      AudioObjectPropertyAddress property = { kAudioHardwarePropertyDevices,
+  if ( handle ) {
+    handle->shared->closing = true;
+
+    // A duplex stream on one device has its callback and listeners in the
+    // first place only.
+    for ( int i=0; i<2; i++ ) {
+      AudioObjectPropertyAddress property = { kAudioDeviceProcessorOverload,
                                               kAudioObjectPropertyScopeGlobal,
                                               KAUDIOOBJECTPROPERTYELEMENT };
-      if ( handle->xrunListenerAdded[0] ) {
-        property.mSelector = kAudioDeviceProcessorOverload;
-        if (AudioObjectRemovePropertyListener( handle->id[0], &property, xrunListener, (void *) handle ) != noErr) {
+      // The HAL has already dropped the listeners of a device that is gone.
+      const bool warn = !stream_.callbackInfo.deviceDisconnected;
+      if ( handle->xrunListener[i] ) {
+        if ( AudioObjectRemovePropertyListenerBlock( handle->id[i], &property, handle->queue, handle->xrunListener[i] ) != noErr && warn ) {
           errorText_ = "RtApiCore::closeStream(): error removing xrun property listener!";
           error( RTAUDIO_WARNING );
         }
+        Block_release( handle->xrunListener[i] );
       }
-      if ( handle->disconnectListenerAdded[0] ) {
+      if ( handle->disconnectListener[i] ) {
         property.mSelector = kAudioDevicePropertyDeviceIsAlive;
-        if (AudioObjectRemovePropertyListener( handle->id[0], &property, streamDisconnectListener, (void *) &stream_.callbackInfo ) != noErr) {
+        if ( AudioObjectRemovePropertyListenerBlock( handle->id[i], &property, handle->queue, handle->disconnectListener[i] ) != noErr && warn ) {
           errorText_ = "RtApiCore::closeStream(): error removing disconnect property listener!";
           error( RTAUDIO_WARNING );
         }
+        Block_release( handle->disconnectListener[i] );
       }
-
-#if defined( MAC_OS_X_VERSION_10_5 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_5 )
-      if ( handle->procId[0] ) {
-        if ( stream_.state == STREAM_RUNNING )
-          AudioDeviceStop( handle->id[0], handle->procId[0] );
-        AudioDeviceDestroyIOProcID( handle->id[0], handle->procId[0] );
-      }
-#else // deprecated behaviour
-      if ( stream_.state == STREAM_RUNNING )
-        AudioDeviceStop( handle->id[0], callbackHandler );
-      AudioDeviceRemoveIOProc( handle->id[0], callbackHandler );
-#endif
+      if ( handle->procId[i] && stream_.state != STREAM_STOPPED )
+        AudioDeviceStop( handle->id[i], handle->procId[i] );
     }
-  }
 
-  if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && stream_.deviceId[0] != stream_.deviceId[1] ) ) {
-    if ( handle ) {
-      AudioObjectPropertyAddress property = { kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyScopeGlobal,
-        KAUDIOOBJECTPROPERTYELEMENT };
+    // AudioDeviceStop() waits for a running callback, but not when the
+    // device is gone. The memory below must stay until it has returned.
+    const int own = guard_->inCallback() ? 1 : 0;
+    while ( handle->shared->active > own ) usleep( 500 );
 
-      if ( handle->xrunListenerAdded[1] ) {
-        property.mSelector = kAudioDeviceProcessorOverload;
-        if (AudioObjectRemovePropertyListener( handle->id[1], &property, xrunListener, (void *) handle ) != noErr) {
-          errorText_ = "RtApiCore::closeStream(): error removing xrun property listener!";
-          error( RTAUDIO_WARNING );
-        }
-      }
-
-      if ( handle->disconnectListenerAdded[1] ) {
-        property.mSelector = kAudioDevicePropertyDeviceIsAlive;
-        if (AudioObjectRemovePropertyListener( handle->id[1], &property, streamDisconnectListener, (void *) &stream_.callbackInfo ) != noErr) {
-          errorText_ = "RtApiCore::closeStream(): error removing disconnect property listener!";
-          error( RTAUDIO_WARNING );
-        }
-      }
-
-#if defined( MAC_OS_X_VERSION_10_5 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_5 )
-      if ( handle->procId[1] ) {
-        if ( stream_.state == STREAM_RUNNING )
-          AudioDeviceStop( handle->id[1], handle->procId[1] );
-        AudioDeviceDestroyIOProcID( handle->id[1], handle->procId[1] );
-      }
-#else // deprecated behaviour
-      if ( stream_.state == STREAM_RUNNING )
-        AudioDeviceStop( handle->id[1], callbackHandler );
-      AudioDeviceRemoveIOProc( handle->id[1], callbackHandler );
-#endif
+    for ( int i=0; i<2; i++ ) {
+      if ( handle->procId[i] ) AudioDeviceDestroyIOProcID( handle->id[i], handle->procId[i] );
     }
+    if ( handle->queue ) dispatch_release( handle->queue );
+    delete handle;
+    stream_.apiHandle = 0;
   }
 
   for ( int i=0; i<2; i++ ) {
@@ -2135,25 +2385,15 @@ void RtApiCore :: closeStream( void )
     stream_.deviceBuffer = 0;
   }
 
-  // Destroy pthread condition variable.
-  if ( handle ) {
-    pthread_cond_signal( &handle->condition ); // signal condition variable in case stopStream is blocked
-    pthread_cond_destroy( &handle->condition );
-    delete handle;
-  }
-  stream_.apiHandle = 0;
-
-  CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
-  if ( info->deviceDisconnected ) {
-    errorText_ = "RtApiCore: the stream device was disconnected (and closed)!";
-    error( RTAUDIO_DEVICE_DISCONNECT );
-  }
-  
   clearStreamInfo();
 }
 
 RtAudioErrorType RtApiCore :: startStream( void )
 {
+  StreamLock lock( guard_ );
+  // The callback asked for a stop, and the thread for it did not run yet.
+  if ( stream_.state == STREAM_STOPPING ) stopStream();
+
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
       errorText_ = "RtApiCore::startStream(): the stream is already running!";
@@ -2168,15 +2408,28 @@ RtAudioErrorType RtApiCore :: startStream( void )
   #endif
   */
 
-  OSStatus result = noErr;
   CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
-  if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
+  if ( streamIsLost() ) return RTAUDIO_DEVICE_DISCONNECT;
 
-#if defined( MAC_OS_X_VERSION_10_5 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_5 )
+  // The latency can change while the stream is stopped, for example with
+  // the data source of the device.
+  if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) updateLatency( OUTPUT );
+  if ( stream_.mode == INPUT || stream_.mode == DUPLEX ) updateLatency( INPUT );
+
+  // Reset the drain state before the callback can run.
+  handle->drainCounter = 0;
+  handle->internalDrain = false;
+  handle->drainHandled = false;
+  handle->hostTime[0] = 0; // no times from before the stop
+  handle->hostTime[1] = 0;
+  {
+    std::lock_guard<std::mutex> drainLock( handle->shared->mutex );
+    handle->shared->drained = false;
+  }
+
+  OSStatus result = noErr;
+  if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
     result = AudioDeviceStart( handle->id[0], handle->procId[0] );
-#else // deprecated behaviour
-    result = AudioDeviceStart( handle->id[0], callbackHandler );
-#endif
     if ( result != noErr ) {
       errorStream_ << "RtApiCore::startStream: system error (" << getErrorCode( result ) << ") starting callback procedure on device (" << stream_.deviceId[0] << ").";
       errorText_ = errorStream_.str();
@@ -2192,29 +2445,38 @@ RtAudioErrorType RtApiCore :: startStream( void )
     bufferBytes = stream_.nUserChannels[1] * stream_.bufferSize * formatBytes( stream_.userFormat );
     memset( stream_.userBuffer[1], 0, bufferBytes * sizeof(char) );
 
-#if defined( MAC_OS_X_VERSION_10_5 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_5 )
     result = AudioDeviceStart( handle->id[1], handle->procId[1] );
-#else // deprecated behaviour
-    result = AudioDeviceStart( handle->id[1], callbackHandler );
-#endif
     if ( result != noErr ) {
+      if ( stream_.mode == DUPLEX ) AudioDeviceStop( handle->id[0], handle->procId[0] );
       errorStream_ << "RtApiCore::startStream: system error starting input callback procedure on device (" << stream_.deviceId[1] << ").";
       errorText_ = errorStream_.str();
       goto unlock;
     }
   }
 
-  handle->drainCounter = 0;
-  handle->internalDrain = false;
   stream_.state = STREAM_RUNNING;
 
  unlock:
   if ( result == noErr ) return RTAUDIO_NO_ERROR;
+  if ( streamIsLost() ) return RTAUDIO_DEVICE_DISCONNECT;
   return error( RTAUDIO_SYSTEM_ERROR );
+}
+
+// Returns true if a device of the open stream is gone. The listener closes
+// the stream and reports it, so the caller only returns the error.
+bool RtApiCore :: streamIsLost( void )
+{
+  CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
+  if ( !( handle->procId[0] && deviceIsGone( handle->id[0] ) ) &&
+       !( handle->procId[1] && deviceIsGone( handle->id[1] ) ) ) return false;
+  errorStream_.str("");
+  errorText_ = "RtApiCore: the stream device was disconnected!";
+  return true;
 }
 
 RtAudioErrorType RtApiCore :: stopStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiCore::stopStream(): the stream is already stopped!";
@@ -2227,16 +2489,19 @@ RtAudioErrorType RtApiCore :: stopStream( void )
   CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
 
-    if ( handle->drainCounter == 0 ) {
-      handle->drainCounter = 2;
-      pthread_cond_wait( &handle->condition, &stream_.mutex ); // block until signaled
+    // Wait until the callback has drained the output. The wait ends when
+    // the device is gone, and it is bounded in case the callback is not
+    // called any more for another reason.
+    int expected = 0;
+    if ( handle->drainCounter.compare_exchange_strong( expected, 2 ) && !guard_->inCallback() ) {
+      CoreShared &shared = *handle->shared;
+      const double seconds = 1.0 + 20.0 * stream_.bufferSize / ( stream_.sampleRate ? stream_.sampleRate : 1 );
+      std::unique_lock<std::mutex> drainLock( shared.mutex );
+      shared.condition.wait_for( drainLock, std::chrono::duration<double>( seconds ),
+                                 [&shared] { return shared.drained || shared.lost; } );
     }
 
-#if defined( MAC_OS_X_VERSION_10_5 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_5 )
     result = AudioDeviceStop( handle->id[0], handle->procId[0] );
-#else // deprecated behaviour
-    result = AudioDeviceStop( handle->id[0], callbackHandler );
-#endif
     if ( result != noErr ) {
       errorStream_ << "RtApiCore::stopStream: system error (" << getErrorCode( result ) << ") stopping callback procedure on device (" << stream_.deviceId[0] << ").";
       errorText_ = errorStream_.str();
@@ -2245,11 +2510,7 @@ RtAudioErrorType RtApiCore :: stopStream( void )
   }
 
   if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && stream_.deviceId[0] != stream_.deviceId[1] ) ) {
-#if defined( MAC_OS_X_VERSION_10_5 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_5 )
     result = AudioDeviceStop( handle->id[1], handle->procId[1] );
-#else  // deprecated behaviour
-    result = AudioDeviceStop( handle->id[1], callbackHandler );
-#endif
     if ( result != noErr ) {
       errorStream_ << "RtApiCore::stopStream: system error (" << getErrorCode( result ) << ") stopping input callback procedure on device (" << stream_.deviceId[1] << ").";
       errorText_ = errorStream_.str();
@@ -2261,11 +2522,13 @@ RtAudioErrorType RtApiCore :: stopStream( void )
 
  unlock:
   if ( result == noErr ) return RTAUDIO_NO_ERROR;
+  if ( streamIsLost() ) return RTAUDIO_DEVICE_DISCONNECT;
   return error( RTAUDIO_SYSTEM_ERROR );
 }
 
 RtAudioErrorType RtApiCore :: abortStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiCore::abortStream(): the stream is already stopped!";
@@ -2274,30 +2537,66 @@ RtAudioErrorType RtApiCore :: abortStream( void )
     return error( RTAUDIO_WARNING );
   }
 
+  // Skip the drain, unless a drain or stop is already in progress.
   CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
-  handle->drainCounter = 2;
+  int expected = 0;
+  handle->drainCounter.compare_exchange_strong( expected, 2 );
 
   stream_.state = STREAM_STOPPING;
   return stopStream();
 }
 
-// This function will be called by a spawned thread when the user
-// callback function signals that the stream should be stopped or
-// aborted.  It is better to handle it this way because the
-// callbackEvent() function probably should return before the
-// AudioDeviceStop() function is called.
-static void *coreStopStream( void *ptr )
+// The user callback function signals that the stream should be stopped or
+// aborted.  A thread of its own does it, because the callbackEvent()
+// function probably should return before the AudioDeviceStop() function is
+// called.  The application may be faster and stop, start, close or destroy
+// the stream itself; then there is nothing left to do.
+void RtApiCore :: stopFromCallback( void )
 {
-  CallbackInfo *info = (CallbackInfo *) ptr;
-  RtApiCore *object = (RtApiCore *) info->object;
+  stream_.state = STREAM_STOPPING;
+  const std::shared_ptr<StreamGuard> guard = guard_;
+  const unsigned long stream = guard_->stream;
+  try {
+    std::thread( [guard, stream] {
+      std::lock_guard<std::recursive_mutex> lock( guard->mutex );
+      RtApiCore *object = static_cast<RtApiCore *>( guard->api );
+      if ( object && guard->stream == stream && object->stream_.state == STREAM_STOPPING )
+        object->stopStream();
+    } ).detach();
+  }
+  catch ( std::system_error& ) {
+    errorText_ = "RtApiCore::callbackEvent: unable to start the thread that stops the stream!";
+    error( RTAUDIO_THREAD_ERROR );
+  }
+}
 
-  object->stopStream();
-  pthread_exit( NULL );
+static UInt64 validHostTime( const AudioTimeStamp *time )
+{
+  return time && ( time->mFlags & kAudioTimeStampHostTimeValid ) ? time->mHostTime : 0;
+}
+
+RtAudio::StreamTimestamps RtApiCore :: getStreamTimestamps( void ) const
+{
+  RtAudio::StreamTimestamps times;
+  if ( !guard_->inCallback() ) return times;
+
+  const CoreHandle *handle = (const CoreHandle *) stream_.apiHandle;
+  if ( UInt64 time = handle->hostTime[0] ) {
+    times.hasOutputTime = true;
+    times.outputTime = AudioConvertHostTimeToNanos( time );
+  }
+  if ( UInt64 time = handle->hostTime[1] ) {
+    times.hasInputTime = true;
+    times.inputTime = AudioConvertHostTimeToNanos( time );
+  }
+  return times;
 }
 
 bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
                                  const AudioBufferList *inBufferList,
-                                 const AudioBufferList *outBufferList )
+                                 const AudioTimeStamp *inputTime,
+                                 const AudioBufferList *outBufferList,
+                                 const AudioTimeStamp *outputTime )
 {
   if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) return SUCCESS;
   if ( stream_.state == STREAM_CLOSED ) {
@@ -2311,18 +2610,21 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
 
   // Check if we were draining the stream and signal is finished.
   if ( handle->drainCounter > 3 ) {
-    ThreadHandle threadId;
-
-    stream_.state = STREAM_STOPPING;
-    if ( handle->internalDrain == true )
-      pthread_create( &threadId, NULL, coreStopStream, info );
-    else // external call to stopStream()
-      pthread_cond_signal( &handle->condition );
+    if ( handle->drainHandled.exchange( true ) ) return SUCCESS; // once for each stop
+    if ( handle->internalDrain ) stopFromCallback();
+    else handle->shared->signal( handle->shared->drained ); // external call to stopStream()
     return SUCCESS;
   }
 
   AudioDeviceID outputDevice = handle->id[0];
   AudioDeviceID inputDevice = handle->id[1];
+
+  // With two different devices, the input time stays with the input until
+  // the callback of the output device passes both on.
+  if ( stream_.mode == OUTPUT || ( stream_.mode == DUPLEX && deviceId == outputDevice ) )
+    handle->hostTime[0] = validHostTime( outputTime );
+  if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == inputDevice ) )
+    handle->hostTime[1] = validHostTime( inputTime );
 
   // Read the input before invoking the user callback, so that the
   // callback receives the input of the current cycle, not the input
@@ -2425,24 +2727,28 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     RtAudioCallback callback = info->callback;
     double streamTime = getStreamTime();
     RtAudioStreamStatus status = 0;
-    if ( stream_.mode != INPUT && handle->xrun[0] == true ) {
-      status |= RTAUDIO_OUTPUT_UNDERFLOW;
-      handle->xrun[0] = false;
-    }
-    if ( stream_.mode != OUTPUT && handle->xrun[1] == true ) {
-      status |= RTAUDIO_INPUT_OVERFLOW;
-      handle->xrun[1] = false;
-    }
+    // Read and clear in one step, so that a notice in between is not lost.
+    // A duplex stream on one device has one listener for both directions.
+    const bool outputXrun = handle->shared->xrun[0].exchange( false );
+    const bool inputXrun = handle->shared->xrun[1].exchange( false ) || ( outputXrun && inputDevice == outputDevice );
+    if ( stream_.mode != INPUT && outputXrun ) status |= RTAUDIO_OUTPUT_UNDERFLOW;
+    if ( stream_.mode != OUTPUT && inputXrun ) status |= RTAUDIO_INPUT_OVERFLOW;
 
     int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                   stream_.bufferSize, streamTime, status, info->userData );
     if ( cbReturnValue == 2 ) {
-      abortStream();
+      // If an external stopStream() started a drain meanwhile, it is
+      // waiting; we are aborting, so wake it now.
+      if ( handle->drainCounter.exchange( 2 ) != 0 )
+        handle->shared->signal( handle->shared->drained );
+      stopFromCallback();
       return SUCCESS;
     }
     else if ( cbReturnValue == 1 ) {
-      handle->drainCounter = 1;
-      handle->internalDrain = true;
+      // An external stopStream() may already have started a drain; keep it.
+      int expected = 0;
+      if ( handle->drainCounter.compare_exchange_strong( expected, 1 ) )
+        handle->internalDrain = true;
     }
   }
 
@@ -2649,7 +2955,7 @@ struct JackHandle {
   jack_client_t *client;
   jack_port_t **ports[2];
   std::string deviceName[2];
-  bool xrun[2];
+  std::atomic<bool> xrun[2]; // set by the JACK xrun callback, read and cleared by callbackEvent()
   pthread_cond_t condition;
   std::atomic<int> drainCounter; // Tracks callback counts when draining; shared with the JACK process thread
   std::atomic<bool> internalDrain; // Indicates if stop is initiated from callback or not.
@@ -2740,6 +3046,7 @@ void RtApiJack :: probeDevices( void )
     if ( m == deviceList_.size() ) { // new device
       RtAudio::DeviceInfo info;
       info.name = portNames[n];
+      info.uid = portNames[n];
       if ( probeDeviceInfo( info, client ) == false ) continue; // ignore if probe fails
       info.ID = currentDeviceId_++;  // arbitrary internal device ID
       deviceList_.push_back( info );
@@ -4978,6 +5285,16 @@ struct WasapiHandle
 
 //-----------------------------------------------------------------------------
 
+// True if the device was unplugged, disabled or reconfigured, or if the
+// audio service is gone.  The stream cannot go on after any of these.
+static bool wasapiDeviceIsLost( HRESULT hr )
+{
+  const HRESULT resourcesInvalidated = (HRESULT) 0x88890026L; // AUDCLNT_E_RESOURCES_INVALIDATED, not in all headers
+  return hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING || hr == resourcesInvalidated;
+}
+
+//-----------------------------------------------------------------------------
+
 RtApiWasapi::RtApiWasapi()
   : coInitialized_( false ), deviceEnumerator_( NULL )
 {
@@ -4996,6 +5313,7 @@ RtApiWasapi::RtApiWasapi()
 
 RtApiWasapi::~RtApiWasapi()
 {
+  detachGuard();
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_CLOSED )
   {
@@ -5242,6 +5560,7 @@ void RtApiWasapi::probeDevices( void )
       if ( probeDeviceInfo( info, (LPWSTR) temp.c_str(), ids[n].second ) == false ) continue; // ignore if probe fails
       deviceIds_.push_back( ids[n] );
       info.ID = currentDeviceId_++;  // arbitrary internal device ID
+      info.uid = ids[n].first;
       deviceList_.push_back( info );
     }
   }
@@ -5406,8 +5725,21 @@ bool RtApiWasapi::probeDeviceInfo( RtAudio::DeviceInfo &info, LPWSTR deviceId, b
   return true;
 }
 
+// The stream thread ends by itself after an error, for example when the
+// device is gone.  Nothing of the stream may be freed or replaced before.
+void RtApiWasapi::joinStreamThread( void )
+{
+  if ( !stream_.callbackInfo.thread ) return;
+  WaitForSingleObject( ( void* ) stream_.callbackInfo.thread, INFINITE );
+  CloseHandle( ( void* ) stream_.callbackInfo.thread );
+  stream_.callbackInfo.thread = (ThreadHandle) NULL;
+}
+
+//-----------------------------------------------------------------------------
+
 void RtApiWasapi::closeStream( void )
 {
+  StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiWasapi::closeStream: No open stream to close.";
@@ -5422,6 +5754,7 @@ void RtApiWasapi::closeStream( void )
     stopStream();
     MUTEX_LOCK( &stream_.mutex );
   }
+  joinStreamThread();
 
   // clean up stream memory
 
@@ -5454,6 +5787,7 @@ void RtApiWasapi::closeStream( void )
 
 RtAudioErrorType RtApiWasapi::startStream( void )
 {
+  StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
@@ -5470,6 +5804,8 @@ RtAudioErrorType RtApiWasapi::startStream( void )
   #endif
   */
   
+  joinStreamThread();
+
   // update stream state
   stream_.state = STREAM_RUNNING;
 
@@ -5493,6 +5829,7 @@ RtAudioErrorType RtApiWasapi::startStream( void )
 
 RtAudioErrorType RtApiWasapi::stopStream( void )
 {
+  StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
     if ( stream_.state == STREAM_STOPPED )
@@ -5524,6 +5861,7 @@ RtAudioErrorType RtApiWasapi::stopStream( void )
 
 RtAudioErrorType RtApiWasapi::abortStream( void )
 {
+  StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_RUNNING ) {
     if ( stream_.state == STREAM_STOPPED )
@@ -5563,7 +5901,6 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   ComPtr<IMMDevice> devicePtr = NULL;
   WAVEFORMATEX* deviceFormat = NULL;
   unsigned int bufferBytes;
-  stream_.state = STREAM_STOPPED;
   bool isInput = false;
   std::string id;
 
@@ -5604,6 +5941,10 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   if ( !stream_.apiHandle )
     stream_.apiHandle = ( void* ) new WasapiHandle();
 
+  // From here on there is something to close, here or if the second half of a
+  // duplex stream fails.
+  stream_.state = STREAM_STOPPED;
+
   if ( isInput ) {
     ComPtr<IAudioClient>& captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
 
@@ -5630,7 +5971,8 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     ComPtr<IAudioClient>& renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
     if ( !renderAudioClient ) {
       MUTEX_UNLOCK( &stream_.mutex );
-      probeDeviceOpen( deviceId, OUTPUT, channels, firstChannel, sampleRate, format, bufferSize, options );
+      if ( !probeDeviceOpen( deviceId, OUTPUT, channels, firstChannel, sampleRate, format, bufferSize, options ) )
+        return FAILURE; // openStream() closes what is left
       MUTEX_LOCK( &stream_.mutex );
     }
 
@@ -5745,9 +6087,11 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // if method failed, close the stream
   if ( methodResult == FAILURE )
   {
+    const std::string text = errorText_;
     MUTEX_UNLOCK( &stream_.mutex );
     closeStream();
     MUTEX_LOCK( &stream_.mutex );
+    errorText_ = text;
   }
 
   if ( !errorText_.empty() )
@@ -5790,7 +6134,7 @@ void RtApiWasapi::wasapiThread()
   // as this is a new thread, we must CoInitialize it
   CoInitialize( NULL );
 
-  HRESULT hr;
+  HRESULT hr = S_OK;
 
   ComPtr<IAudioClient> captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
   ComPtr<IAudioClient> renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
@@ -6391,14 +6735,21 @@ Exit:
 
   CoUninitialize();
 
-  if ( !errorText.empty() )
+  const bool lost = !errorText.empty() && errorType == RTAUDIO_DRIVER_ERROR && wasapiDeviceIsLost( hr );
+  if ( !errorText.empty() && !lost )
   {
     errorText_ = errorText;
     error( errorType );
   }
 
+  // closeStream() waits for the end of this thread, so the object stays
+  // valid until here.
+  const std::shared_ptr<StreamGuard> guard = guard_;
+  const unsigned long stream = guard->stream;
+
   // update stream state
   stream_.state = STREAM_STOPPED;
+  if ( lost ) reportLostDevice( guard, stream );
 }
 
 //******************** End of __WINDOWS_WASAPI__ *********************//
@@ -7897,7 +8248,7 @@ static unsigned __stdcall callbackHandler( void *ptr )
 {
   CallbackInfo *info = (CallbackInfo *) ptr;
   RtApiDs *object = (RtApiDs *) info->object;
-  bool* isRunning = &info->isRunning;
+  RunningFlag* isRunning = &info->isRunning;
 
   while ( *isRunning == true ) {
     object->callbackEvent();
@@ -8045,6 +8396,12 @@ struct AlsaHandle {
 
 static void *alsaCallbackHandler( void * ptr );
 
+// ALSA has no notice for a device that is gone: every call on it fails.
+static bool alsaDeviceIsLost( snd_pcm_t *handle, int result )
+{
+  return result == -ENODEV || ( result < 0 && snd_pcm_state( handle ) == SND_PCM_STATE_DISCONNECTED );
+}
+
 RtApiAlsa :: RtApiAlsa()
 {
   // Nothing to do here.
@@ -8052,6 +8409,7 @@ RtApiAlsa :: RtApiAlsa()
 
 RtApiAlsa :: ~RtApiAlsa()
 {
+  detachGuard();
   if ( stream_.state != STREAM_CLOSED ) closeStream();
 }
 
@@ -8193,6 +8551,7 @@ void RtApiAlsa :: probeDevices( void )
     // new device
     RtAudio::DeviceInfo info;
     info.name = d.second;
+    info.uid = d.first;
     if ( probeDeviceInfo( info, d.first ) == false ) continue; // ignore if probe fails
     info.ID = currentDeviceId_++;  // arbitrary internal device ID
     if ( info.name == defaultDeviceName ) {
@@ -8875,6 +9234,17 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
  error:
   if ( apiInfo ) {
+    if ( stream_.callbackInfo.isRunning ) {
+      // The callback thread started for the first half of a duplex stream is
+      // waiting on runnable_cv: stop and join it before destroying the
+      // condition variable (as closeStream does).
+      stream_.callbackInfo.isRunning = false;
+      MUTEX_LOCK( &stream_.mutex );
+      apiInfo->runnable = true;
+      pthread_cond_signal( &apiInfo->runnable_cv );
+      MUTEX_UNLOCK( &stream_.mutex );
+      pthread_join( stream_.callbackInfo.thread, NULL );
+    }
     pthread_cond_destroy( &apiInfo->runnable_cv );
     bool pcm_closed = false;
     if ( apiInfo->handles[0] ) {
@@ -8915,6 +9285,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
 void RtApiAlsa :: closeStream()
 {
+  StreamLock lock( guard_ );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiAlsa::closeStream(): no open stream to close!";
     error( RTAUDIO_WARNING );
@@ -8976,6 +9347,7 @@ RtAudioErrorType RtApiAlsa :: startStream()
 {
   // This method calls snd_pcm_prepare if the device isn't already in that state.
 
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
       errorText_ = "RtApiAlsa::startStream(): the stream is already running!";
@@ -9028,12 +9400,13 @@ RtAudioErrorType RtApiAlsa :: startStream()
   pthread_cond_signal( &apiInfo->runnable_cv );
   MUTEX_UNLOCK( &stream_.mutex );
 
-  if ( result < 0 ) return error( RTAUDIO_SYSTEM_ERROR );
+  if ( result < 0 ) return streamFailed( result );
   return RTAUDIO_NO_ERROR;
 }
 
 RtAudioErrorType RtApiAlsa :: stopStream()
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiAlsa::stopStream(): the stream is already stopped!";
@@ -9073,12 +9446,13 @@ RtAudioErrorType RtApiAlsa :: stopStream()
   apiInfo->runnable = false; // fixes high CPU usage when stopped
   MUTEX_UNLOCK( &stream_.mutex );
 
-  if ( result < 0 ) return error( RTAUDIO_SYSTEM_ERROR );
+  if ( result < 0 ) return streamFailed( result );
   return RTAUDIO_NO_ERROR;
 }
 
 RtAudioErrorType RtApiAlsa :: abortStream()
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiAlsa::abortStream(): the stream is already stopped!";
@@ -9115,12 +9489,27 @@ RtAudioErrorType RtApiAlsa :: abortStream()
   apiInfo->runnable = false; // fixes high CPU usage when stopped
   MUTEX_UNLOCK( &stream_.mutex );
 
-  if ( result < 0 ) return error( RTAUDIO_SYSTEM_ERROR );
+  if ( result < 0 ) return streamFailed( result );
   return RTAUDIO_NO_ERROR;
+}
+
+// The result of a function that could not control the stream.
+RtAudioErrorType RtApiAlsa :: streamFailed( int result )
+{
+  AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
+  for ( int i=0; i<2; i++ ) {
+    if ( apiInfo->handles[i] && alsaDeviceIsLost( apiInfo->handles[i], result ) ) {
+      errorStream_.str("");
+      reportLostDevice( guard_, guard_->stream );
+      return RTAUDIO_DEVICE_DISCONNECT;
+    }
+  }
+  return error( RTAUDIO_SYSTEM_ERROR );
 }
 
 void RtApiAlsa :: callbackEvent()
 {
+  CallbackScope scope( *guard_ );
   AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
   if ( stream_.state == STREAM_STOPPED ) {
     MUTEX_LOCK( &stream_.mutex );
@@ -9199,6 +9588,7 @@ void RtApiAlsa :: callbackEvent()
     }
 
     if ( result < (int) stream_.bufferSize ) {
+      if ( alsaDeviceIsLost( handle[1], result ) ) goto lost;
       // Either an error or overrun occurred.
       if ( result == -EPIPE ) {
         snd_pcm_state_t state = snd_pcm_state( handle[1] );
@@ -9269,6 +9659,7 @@ void RtApiAlsa :: callbackEvent()
     }
 
     if ( result < (int) stream_.bufferSize ) {
+      if ( alsaDeviceIsLost( handle[0], result ) ) goto lost;
       // Either an error or underrun occurred.
       if ( result == -EPIPE ) {
         snd_pcm_state_t state = snd_pcm_state( handle[0] );
@@ -9305,13 +9696,20 @@ void RtApiAlsa :: callbackEvent()
 
   RtApi::tickStreamTime();
   if ( doStopStream == 1 ) this->stopStream();
+  return;
+
+ lost:
+  // This thread ends here, and closeStream() joins it.
+  stream_.callbackInfo.isRunning = false;
+  MUTEX_UNLOCK( &stream_.mutex );
+  reportLostDevice( guard_, guard_->stream );
 }
 
 static void *alsaCallbackHandler( void *ptr )
 {
   CallbackInfo *info = (CallbackInfo *) ptr;
   RtApiAlsa *object = (RtApiAlsa *) info->object;
-  bool *isRunning = &info->isRunning;
+  RunningFlag *isRunning = &info->isRunning;
 
 #ifdef SCHED_RR // Undefined with some OSes (e.g. NetBSD 1.6.x with GNU Pthread)
   if ( info->doRealtime ) {
@@ -9392,8 +9790,9 @@ static void rt_pa_set_server_info( pa_context *context, const pa_server_info *in
 
   ss = info->sample_spec;
   paProbeInfo->defaultRate = ss.rate;
-  paProbeInfo->defaultSinkName = info->default_sink_name;
-  paProbeInfo->defaultSourceName = info->default_source_name;
+  // The server gives none when it has no device.
+  if ( info->default_sink_name ) paProbeInfo->defaultSinkName = info->default_sink_name;
+  if ( info->default_source_name ) paProbeInfo->defaultSourceName = info->default_source_name;
 }
 
 // Used to get output device information.
@@ -9410,6 +9809,7 @@ static void rt_pa_set_sink_info( pa_context * /*c*/, const pa_sink_info *i,
   
   RtAudio::DeviceInfo info;
   info.name = name;
+  info.uid = i->name;
   info.outputChannels = i->sample_spec.channels;
   info.preferredSampleRate = i->sample_spec.rate;
   info.isDefaultOutput = ( paProbeInfo->defaultSinkName == i->name );
@@ -9456,6 +9856,7 @@ static void rt_pa_set_source_info_and_quit( pa_context * /*c*/, const pa_source_
 
   RtAudio::DeviceInfo info;
   info.name = name;
+  info.uid = i->name;
   info.inputChannels = i->sample_spec.channels;
   info.preferredSampleRate = i->sample_spec.rate;
   info.isDefaultInput = ( paProbeInfo->defaultSourceName == i->name );
@@ -9500,8 +9901,136 @@ static void rt_pa_context_state_callback( pa_context *context, void *userdata )
   }
 }
 
+// The server moves the stream of a device that is gone to another device
+// and tells the simple API nothing.  This connection of its own gets the
+// notice that the device was removed.  Its functions run on the thread of
+// its main loop, which closeStream() stops.
+struct RtApiPulse::DeviceWatch {
+  pa_threaded_mainloop *loop;
+  pa_context *context;
+  bool ready;
+  std::string name[2];   // of the sink and of the source; empty if not used
+  uint32_t index[2];     // PA_INVALID_INDEX until the server has given it
+  std::shared_ptr<StreamGuard> guard;
+  unsigned long stream;
+
+  DeviceWatch() : loop( 0 ), context( 0 ), ready( false ), stream( 0 )
+  {
+    index[0] = index[1] = PA_INVALID_INDEX;
+  }
+
+  void lost( void ) { RtApi::reportLostDevice( guard, stream ); }
+
+  void query( int mode )
+  {
+    if ( name[mode].empty() ) return;
+    pa_operation *operation = mode == OUTPUT ?
+      pa_context_get_sink_info_by_name( context, name[mode].c_str(), sinkInfo, this ) :
+      pa_context_get_source_info_by_name( context, name[mode].c_str(), sourceInfo, this );
+    if ( operation ) pa_operation_unref( operation );
+  }
+
+  void setIndex( int mode, bool found, uint32_t value, int eol )
+  {
+    if ( found ) index[mode] = value;
+    // The stream was opened on it, so it was there a moment ago.
+    else if ( eol < 0 && pa_context_errno( context ) == PA_ERR_NOENTITY ) lost();
+  }
+
+  static void sinkInfo( pa_context *, const pa_sink_info *info, int eol, void *data )
+  {
+    static_cast<DeviceWatch *>( data )->setIndex( OUTPUT, info != 0, info ? info->index : 0, eol );
+  }
+
+  static void sourceInfo( pa_context *, const pa_source_info *info, int eol, void *data )
+  {
+    static_cast<DeviceWatch *>( data )->setIndex( INPUT, info != 0, info ? info->index : 0, eol );
+  }
+
+  static void changed( pa_context *, pa_subscription_event_type_t event, uint32_t which, void *data )
+  {
+    if ( ( event & PA_SUBSCRIPTION_EVENT_TYPE_MASK ) != PA_SUBSCRIPTION_EVENT_REMOVE ) return;
+    DeviceWatch *watch = static_cast<DeviceWatch *>( data );
+    const unsigned int facility = event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+    if ( ( facility == PA_SUBSCRIPTION_EVENT_SINK && which == watch->index[OUTPUT] ) ||
+         ( facility == PA_SUBSCRIPTION_EVENT_SOURCE && which == watch->index[INPUT] ) )
+      watch->lost();
+  }
+
+  static void stateChanged( pa_context *context, void *data )
+  {
+    DeviceWatch *watch = static_cast<DeviceWatch *>( data );
+    const pa_context_state_t state = pa_context_get_state( context );
+    if ( state == PA_CONTEXT_READY ) {
+      watch->ready = true;
+      // Subscribe first, so that no removal can fall between the two.
+      pa_context_set_subscribe_callback( context, changed, watch );
+      pa_operation *operation = pa_context_subscribe( context,
+        (pa_subscription_mask_t) ( PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE ), NULL, NULL );
+      if ( operation ) pa_operation_unref( operation );
+      watch->query( OUTPUT );
+      watch->query( INPUT );
+    }
+    else if ( watch->ready && !PA_CONTEXT_IS_GOOD( state ) )
+      watch->lost(); // the server is gone, and the stream with it
+  }
+};
+
+void RtApiPulse::watchDevice( StreamMode mode, const char *name )
+{
+  if ( !name ) return;
+  if ( !watch_ ) {
+    watch_ = new DeviceWatch;
+    watch_->guard = guard_;
+    watch_->stream = guard_->stream;
+    watch_->name[mode] = name;
+    watch_->loop = pa_threaded_mainloop_new();
+    if ( watch_->loop )
+      watch_->context = pa_context_new( pa_threaded_mainloop_get_api( watch_->loop ), "RtAudio" );
+    if ( watch_->context ) {
+      pa_context_set_state_callback( watch_->context, DeviceWatch::stateChanged, watch_ );
+      if ( pa_context_connect( watch_->context, NULL, PA_CONTEXT_NOAUTOSPAWN, NULL ) >= 0 &&
+           pa_threaded_mainloop_start( watch_->loop ) >= 0 )
+        return;
+    }
+    stopWatching();
+    errorText_ = "RtApiPulse::probeDeviceOpen: unable to watch the device, its removal may not be reported.";
+    error( RTAUDIO_WARNING );
+    return;
+  }
+
+  pa_threaded_mainloop_lock( watch_->loop );
+  watch_->name[mode] = name;
+  if ( watch_->ready && PA_CONTEXT_IS_GOOD( pa_context_get_state( watch_->context ) ) ) watch_->query( mode );
+  pa_threaded_mainloop_unlock( watch_->loop );
+}
+
+void RtApiPulse::stopWatching( void )
+{
+  if ( !watch_ ) return;
+  // Nothing else touches the context once the thread has ended.
+  if ( watch_->loop ) pa_threaded_mainloop_stop( watch_->loop );
+  if ( watch_->context ) {
+    pa_context_set_state_callback( watch_->context, NULL, NULL );
+    pa_context_set_subscribe_callback( watch_->context, NULL, NULL );
+    pa_context_disconnect( watch_->context );
+    pa_context_unref( watch_->context );
+  }
+  if ( watch_->loop ) pa_threaded_mainloop_free( watch_->loop );
+  delete watch_;
+  watch_ = nullptr;
+}
+
+// True if the stream was killed, because its device is gone and there is
+// no other one to move it to, or if the server is gone.
+static bool pulseStreamIsLost( int paError )
+{
+  return paError == PA_ERR_KILLED || paError == PA_ERR_CONNECTIONTERMINATED;
+}
+
 RtApiPulse::~RtApiPulse()
 {
+  detachGuard();
   if ( stream_.state != STREAM_CLOSED )
     closeStream();
 }
@@ -9587,7 +10116,7 @@ static void *pulseaudio_callback( void * user )
 {
   CallbackInfo *cbi = static_cast<CallbackInfo *>( user );
   RtApiPulse *context = static_cast<RtApiPulse *>( cbi->object );
-  volatile bool *isRunning = &cbi->isRunning;
+  RunningFlag *isRunning = &cbi->isRunning;
   
 #ifdef SCHED_RR // Undefined with some OSes (e.g. NetBSD 1.6.x with GNU Pthread)
   if (cbi->doRealtime) {
@@ -9767,6 +10296,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting input to PulseAudio server.";
       goto error;
     }
+    watchDevice( INPUT, dev_input );
     break;
   case OUTPUT: {
     pa_buffer_attr * attr_ptr;
@@ -9789,6 +10319,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting output to PulseAudio server.";
       goto error;
     }
+    watchDevice( OUTPUT, dev_output );
     break;
   }
   case DUPLEX:
@@ -9862,6 +10393,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
   return SUCCESS;
  
  error:
+  stopWatching();
   if ( pah && stream_.callbackInfo.isRunning ) {
     // The callback thread started for the first half of a duplex stream is
     // waiting on runnable_cv: stop and join it before destroying the
@@ -9897,6 +10429,8 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
 
 void RtApiPulse::closeStream( void )
 {
+  StreamLock lock( guard_ );
+  stopWatching();
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
 
   stream_.callbackInfo.isRunning = false;
@@ -9933,8 +10467,18 @@ void RtApiPulse::closeStream( void )
   clearStreamInfo();
 }
 
+// The result of a function that could not control the stream.
+RtAudioErrorType RtApiPulse::streamFailed( int paError )
+{
+  if ( !pulseStreamIsLost( paError ) ) return error( RTAUDIO_SYSTEM_ERROR );
+  errorStream_.str("");
+  reportLostDevice( guard_, guard_->stream );
+  return RTAUDIO_DEVICE_DISCONNECT;
+}
+
 void RtApiPulse::callbackEvent( void )
 {
+  CallbackScope scope( *guard_ );
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
 
   if ( stream_.state == STREAM_STOPPED ) {
@@ -9989,6 +10533,7 @@ void RtApiPulse::callbackEvent( void )
                 formatBytes( stream_.userFormat );
 
     if ( pa_simple_write( pah->s_play, pulse_out, bytes, &pa_error ) < 0 ) {
+      if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio write error, " <<
         pa_strerror( pa_error ) << ".";
       errorText_ = errorStream_.str();
@@ -10005,6 +10550,7 @@ void RtApiPulse::callbackEvent( void )
         formatBytes( stream_.userFormat );
             
     if ( pa_simple_read( pah->s_rec, pulse_in, bytes, &pa_error ) < 0 ) {
+      if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio read error, " <<
         pa_strerror( pa_error ) << ".";
       errorText_ = errorStream_.str();
@@ -10023,10 +10569,18 @@ void RtApiPulse::callbackEvent( void )
 
   if ( doStopStream == 1 )
     stopStream();
+  return;
+
+ lost:
+  // This thread ends here, and closeStream() joins it.
+  stream_.callbackInfo.isRunning = false;
+  MUTEX_UNLOCK( &stream_.mutex );
+  reportLostDevice( guard_, guard_->stream );
 }
 
 RtAudioErrorType RtApiPulse::startStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
       errorText_ = "RtApiPulse::startStream(): the stream is already running!";
@@ -10055,6 +10609,7 @@ RtAudioErrorType RtApiPulse::startStream( void )
 
 RtAudioErrorType RtApiPulse::stopStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiPulse::stopStream(): the stream is already stopped!";
@@ -10077,7 +10632,7 @@ RtAudioErrorType RtApiPulse::stopStream( void )
           pa_strerror( pa_error ) << ".";
         errorText_ = errorStream_.str();
         MUTEX_UNLOCK( &stream_.mutex );
-        return error( RTAUDIO_SYSTEM_ERROR );
+        return streamFailed( pa_error );
       }
     }
   }
@@ -10089,6 +10644,7 @@ RtAudioErrorType RtApiPulse::stopStream( void )
 
 RtAudioErrorType RtApiPulse::abortStream( void )
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiPulse::abortStream(): the stream is already stopped!";
@@ -10111,7 +10667,7 @@ RtAudioErrorType RtApiPulse::abortStream( void )
           pa_strerror( pa_error ) << ".";
         errorText_ = errorStream_.str();
         MUTEX_UNLOCK( &stream_.mutex );
-        return error( RTAUDIO_SYSTEM_ERROR );
+        return streamFailed( pa_error );
       }
     }
   }
@@ -11084,7 +11640,7 @@ static void *ossCallbackHandler( void *ptr )
 {
   CallbackInfo *info = (CallbackInfo *) ptr;
   RtApiOss *object = (RtApiOss *) info->object;
-  bool *isRunning = &info->isRunning;
+  RunningFlag *isRunning = &info->isRunning;
 
 #ifdef SCHED_RR // Undefined with some OSes (e.g. NetBSD 1.6.x with GNU Pthread)
   if (info->doRealtime) {
@@ -11181,6 +11737,8 @@ struct DeviceData : CallbackData
   uint32_t id;
 
   char *name = nullptr;
+
+  std::string uid;
 
   spa_hook listener;
 };
@@ -11347,9 +11905,12 @@ void deviceInfo( void *data, const pw_device_info *info )
 {
   DeviceData *deviceData = (DeviceData *)data;
 
+  const char *internalName = spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME );
+
   for ( const RtAudio::DeviceInfo &rtInfo : deviceData->eventData->oldInfos )
   {
-    if ( rtInfo.ID == info->id )
+    // the server gives the numeric id of a removed device to another one.
+    if ( rtInfo.ID == info->id && rtInfo.uid == ( internalName ? internalName : "" ) )
     {
       deviceData->eventData->newInfos.push_back( rtInfo );
 
@@ -11369,6 +11930,13 @@ void deviceInfo( void *data, const pw_device_info *info )
   else
   {
     deviceData->name = strdup( spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME ) );
+  }
+
+  // the identifier is the internal name, because the numeric id is only valid
+  // until the device or the server goes away.
+  if ( const char *uid = spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME ) )
+  {
+    deviceData->uid = uid;
   }
 
   pw_device_enum_params( deviceData->device, deviceData->eventData->seq,
@@ -11409,6 +11977,7 @@ void deviceParam( void *data, int seq, uint32_t id, uint32_t index,
 
   info.ID = deviceData->id;
   info.name = deviceData->name;
+  info.uid = deviceData->uid;
   // all streams in PipeWire run at 48000 Hz; input at other sample rates is
   // resampled as it is received.
   info.preferredSampleRate = 48000;
@@ -11536,17 +12105,27 @@ RtApiPipe :: RtApiPipe()
   outputEvents.version = PW_VERSION_STREAM_EVENTS;
   outputEvents.process = processOutput;
 
+  registryEvents.version = PW_VERSION_REGISTRY_EVENTS;
+  registryEvents.global = globalFound;
+  registryEvents.global_remove = globalRemoved;
+
+  coreEvents.version = PW_VERSION_CORE_EVENTS;
+  coreEvents.done = registryDone;
+  coreEvents.error = coreError;
+
   pw_init( nullptr, nullptr );
 }
 
 RtApiPipe :: ~RtApiPipe()
 {
+  detachGuard();
+
   if ( stream_.state == STREAM_RUNNING )
   {
     stopStream();
   }
 
-  if ( stream_.state == STREAM_STOPPED )
+  if ( stream_.state != STREAM_CLOSED )
   {
     closeStream();
   }
@@ -11554,8 +12133,71 @@ RtApiPipe :: ~RtApiPipe()
   pw_deinit();
 }
 
+// these two run on the thread of the main loop, which closeStream() stops. the
+// streams of a removed device are not of use any more, even if the session
+// manager links them to another device.
+void RtApiPipe :: globalFound( void *data, uint32_t id, uint32_t /*permissions*/,
+                               const char *type, uint32_t /*version*/, const spa_dict *props )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  // the server gives the number of a removed object to the next new one.
+  const char *name = props ? spa_dict_lookup( props, PW_KEY_DEVICE_NAME ) : nullptr;
+
+  if ( strcmp( type, PW_TYPE_INTERFACE_Device ) )
+  {
+    return;
+  }
+
+  for ( int i = 0; i < 2; i++ )
+  {
+    if ( id == api->stream_.deviceId[i] && api->openedUid[i] == ( name ? name : "" ) )
+    {
+      api->found[i] = true;
+    }
+  }
+}
+
+// the server answers only when the main loop runs. a device that was removed
+// between openStream() and the first startStream() is not in its list, and
+// there is no notice for it.
+void RtApiPipe :: registryDone( void *data, uint32_t id, int seq )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  if ( id == PW_ID_CORE && seq == api->registrySync &&
+       ( ( api->output && !api->found[0] ) || ( api->input && !api->found[1] ) ) )
+  {
+    reportLostDevice( api->guard_, api->guard_->stream );
+  }
+}
+
+void RtApiPipe :: globalRemoved( void *data, uint32_t id )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  if ( ( api->output && id == api->stream_.deviceId[0] ) ||
+       ( api->input && id == api->stream_.deviceId[1] ) )
+  {
+    reportLostDevice( api->guard_, api->guard_->stream );
+  }
+}
+
+void RtApiPipe :: coreError( void *data, uint32_t id, int /*seq*/, int result, const char * /*message*/ )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  // the connection to the server is gone, and the streams with it.
+  if ( id == PW_ID_CORE && result == -EPIPE )
+  {
+    reportLostDevice( api->guard_, api->guard_->stream );
+  }
+}
+
 void RtApiPipe :: closeStream( void )
 {
+  StreamLock lock( guard_ );
+
   if ( stream_.state == STREAM_CLOSED )
   {
     errorText_ = "RtApiPipe::closeStream(): no open stream to close!";
@@ -11565,7 +12207,9 @@ void RtApiPipe :: closeStream( void )
     return;
   }
 
-  pw_thread_loop_lock( loop );
+  // the main loop thread must not run any more, and must not be locked while
+  // it is stopped. a stream that failed to open has only some of these.
+  pw_thread_loop_stop( loop );
 
   if ( input )
   {
@@ -11582,9 +12226,23 @@ void RtApiPipe :: closeStream( void )
     pw_proxy_destroy( (pw_proxy *)link );
   }
 
-  pw_thread_loop_unlock( loop );
-  pw_core_disconnect( core );
-  pw_context_destroy( context );
+  if ( registry )
+  {
+    spa_hook_remove( &registryListener );
+    pw_proxy_destroy( (pw_proxy *)registry );
+  }
+
+  if ( core )
+  {
+    spa_hook_remove( &coreListener );
+    pw_core_disconnect( core );
+  }
+
+  if ( context )
+  {
+    pw_context_destroy( context );
+  }
+
   pw_thread_loop_destroy( loop );
 
   free( inputBuffer );
@@ -11594,15 +12252,18 @@ void RtApiPipe :: closeStream( void )
   input = nullptr;
   output = nullptr;
   link = nullptr;
+  registry = nullptr;
   core = nullptr;
   context = nullptr;
   loop = nullptr;
 
-  stream_.state = STREAM_CLOSED;
-};
+  clearStreamInfo();
+}
 
 RtAudioErrorType RtApiPipe :: startStream( void )
 {
+  StreamLock lock( guard_ );
+
   if ( stream_.state != STREAM_STOPPED )
   {
     if ( stream_.state == STREAM_RUNNING )
@@ -11618,106 +12279,65 @@ RtAudioErrorType RtApiPipe :: startStream( void )
     return error( RTAUDIO_WARNING );
   }
 
-  if ( input )
+  pw_thread_loop_lock( loop );
+
+  int result = 0;
+
+  if ( input && ( result = pw_stream_set_active( input, true ) ) )
   {
-    if ( const int result = pw_stream_set_active( input, true ) )
-    {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::startStream: failed to activate input stream: " + std::string( spa_strerror( result ) );
-
-      return error( RTAUDIO_SYSTEM_ERROR );
-    }
+    errorText_ = "RtApiPipe::startStream: failed to activate input stream: " + std::string( spa_strerror( result ) );
   }
 
-  if ( output )
+  else if ( output && ( result = pw_stream_set_active( output, true ) ) )
   {
-    if ( const int result = pw_stream_set_active( output, true ) )
-    {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::startStream: failed to activate output stream: " + std::string( spa_strerror( result ) );
-
-      return error( RTAUDIO_SYSTEM_ERROR );
-    }
+    errorText_ = "RtApiPipe::startStream: failed to activate output stream: " + std::string( spa_strerror( result ) );
   }
 
-  stream_.callbackInfo.isRunning = true;
-
-  if ( const int result = pw_thread_loop_start( loop ) )
+  else
   {
-    pw_thread_loop_unlock( loop );
+    stream_.state = STREAM_RUNNING;
+    stream_.callbackInfo.isRunning = true;
 
-    errorText_ = "RtApiPipe::startStream: failed to start main loop: " + std::string( spa_strerror( result ) );
+    if ( ( result = pw_thread_loop_start( loop ) ) )
+    {
+      stream_.state = STREAM_STOPPED;
+      stream_.callbackInfo.isRunning = false;
 
-    return error( RTAUDIO_SYSTEM_ERROR );
+      errorText_ = "RtApiPipe::startStream: failed to start main loop: " + std::string( spa_strerror( result ) );
+    }
   }
 
   pw_thread_loop_unlock( loop );
 
-  return RTAUDIO_NO_ERROR;
+  return result ? error( RTAUDIO_SYSTEM_ERROR ) : RTAUDIO_NO_ERROR;
 }
 
 RtAudioErrorType RtApiPipe :: stopStream( void )
 {
-  stream_.state = STREAM_STOPPING;
+  StreamLock lock( guard_ );
 
-  pw_thread_loop_lock( loop );
-
-  if ( input )
+  if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING )
   {
-    if ( const int result = pw_stream_set_active( input, false ) )
+    if ( stream_.state == STREAM_STOPPED )
     {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to deactivate input stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
+      errorText_ = "RtApiPipe::stopStream(): the stream is already stopped!";
     }
 
-    if ( const int result = pw_stream_flush( input, false ) )
+    else if ( stream_.state == STREAM_CLOSED )
     {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to flush input stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
+      errorText_ = "RtApiPipe::stopStream(): the stream is closed!";
     }
+
+    return error( RTAUDIO_WARNING );
   }
 
-  if ( output )
-  {
-    if ( const int result = pw_stream_set_active( output, false ) )
-    {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to deactivate output stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
-    }
-
-    if ( const int result = pw_stream_flush( output, false ) )
-    {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to flush output stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
-    }
-  }
-
-  pw_thread_loop_unlock( loop );
-  pw_thread_loop_stop( loop );
-  pw_thread_loop_lock( loop );
-
-  stream_.state = STREAM_STOPPED;
-  stream_.callbackInfo.isRunning = false;
-
-  return RTAUDIO_NO_ERROR;
+  return deactivate( true );
 }
 
 RtAudioErrorType RtApiPipe :: abortStream( void )
 {
+  StreamLock lock( guard_ );
+
   if ( stream_.state != STREAM_RUNNING )
   {
     if ( stream_.state == STREAM_STOPPED )
@@ -11733,35 +12353,46 @@ RtAudioErrorType RtApiPipe :: abortStream( void )
     return error( RTAUDIO_WARNING );
   }
 
+  return deactivate( false );
+}
+
+// stops the streams, and the main loop with them.
+RtAudioErrorType RtApiPipe :: deactivate( bool flush )
+{
+  stream_.state = STREAM_STOPPING;
+
   pw_thread_loop_lock( loop );
 
-  if ( input )
+  int result = 0;
+
+  for ( pw_stream *stream : { input, output } )
   {
-    if ( const int result = pw_stream_set_active( input, false ) )
+    const std::string name = stream == input ? "input" : "output";
+
+    if ( !stream || result )
     {
-      pw_thread_loop_unlock( loop );
-
-      errorText_ = "RtApiPipe::stopStream: failed to deactivate input stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
+      continue;
     }
-  }
 
-  if ( output )
-  {
-    if ( const int result = pw_stream_set_active( output, false ) )
+    if ( ( result = pw_stream_set_active( stream, false ) ) )
     {
-      pw_thread_loop_unlock( loop );
+      errorText_ = "RtApiPipe::stopStream: failed to deactivate " + name + " stream: " + std::string( spa_strerror( result ) );
+    }
 
-      errorText_ = "RtApiPipe::stopStream: failed to deactivate output stream: " + std::string( spa_strerror( result ) );
-
-      return RTAUDIO_SYSTEM_ERROR;
+    else if ( flush && ( result = pw_stream_flush( stream, false ) ) )
+    {
+      errorText_ = "RtApiPipe::stopStream: failed to flush " + name + " stream: " + std::string( spa_strerror( result ) );
     }
   }
 
   pw_thread_loop_unlock( loop );
+
+  if ( result )
+  {
+    return RTAUDIO_SYSTEM_ERROR;
+  }
+
   pw_thread_loop_stop( loop );
-  pw_thread_loop_lock( loop );
 
   stream_.state = STREAM_STOPPED;
   stream_.callbackInfo.isRunning = false;
@@ -11837,6 +12468,8 @@ void RtApiPipe :: processInput( void *data )
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
+  CallbackScope scope( *api->guard_ );
+
   pw_buffer *input = pw_stream_dequeue_buffer( api->input );
 
   if ( api->output )
@@ -11883,6 +12516,8 @@ void RtApiPipe :: processInput( void *data )
 void RtApiPipe :: processOutput( void *data )
 {
   RtApiPipe *api = (RtApiPipe *)data;
+
+  CallbackScope scope( *api->guard_ );
 
   pw_buffer *output = pw_stream_dequeue_buffer( api->output );
 
@@ -12061,7 +12696,8 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       return FAILURE;
     }
 
-    pw_thread_loop_lock( loop );
+    // from here on there is something to close if a later step fails.
+    stream_.state = STREAM_STOPPED;
 
     context = pw_context_new( pw_thread_loop_get_loop( loop ), nullptr, 0 );
 
@@ -12079,6 +12715,30 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       errorText_ = "RtApiPipe::probeDeviceOpen: failed to connect to context.";
 
       return FAILURE;
+    }
+
+    pw_core_add_listener( core, &coreListener, &coreEvents, this );
+
+    registry = pw_core_get_registry( core, PW_VERSION_REGISTRY, 0 );
+
+    if ( !registry )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: failed to get registry.";
+
+      return FAILURE;
+    }
+
+    pw_registry_add_listener( registry, &registryListener, &registryEvents, this );
+
+    found[0] = found[1] = false;
+    registrySync = pw_core_sync( core, PW_ID_CORE, 0 );
+  }
+
+  for ( const RtAudio::DeviceInfo& info : deviceList_ )
+  {
+    if ( info.ID == deviceId )
+    {
+      openedUid[mode] = info.uid;
     }
   }
 

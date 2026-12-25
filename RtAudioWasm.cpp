@@ -169,6 +169,11 @@ RtApi::RtApi()
   currentDeviceId_ = 129;
 }
 
+void RtApi::setErrorCallback( RtAudioErrorCallback errorCallback )
+{
+  errorCallback_ = errorCallback;
+}
+
 RtApi::~RtApi()
 {
   pthread_mutex_destroy( &stream_.mutex );

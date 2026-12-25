@@ -49,6 +49,7 @@ The RtAudio::DeviceInfo structure is defined in RtAudio.h and provides a variety
     std::vector<unsigned int> sampleRates; // Supported sample rates.
     unsigned int preferredSampleRate;      // Preferred sample rate, e.g. for WASAPI the system sample rate.
     RtAudioFormat nativeFormats;           // Bit mask of supported data formats.
+    std::string uid;                       // Identifier that the system gives to the device (empty if none).
   };
 \endcode
 
@@ -68,10 +69,12 @@ The \c nativeFormats member of the RtAudio::DeviceInfo structure is a bit mask o
 
 Some audio devices may require a minimum channel value greater than one.  RtAudio will provide automatic channel number compensation when the number of channels set by the user is less than that required by the device.  Channel compensation is <I>NOT</I> possible when the number of channels set by the user is greater than that supported by the device.
 
-Note that the device enumeration is system specific. As stated above, the device IDs should remain valid for a given device for the duration of a given RtAudio instance, as long as that device remains connected. If a device is removed and then reconnected, it will have a different ID. The user must requery the system when devices are plugged or unplugged in order to determine the updated information. As well, if a user unplugs a device while an open stream is using that device, the resulting stream behaviour will potentially vary among the different APIs. Ideally, the stream will automatically be closed in such an event.
+Note that the device enumeration is system specific. As stated above, the device IDs should remain valid for a given device for the duration of a given RtAudio instance, as long as that device remains connected. If a device is removed and then reconnected, it will have a different ID. The user must requery the system when devices are plugged or unplugged in order to determine the updated information. If a user unplugs a device while an open stream is using that device, the stream is closed and RTAUDIO_DEVICE_DISCONNECT is reported, except with DirectSound, OSS and WebAudio, and with Jack while the stream is stopped (see \ref errors).
 
 Also, the capabilities reported by a device driver or underlying audio API are not always accurate and/or may be dependent on a combination of device settings.  For this reason, RtAudio does not rely on the queried values when attempting to open a stream.
 
 Device names are not guaranteed to be unique. Systems often report the same device multiple times, sometimes splitting those devices according to input and output functionality. As well, systems do not necessarily provide unique names for multiple devices of the same type. However, the IDs provided by RtAudio are unique per device, as reported by the corresponding API.
+
+To find the same device again in another run of a program, or after it was unplugged, save the \c uid member and compare it with the \c uid of the devices that are present. It is the identifier of the system, and it is empty when the system gives none. How long it stays the same is up to the system: for example, CoreAudio builds the identifier of a USB device without a serial number from the USB port that it is plugged into.
 
 */

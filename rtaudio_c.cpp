@@ -1,15 +1,24 @@
 #include "rtaudio_c.h"
 #include "RtAudio.h"
 
+#include <atomic>
 #include <cstring>
+#include <mutex>
 
 #define MAX_ERROR_MESSAGE_LENGTH 512
 
 struct rtaudio {
   RtAudio *audio;
 
-  rtaudio_error_t errtype;
-  char errmsg[MAX_ERROR_MESSAGE_LENGTH];
+  // The loss of a device is reported on a thread of its own, at any time. It
+  // must not be taken for the result of the function that runs just then, so
+  // that function looks only at callerr, where a loss is not written.
+  std::atomic<rtaudio_error_t> errtype;
+  std::atomic<rtaudio_error_t> callerr;
+
+  std::mutex mutex;     // guards errtext
+  std::string errtext;
+  char errmsg[MAX_ERROR_MESSAGE_LENGTH]; // what rtaudio_error() returned last
 };
 
 // The C API enum must stay in step with RtAudio::Api: values are passed
@@ -71,6 +80,8 @@ const char *rtaudio_error(rtaudio_t audio) {
   if (audio->errtype == RTAUDIO_ERROR_NONE) {
     return NULL;
   }
+  std::lock_guard<std::mutex> lock(audio->mutex);
+  strncpy(audio->errmsg, audio->errtext.c_str(), sizeof(audio->errmsg) - 1);
   return audio->errmsg;
 }
 
@@ -78,13 +89,35 @@ rtaudio_error_t rtaudio_error_type(rtaudio_t audio) {
   return audio->errtype;
 }
 
+static void begin_call(rtaudio_t audio) {
+  audio->errtype = RTAUDIO_ERROR_NONE;
+  audio->callerr = RTAUDIO_ERROR_NONE;
+}
+
+static void set_error(rtaudio_t audio, rtaudio_error_t type, const std::string &text) {
+  std::lock_guard<std::mutex> lock(audio->mutex);
+  audio->errtext = text;
+  audio->errtype = type;
+}
+
+// The C++ functions return the loss of the device without a call of the
+// error callback, which reports it on its own.
+static rtaudio_error_t end_call(rtaudio_t audio, RtAudioErrorType result) {
+  if (result == RTAUDIO_DEVICE_DISCONNECT) {
+    set_error(audio, RTAUDIO_ERROR_DEVICE_DISCONNECT, "RtAudio: the stream device was disconnected (and closed)!");
+    return RTAUDIO_ERROR_DEVICE_DISCONNECT;
+  }
+  return audio->callerr;
+}
+
 rtaudio_t rtaudio_create(rtaudio_api_t api) {
   rtaudio_t audio = new struct rtaudio();
-  audio->errtype = RTAUDIO_ERROR_NONE;
+  begin_call(audio);
   audio->audio = new RtAudio((RtAudio::Api)api,
     [audio](RtAudioErrorType type, const std::string &errorText){
-      audio->errtype = (rtaudio_error_t)type;
-      strncpy(audio->errmsg, errorText.c_str(), errorText.size() - 1);
+      set_error(audio, (rtaudio_error_t)type, errorText);
+      if (type != RTAUDIO_DEVICE_DISCONNECT)
+        audio->callerr = (rtaudio_error_t)type;
     });
   return audio;
 }
@@ -111,9 +144,9 @@ rtaudio_device_info_t rtaudio_get_device_info(rtaudio_t audio, unsigned int id) 
   rtaudio_device_info_t result;
   std::memset(&result, 0, sizeof(result));
 
-  audio->errtype = RTAUDIO_ERROR_NONE;
+  begin_call(audio);
   RtAudio::DeviceInfo info = audio->audio->getDeviceInfo(id);
-  if (audio->errtype != RTAUDIO_ERROR_NONE)
+  if (audio->callerr != RTAUDIO_ERROR_NONE)
       return result;
 
   result.id = info.ID;
@@ -133,6 +166,21 @@ rtaudio_device_info_t rtaudio_get_device_info(rtaudio_t audio, unsigned int id) 
   return result;
 }
 
+unsigned int rtaudio_get_device_uid(rtaudio_t audio, unsigned int id,
+                                    char *uid, unsigned int size) {
+  if (uid != NULL && size > 0)
+    uid[0] = '\0';
+
+  begin_call(audio);
+  RtAudio::DeviceInfo info = audio->audio->getDeviceInfo(id);
+  if (audio->callerr != RTAUDIO_ERROR_NONE)
+    return 0;
+
+  if (uid != NULL && size > info.uid.size())
+    std::memcpy(uid, info.uid.c_str(), info.uid.size() + 1);
+  return (unsigned int)info.uid.size();
+}
+
 unsigned int rtaudio_get_default_output_device(rtaudio_t audio) {
   return audio->audio->getDefaultOutputDevice();
 }
@@ -150,7 +198,7 @@ rtaudio_error_t rtaudio_open_stream(rtaudio_t audio,
                         void *userdata, rtaudio_stream_options_t *options,
                         rtaudio_error_cb_t /*errcb*/)
 {
-  audio->errtype = RTAUDIO_ERROR_NONE;
+  begin_call(audio);
   RtAudio::StreamParameters *in = NULL;
   RtAudio::StreamParameters *out = NULL;
   RtAudio::StreamOptions *opts = NULL;
@@ -182,29 +230,25 @@ rtaudio_error_t rtaudio_open_stream(rtaudio_t audio,
     opts = &stream_opts;
   }
 
-  audio->audio->openStream(out, in, (RtAudioFormat)format, sample_rate,
-                           buffer_frames, cb, (void *)userdata, opts); //,  NULL);
-  return audio->errtype;
+  return end_call(audio, audio->audio->openStream(out, in, (RtAudioFormat)format, sample_rate,
+                                                  buffer_frames, cb, (void *)userdata, opts)); //,  NULL);
 }
 
 void rtaudio_close_stream(rtaudio_t audio) { audio->audio->closeStream(); }
 
 rtaudio_error_t rtaudio_start_stream(rtaudio_t audio) {
-  audio->errtype = RTAUDIO_ERROR_NONE;
-  audio->audio->startStream();
-  return audio->errtype;
+  begin_call(audio);
+  return end_call(audio, audio->audio->startStream());
 }
 
 rtaudio_error_t rtaudio_stop_stream(rtaudio_t audio) {
-  audio->errtype = RTAUDIO_ERROR_NONE;
-  audio->audio->stopStream();
-  return audio->errtype;
+  begin_call(audio);
+  return end_call(audio, audio->audio->stopStream());
 }
 
 rtaudio_error_t rtaudio_abort_stream(rtaudio_t audio) {
-  audio->errtype = RTAUDIO_ERROR_NONE;
-  audio->audio->abortStream();
-  return audio->errtype;
+  begin_call(audio);
+  return end_call(audio, audio->audio->abortStream());
 }
 
 int rtaudio_is_stream_open(rtaudio_t audio) {
@@ -228,6 +272,26 @@ void rtaudio_set_stream_time(rtaudio_t audio, double time) {
 long rtaudio_get_stream_latency(rtaudio_t audio) {
   audio->errtype = RTAUDIO_ERROR_NONE;
   return audio->audio->getStreamLatency();
+}
+
+long rtaudio_get_stream_output_latency(rtaudio_t audio) {
+  audio->errtype = RTAUDIO_ERROR_NONE;
+  return audio->audio->getStreamOutputLatency();
+}
+
+long rtaudio_get_stream_input_latency(rtaudio_t audio) {
+  audio->errtype = RTAUDIO_ERROR_NONE;
+  return audio->audio->getStreamInputLatency();
+}
+
+rtaudio_stream_timestamps_t rtaudio_get_stream_timestamps(rtaudio_t audio) {
+  const RtAudio::StreamTimestamps times = audio->audio->getStreamTimestamps();
+  rtaudio_stream_timestamps_t result;
+  result.has_output_time = times.hasOutputTime;
+  result.output_time = times.outputTime;
+  result.has_input_time = times.hasInputTime;
+  result.input_time = times.inputTime;
+  return result;
 }
 
 unsigned int rtaudio_get_stream_sample_rate(rtaudio_t audio) {

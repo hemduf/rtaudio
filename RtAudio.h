@@ -79,6 +79,7 @@
   #endif
 #endif
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <iostream>
@@ -249,6 +250,14 @@ enum RtAudioErrorType {
 /*!
     \param type Type of error.
     \param errorText Error description.
+
+    #RTAUDIO_DEVICE_DISCONNECT is reported once for a stream whose device
+    is gone, after the stream was closed.  With CoreAudio, WASAPI, ALSA,
+    PulseAudio and PipeWire, the callback then runs on a thread of its
+    own, never on the audio thread.  It may open another stream, or
+    destroy the RtAudio object.  If another thread destroys the object at
+    that moment, it waits until the callback has returned, so the callback
+    must not wait for that thread.
  */
 typedef std::function<void(RtAudioErrorType type,
                            const std::string &errorText )>
@@ -292,7 +301,39 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     NUM_APIS        /*!< Number of values in this enum. */
   };
 
+  //! The times at which the system moves the buffers of one callback.
+  /*!
+    Each value is in nanoseconds and comes from the system. If the system
+    or the API gives none, its "has" member is false and the value is 0.
+    With CoreAudio the clock is the host clock of the system, the one of
+    mach_absolute_time() and CLOCK_UPTIME_RAW. The other APIs give no
+    values yet.
+  */
+  struct StreamTimestamps {
+    bool hasOutputTime{false};        /*!< true if outputTime is valid. */
+    unsigned long long outputTime{0}; /*!< When the device takes the first frame of the output buffer. The latency of the device itself comes after that. */
+    bool hasInputTime{false};         /*!< true if inputTime is valid. */
+    unsigned long long inputTime{0};  /*!< When the device delivered the first frame of the input buffer. The latency of the device itself came before that. */
+  };
+
   //! The public device information structure for returning queried values.
+  /*!
+    The \c ID member is a number that is only valid for one instance of
+    RtAudio.  The \c uid member is the identifier that the system itself
+    uses, so that an application can save it and find the same device
+    later: after a restart, and after the device was unplugged and
+    plugged in again.  It is only comparable within one API:
+
+    - CoreAudio: the device UID.
+    - WASAPI: the endpoint ID string (the input and the output of one
+      device are two endpoints).
+    - ALSA: the name of the PCM, with the ID of the card and not its number.
+    - PulseAudio: the name of the sink, or of the source for a device
+      without output.
+    - PipeWire: the name of the device (\c device.name).
+    - Jack: the name of the client that has the ports.
+    - All others: empty, which means that there is no such identifier.
+  */
   struct DeviceInfo {
     unsigned int ID{};              /*!< Device ID used to specify a device to RtAudio. */
     std::string name;               /*!< Character string device name. */
@@ -305,6 +346,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     unsigned int currentSampleRate{};   /*!< Current sample rate, system sample rate as currently configured. */
     unsigned int preferredSampleRate{}; /*!< Preferred sample rate, e.g. for WASAPI the system sample rate. */
     RtAudioFormat nativeFormats{};  /*!< Bit mask of supported data formats. */
+    std::string uid;                /*!< Identifier that the system gives to the device, in UTF-8 (empty if it gives none). */
   };
 
   //! The structure for specifying input or output stream parameters.
@@ -626,8 +668,26 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     the input and output latencies.  If a stream is not open, the
     returned value will be invalid.  If the API does not report
     latency, the return value will be zero.
+
+    With CoreAudio, the latency of each direction is the sum of the
+    buffer, the safety offset, the device latency and the stream latency.
+    It is read when the stream is opened and again when it is started.
   */
   long getStreamLatency( void );
+
+  //! Returns the output part of getStreamLatency(), or zero if there is none.
+  long getStreamOutputLatency( void );
+
+  //! Returns the input part of getStreamLatency(), or zero if there is none.
+  long getStreamInputLatency( void );
+
+  //! Returns the times of the buffers of the current callback.
+  /*!
+    To be called from within the callback function, on its thread.  All
+    values are absent if it is called from elsewhere.  The function does
+    not lock, wait or allocate.
+  */
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const;
 
   //! Returns actual sample rate in use by the (open) stream.
   /*!
@@ -700,6 +760,17 @@ namespace audio {
 namespace rt {
 namespace audio {
 
+// Tells the callback thread to go on. An atomic flag that can be copied,
+// because CallbackInfo is.
+struct RunningFlag {
+  std::atomic<bool> value;
+  RunningFlag( bool running = false ) : value( running ) {}
+  RunningFlag( const RunningFlag &other ) : value( other.value.load() ) {}
+  RunningFlag &operator=( const RunningFlag &other ) { value = other.value.load(); return *this; }
+  RunningFlag &operator=( bool running ) { value = running; return *this; }
+  operator bool() const { return value; }
+};
+
 // This global structure type is used to pass callback information
 // between the private RtAudio stream structure and global callback
 // handling functions.
@@ -709,7 +780,7 @@ struct CallbackInfo {
   RtAudioCallback callback{};
   void *userData{};
   void *apiInfo{};   // void pointer for API specific callback information
-  bool isRunning{false};
+  RunningFlag isRunning{};
   bool doRealtime{false};
   int priority{};
   bool deviceDisconnected{false};
@@ -794,16 +865,23 @@ public:
   virtual RtAudioErrorType abortStream( void ) = 0;
   const std::string &getErrorText(void) const { return errorText_; }
   long getStreamLatency( void );
+  long getStreamOutputLatency( void ) const { return ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) ? (long) stream_.latency[0] : 0; }
+  long getStreamInputLatency( void ) const { return ( stream_.mode == INPUT || stream_.mode == DUPLEX ) ? (long) stream_.latency[1] : 0; }
+  virtual RtAudio::StreamTimestamps getStreamTimestamps( void ) const { return RtAudio::StreamTimestamps(); }
   unsigned int getStreamSampleRate( void );
   virtual double getStreamTime( void ) const { return stream_.streamTime; }
   virtual void setStreamTime( double time );
   bool isStreamOpen( void ) const { return stream_.state != STREAM_CLOSED; }
   bool isStreamRunning( void ) const { return stream_.state == STREAM_RUNNING; }
-  void setErrorCallback( RtAudioErrorCallback errorCallback ) { errorCallback_ = errorCallback; }
+  void setErrorCallback( RtAudioErrorCallback errorCallback );
   void showWarnings( bool value ) { showWarnings_ = value; }
 
 
 protected:
+
+  struct StreamGuard;
+  class StreamLock;
+  class CallbackScope;
 
   static const unsigned int MAX_SAMPLE_RATES;
   static const unsigned int SAMPLE_RATES[];
@@ -838,7 +916,7 @@ protected:
     unsigned int deviceId[2];  // Playback and record, respectively.
     void *apiHandle;           // void pointer for API specific stream handle information
     StreamMode mode;           // OUTPUT, INPUT, or DUPLEX.
-    StreamState state;         // STOPPED, RUNNING, or CLOSED
+    std::atomic<StreamState> state; // STOPPED, RUNNING, or CLOSED (read by the audio thread and by isStreamRunning())
     char *userBuffer[2];       // Playback and record, respectively.
     char *deviceBuffer;
     bool doConvertBuffer[2];   // Playback and record, respectively.
@@ -880,6 +958,7 @@ protected:
   std::vector<RtAudio::DeviceInfo> deviceList_;
   unsigned int currentDeviceId_;
   RtApiStream stream_;
+  std::shared_ptr<StreamGuard> guard_; // shared with the threads that can close the stream of a lost device
 
   /*!
     Protected, api-specific method that attempts to probe all device
@@ -902,6 +981,14 @@ protected:
                                 unsigned int firstChannel, unsigned int sampleRate,
                                 RtAudioFormat format, unsigned int *bufferSize,
                                 RtAudio::StreamOptions *options );
+
+  //! Protected common methods to close the stream of a lost device and report RTAUDIO_DEVICE_DISCONNECT.
+  void detachGuard( void );
+  static void reportLostDevice( std::shared_ptr<StreamGuard> guard, unsigned long stream );
+  static void closeLostStream( std::shared_ptr<StreamGuard> guard, unsigned long stream );
+
+  //! Protected common method that closes what is open after a failed probeDeviceOpen().
+  RtAudioErrorType openFailed( void );
 
   //! A protected function used to increment the stream time.
   void tickStreamTime( void );
@@ -949,6 +1036,9 @@ inline const std::string &RtAudio::getErrorText(void) { return rtapi_->getErrorT
 inline bool RtAudio :: isStreamOpen( void ) const { return rtapi_->isStreamOpen(); }
 inline bool RtAudio :: isStreamRunning( void ) const { return rtapi_->isStreamRunning(); }
 inline long RtAudio :: getStreamLatency( void ) { return rtapi_->getStreamLatency(); }
+inline long RtAudio :: getStreamOutputLatency( void ) { return rtapi_->getStreamOutputLatency(); }
+inline long RtAudio :: getStreamInputLatency( void ) { return rtapi_->getStreamInputLatency(); }
+inline RtAudio::StreamTimestamps RtAudio :: getStreamTimestamps( void ) const { return rtapi_->getStreamTimestamps(); }
 inline unsigned int RtAudio :: getStreamSampleRate( void ) { return rtapi_->getStreamSampleRate(); }
 inline double RtAudio :: getStreamTime( void ) { return rtapi_->getStreamTime(); }
 inline void RtAudio :: setStreamTime( double time ) { return rtapi_->setStreamTime( time ); }
