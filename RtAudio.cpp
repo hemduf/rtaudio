@@ -1359,6 +1359,19 @@ bool RtApiCore :: probeDeviceInfo( AudioDeviceID id, RtAudio::DeviceInfo& info )
   CFRelease( cfname );
   free(name);
 
+  // Get the persistent identifier.  A device without one is still usable.
+  info.uid.clear();
+  CFStringRef cfuid = NULL;
+  dataSize = sizeof( CFStringRef );
+  property.mSelector = kAudioDevicePropertyDeviceUID;
+  result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &cfuid );
+  if ( result == noErr && cfuid != NULL ) {
+    std::vector<char> uid( CFStringGetMaximumSizeForEncoding( CFStringGetLength( cfuid ), kCFStringEncodingUTF8 ) + 1 );
+    if ( CFStringGetCString( cfuid, uid.data(), uid.size(), kCFStringEncodingUTF8 ) )
+      info.uid = uid.data();
+    CFRelease( cfuid );
+  }
+
   // Get the output stream "configuration".
   AudioBufferList	*bufferList = nil;
   property.mSelector = kAudioDevicePropertyStreamConfiguration;
@@ -2738,6 +2751,7 @@ void RtApiJack :: probeDevices( void )
     if ( m == deviceList_.size() ) { // new device
       RtAudio::DeviceInfo info;
       info.name = portNames[n];
+      info.uid = portNames[n];
       if ( probeDeviceInfo( info, client ) == false ) continue; // ignore if probe fails
       info.ID = currentDeviceId_++;  // arbitrary internal device ID
       deviceList_.push_back( info );
@@ -5240,6 +5254,7 @@ void RtApiWasapi::probeDevices( void )
       if ( probeDeviceInfo( info, (LPWSTR) temp.c_str(), ids[n].second ) == false ) continue; // ignore if probe fails
       deviceIds_.push_back( ids[n] );
       info.ID = currentDeviceId_++;  // arbitrary internal device ID
+      info.uid = ids[n].first;
       deviceList_.push_back( info );
     }
   }
@@ -8191,6 +8206,7 @@ void RtApiAlsa :: probeDevices( void )
     // new device
     RtAudio::DeviceInfo info;
     info.name = d.second;
+    info.uid = d.first;
     if ( probeDeviceInfo( info, d.first ) == false ) continue; // ignore if probe fails
     info.ID = currentDeviceId_++;  // arbitrary internal device ID
     if ( info.name == defaultDeviceName ) {
@@ -9408,6 +9424,7 @@ static void rt_pa_set_sink_info( pa_context * /*c*/, const pa_sink_info *i,
   
   RtAudio::DeviceInfo info;
   info.name = name;
+  info.uid = i->name;
   info.outputChannels = i->sample_spec.channels;
   info.preferredSampleRate = i->sample_spec.rate;
   info.isDefaultOutput = ( paProbeInfo->defaultSinkName == i->name );
@@ -9454,6 +9471,7 @@ static void rt_pa_set_source_info_and_quit( pa_context * /*c*/, const pa_source_
 
   RtAudio::DeviceInfo info;
   info.name = name;
+  info.uid = i->name;
   info.inputChannels = i->sample_spec.channels;
   info.preferredSampleRate = i->sample_spec.rate;
   info.isDefaultInput = ( paProbeInfo->defaultSourceName == i->name );
@@ -11180,6 +11198,8 @@ struct DeviceData : CallbackData
 
   char *name = nullptr;
 
+  std::string uid;
+
   spa_hook listener;
 };
 
@@ -11345,9 +11365,12 @@ void deviceInfo( void *data, const pw_device_info *info )
 {
   DeviceData *deviceData = (DeviceData *)data;
 
+  const char *internalName = spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME );
+
   for ( const RtAudio::DeviceInfo &rtInfo : deviceData->eventData->oldInfos )
   {
-    if ( rtInfo.ID == info->id )
+    // the server gives the numeric id of a removed device to another one.
+    if ( rtInfo.ID == info->id && rtInfo.uid == ( internalName ? internalName : "" ) )
     {
       deviceData->eventData->newInfos.push_back( rtInfo );
 
@@ -11367,6 +11390,13 @@ void deviceInfo( void *data, const pw_device_info *info )
   else
   {
     deviceData->name = strdup( spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME ) );
+  }
+
+  // the identifier is the internal name, because the numeric id is only valid
+  // until the device or the server goes away.
+  if ( const char *uid = spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME ) )
+  {
+    deviceData->uid = uid;
   }
 
   pw_device_enum_params( deviceData->device, deviceData->eventData->seq,
@@ -11407,6 +11437,7 @@ void deviceParam( void *data, int seq, uint32_t id, uint32_t index,
 
   info.ID = deviceData->id;
   info.name = deviceData->name;
+  info.uid = deviceData->uid;
   // all streams in PipeWire run at 48000 Hz; input at other sample rates is
   // resampled as it is received.
   info.preferredSampleRate = 48000;

@@ -133,6 +133,21 @@ rtaudio_device_info_t rtaudio_get_device_info(rtaudio_t audio, unsigned int id) 
   return result;
 }
 
+unsigned int rtaudio_get_device_uid(rtaudio_t audio, unsigned int id,
+                                    char *uid, unsigned int size) {
+  if (uid != NULL && size > 0)
+    uid[0] = '\0';
+
+  audio->errtype = RTAUDIO_ERROR_NONE;
+  RtAudio::DeviceInfo info = audio->audio->getDeviceInfo(id);
+  if (audio->errtype != RTAUDIO_ERROR_NONE)
+    return 0;
+
+  if (uid != NULL && size > info.uid.size())
+    std::memcpy(uid, info.uid.c_str(), info.uid.size() + 1);
+  return (unsigned int)info.uid.size();
+}
+
 unsigned int rtaudio_get_default_output_device(rtaudio_t audio) {
   return audio->audio->getDefaultOutputDevice();
 }

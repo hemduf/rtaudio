@@ -48,6 +48,7 @@ void listDevices( RtAudio& audio )
 
     std::cout << "\nDevice Name = " << info.name << '\n';
     std::cout << "Device Index = " << i << '\n';
+    std::cout << "Device UID = " << ( info.uid.empty() ? "(none)" : info.uid ) << '\n';
     std::cout << "Output Channels = " << info.outputChannels << '\n';
     std::cout << "Input Channels = " << info.inputChannels << '\n';
     std::cout << "Duplex Channels = " << info.duplexChannels << '\n';

@@ -259,6 +259,15 @@ RTAUDIOAPI unsigned int rtaudio_get_device_id(rtaudio_t audio, int i);
 RTAUDIOAPI rtaudio_device_info_t rtaudio_get_device_info(rtaudio_t audio,
                                                          unsigned int id);
 
+//! Copies the identifier that the system gives to a device into \c uid,
+//! a buffer of \c size bytes, as a null-terminated UTF-8 string.
+//! \return the length of the identifier without the terminator, or 0 if
+//! the device or its identifier does not exist.  An identifier is never
+//! cut: if \c size is not greater than the returned length, \c uid is
+//! set to an empty string.  See \ref RtAudio::DeviceInfo.
+RTAUDIOAPI unsigned int rtaudio_get_device_uid(rtaudio_t audio, unsigned int id,
+                                               char *uid, unsigned int size);
+
 //! Returns the device id of the default output device.  See \ref
 //! RtAudio::getDefaultOutputDevice().
 RTAUDIOAPI unsigned int rtaudio_get_default_output_device(rtaudio_t audio);

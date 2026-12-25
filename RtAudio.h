@@ -293,6 +293,23 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   };
 
   //! The public device information structure for returning queried values.
+  /*!
+    The \c ID member is a number that is only valid for one instance of
+    RtAudio.  The \c uid member is the identifier that the system itself
+    uses, so that an application can save it and find the same device
+    later: after a restart, and after the device was unplugged and
+    plugged in again.  It is only comparable within one API:
+
+    - CoreAudio: the device UID.
+    - WASAPI: the endpoint ID string (the input and the output of one
+      device are two endpoints).
+    - ALSA: the name of the PCM, with the ID of the card and not its number.
+    - PulseAudio: the name of the sink, or of the source for a device
+      without output.
+    - PipeWire: the name of the device (\c device.name).
+    - Jack: the name of the client that has the ports.
+    - All others: empty, which means that there is no such identifier.
+  */
   struct DeviceInfo {
     unsigned int ID{};              /*!< Device ID used to specify a device to RtAudio. */
     std::string name;               /*!< Character string device name. */
@@ -305,6 +322,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     unsigned int currentSampleRate{};   /*!< Current sample rate, system sample rate as currently configured. */
     unsigned int preferredSampleRate{}; /*!< Preferred sample rate, e.g. for WASAPI the system sample rate. */
     RtAudioFormat nativeFormats{};  /*!< Bit mask of supported data formats. */
+    std::string uid;                /*!< Identifier that the system gives to the device, in UTF-8 (empty if it gives none). */
   };
 
   //! The structure for specifying input or output stream parameters.
