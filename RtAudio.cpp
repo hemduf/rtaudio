@@ -320,6 +320,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
   // This function is intended for internal use only.  It must be
   // public because it is called by the internal callback handler,
@@ -3462,6 +3463,7 @@ struct JackHandle {
   jack_client_t *client;
   jack_port_t **ports[2];
   std::string deviceName[2];
+  jack_time_t inputTime;     // of the cycle whose input the user buffer has, or 0; only for the process thread
   std::atomic<bool> xrun[2]; // set by the JACK xrun callback, read and cleared by callbackEvent()
   pthread_cond_t condition;
   std::atomic<int> drainCounter; // Tracks callback counts when draining; shared with the JACK process thread
@@ -3477,7 +3479,7 @@ struct JackHandle {
   pthread_mutex_t *mutex; // stream_.mutex
 
   JackHandle()
-    :client(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), notices(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
+    :client(0), inputTime(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), notices(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
 };
 
 std::string escapeJackPortRegex(std::string &str)
@@ -4078,6 +4080,7 @@ RtAudioErrorType RtApiJack :: startStream( void )
   // never sees these being written concurrently.
   handle->drainCounter = 0;
   handle->internalDrain = false;
+  handle->inputTime = 0;
   handle->closing = false;
   MUTEX_LOCK( &stream_.mutex );
   handle->drained = false;
@@ -4264,6 +4267,39 @@ bool RtApiJack :: callbackEvent( unsigned long nframes )
   return result;
 }
 
+// The time at which this cycle began, in microseconds, or zero.
+static jack_time_t jackCycle( jack_client_t *client )
+{
+  jack_nframes_t frame;
+  jack_time_t begin, end;
+  float period;
+  return jack_get_cycle_times( client, &frame, &begin, &end, &period ) == 0 ? begin : 0;
+}
+
+RtAudio::StreamTimestamps RtApiJack :: getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
+    const JackHandle *handle = (const JackHandle *) stream_.apiHandle;
+    // On most systems the clock of JACK is the steady clock, in microseconds.
+    // JACK can be built with another one, so compare the two now.
+    const unsigned long long before = steadyNanoseconds(), jack = jack_get_time() * 1000ull, after = steadyNanoseconds();
+    const bool same = jack + 1000 > before && jack <= after;
+    const double offset = same ? 0 : (double) (long long) ( before - jack ) + 0.5 * (double) ( after - before );
+
+    jack_latency_range_t latency;
+    if ( stream_.mode != INPUT ) {
+      jack_port_get_latency_range( handle->ports[0][0], JackPlaybackLatency, &latency );
+      setTime( times.hasOutputTime, times.outputTime, jackCycle( handle->client ) * 1000ull,
+               offset + latency.max * 1e9 / stream_.sampleRate );
+    }
+    if ( stream_.mode != OUTPUT ) {
+      jack_port_get_latency_range( handle->ports[1][0], JackCaptureLatency, &latency );
+      setTime( times.hasInputTime, times.inputTime, handle->inputTime * 1000ull,
+               offset - latency.max * 1e9 / stream_.sampleRate );
+    }
+  } );
+}
+
 // "written" becomes true when the output ports have got their samples.
 bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
 {
@@ -4308,8 +4344,12 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
       status |= RTAUDIO_INPUT_OVERFLOW;
       handle->xrun[1] = false;
     }
-    int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
-                                  stream_.bufferSize, streamTime, status, info->userData );
+    int cbReturnValue;
+    {
+      TimesScope times( *guard_ );
+      cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
+                                stream_.bufferSize, streamTime, status, info->userData );
+    }
     if ( cbReturnValue == 2 ) {
       // If an external stopStream() started a drain meanwhile, it is
       // waiting; we are aborting, so wake it now.
@@ -4377,6 +4417,7 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
         memcpy( &stream_.userBuffer[1][i*bufferBytes], jackbuffer, bufferBytes );
       }
     }
+    handle->inputTime = jackCycle( handle->client ); // the next callback gets this input
   }
 
  unlock:
