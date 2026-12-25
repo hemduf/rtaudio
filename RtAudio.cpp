@@ -404,6 +404,7 @@ public:
   std::vector<std::pair<std::string, unsigned int>> deviceIdPairs_;
   
   void probeDevices( void ) override;
+  RtAudioErrorType streamFailed( int result );
   bool probeDeviceInfo( RtAudio::DeviceInfo &info, std::string name );
   bool probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels, 
                         unsigned int firstChannel, unsigned int sampleRate,
@@ -863,6 +864,12 @@ void RtApi :: detachGuard( void )
 // thread that is neither the audio thread nor one of the application.
 void RtApi :: closeLostStream( std::shared_ptr<StreamGuard> guard, unsigned long stream )
 {
+#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
+  // The audio thread starts this one, and passes on its realtime priority.
+  struct sched_param normal = {};
+  pthread_setschedparam( pthread_self(), SCHED_OTHER, &normal );
+#endif
+
   std::unique_lock<std::recursive_mutex> lock( guard->mutex );
   while ( guard->reporting ) guard->idle.wait( lock );
 
@@ -8267,6 +8274,12 @@ struct AlsaHandle {
 
 static void *alsaCallbackHandler( void * ptr );
 
+// ALSA has no notice for a device that is gone: every call on it fails.
+static bool alsaDeviceIsLost( snd_pcm_t *handle, int result )
+{
+  return result == -ENODEV || ( result < 0 && snd_pcm_state( handle ) == SND_PCM_STATE_DISCONNECTED );
+}
+
 RtApiAlsa :: RtApiAlsa()
 {
   // Nothing to do here.
@@ -8274,6 +8287,7 @@ RtApiAlsa :: RtApiAlsa()
 
 RtApiAlsa :: ~RtApiAlsa()
 {
+  detachGuard();
   if ( stream_.state != STREAM_CLOSED ) closeStream();
 }
 
@@ -9098,6 +9112,17 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
  error:
   if ( apiInfo ) {
+    if ( stream_.callbackInfo.isRunning ) {
+      // The callback thread started for the first half of a duplex stream is
+      // waiting on runnable_cv: stop and join it before destroying the
+      // condition variable (as closeStream does).
+      stream_.callbackInfo.isRunning = false;
+      MUTEX_LOCK( &stream_.mutex );
+      apiInfo->runnable = true;
+      pthread_cond_signal( &apiInfo->runnable_cv );
+      MUTEX_UNLOCK( &stream_.mutex );
+      pthread_join( stream_.callbackInfo.thread, NULL );
+    }
     pthread_cond_destroy( &apiInfo->runnable_cv );
     bool pcm_closed = false;
     if ( apiInfo->handles[0] ) {
@@ -9138,6 +9163,7 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
 void RtApiAlsa :: closeStream()
 {
+  StreamLock lock( guard_ );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiAlsa::closeStream(): no open stream to close!";
     error( RTAUDIO_WARNING );
@@ -9199,6 +9225,7 @@ RtAudioErrorType RtApiAlsa :: startStream()
 {
   // This method calls snd_pcm_prepare if the device isn't already in that state.
 
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
       errorText_ = "RtApiAlsa::startStream(): the stream is already running!";
@@ -9251,12 +9278,13 @@ RtAudioErrorType RtApiAlsa :: startStream()
   pthread_cond_signal( &apiInfo->runnable_cv );
   MUTEX_UNLOCK( &stream_.mutex );
 
-  if ( result < 0 ) return error( RTAUDIO_SYSTEM_ERROR );
+  if ( result < 0 ) return streamFailed( result );
   return RTAUDIO_NO_ERROR;
 }
 
 RtAudioErrorType RtApiAlsa :: stopStream()
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiAlsa::stopStream(): the stream is already stopped!";
@@ -9296,12 +9324,13 @@ RtAudioErrorType RtApiAlsa :: stopStream()
   apiInfo->runnable = false; // fixes high CPU usage when stopped
   MUTEX_UNLOCK( &stream_.mutex );
 
-  if ( result < 0 ) return error( RTAUDIO_SYSTEM_ERROR );
+  if ( result < 0 ) return streamFailed( result );
   return RTAUDIO_NO_ERROR;
 }
 
 RtAudioErrorType RtApiAlsa :: abortStream()
 {
+  StreamLock lock( guard_ );
   if ( stream_.state != STREAM_RUNNING ) {
     if ( stream_.state == STREAM_STOPPED )
       errorText_ = "RtApiAlsa::abortStream(): the stream is already stopped!";
@@ -9338,12 +9367,27 @@ RtAudioErrorType RtApiAlsa :: abortStream()
   apiInfo->runnable = false; // fixes high CPU usage when stopped
   MUTEX_UNLOCK( &stream_.mutex );
 
-  if ( result < 0 ) return error( RTAUDIO_SYSTEM_ERROR );
+  if ( result < 0 ) return streamFailed( result );
   return RTAUDIO_NO_ERROR;
+}
+
+// The result of a function that could not control the stream.
+RtAudioErrorType RtApiAlsa :: streamFailed( int result )
+{
+  AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
+  for ( int i=0; i<2; i++ ) {
+    if ( apiInfo->handles[i] && alsaDeviceIsLost( apiInfo->handles[i], result ) ) {
+      errorStream_.str("");
+      reportLostDevice( guard_, guard_->stream );
+      return RTAUDIO_DEVICE_DISCONNECT;
+    }
+  }
+  return error( RTAUDIO_SYSTEM_ERROR );
 }
 
 void RtApiAlsa :: callbackEvent()
 {
+  CallbackScope scope( *guard_ );
   AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
   if ( stream_.state == STREAM_STOPPED ) {
     MUTEX_LOCK( &stream_.mutex );
@@ -9422,6 +9466,7 @@ void RtApiAlsa :: callbackEvent()
     }
 
     if ( result < (int) stream_.bufferSize ) {
+      if ( alsaDeviceIsLost( handle[1], result ) ) goto lost;
       // Either an error or overrun occurred.
       if ( result == -EPIPE ) {
         snd_pcm_state_t state = snd_pcm_state( handle[1] );
@@ -9492,6 +9537,7 @@ void RtApiAlsa :: callbackEvent()
     }
 
     if ( result < (int) stream_.bufferSize ) {
+      if ( alsaDeviceIsLost( handle[0], result ) ) goto lost;
       // Either an error or underrun occurred.
       if ( result == -EPIPE ) {
         snd_pcm_state_t state = snd_pcm_state( handle[0] );
@@ -9528,6 +9574,13 @@ void RtApiAlsa :: callbackEvent()
 
   RtApi::tickStreamTime();
   if ( doStopStream == 1 ) this->stopStream();
+  return;
+
+ lost:
+  // This thread ends here, and closeStream() joins it.
+  stream_.callbackInfo.isRunning = false;
+  MUTEX_UNLOCK( &stream_.mutex );
+  reportLostDevice( guard_, guard_->stream );
 }
 
 static void *alsaCallbackHandler( void *ptr )

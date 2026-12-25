@@ -1,0 +1,303 @@
+/******************************************/
+/*
+  alsalost.cpp
+
+  Checks what RtAudio does when an ALSA device is gone, without a sound
+  card: the functions below stand in front of those of the ALSA library.
+  The device is its "null" plug-in, and from a chosen moment on every call
+  on it gives -ENODEV, as the kernel does for a card that was unplugged.
+*/
+/******************************************/
+
+#include "RtAudio.h"
+
+#include <alsa/asoundlib.h>
+#include <dlfcn.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+
+static std::atomic<bool> gone( false );
+static std::atomic<bool> noInput( false );
+static std::atomic<int> opened( 0 );
+
+template <typename Function> static Function next( const char *name )
+{
+  return reinterpret_cast<Function>( dlsym( RTLD_NEXT, name ) );
+}
+
+extern "C" {
+
+int snd_ctl_open( snd_ctl_t **ctl, const char *name, int )
+{
+  *ctl = NULL;
+  return strcmp( name, "default" ) == 0 ? 0 : -ENOENT;
+}
+
+int snd_ctl_close( snd_ctl_t * ) { return 0; }
+
+int snd_card_next( int *card ) { *card = -1; return 0; }
+
+int snd_pcm_open( snd_pcm_t **pcm, const char *, snd_pcm_stream_t stream, int mode )
+{
+  if ( gone || ( noInput && stream == SND_PCM_STREAM_CAPTURE ) ) return -ENODEV;
+  static auto original = next<int ( * )( snd_pcm_t **, const char *, snd_pcm_stream_t, int )>( "snd_pcm_open" );
+  const int result = original( pcm, "null", stream, mode );
+  if ( result == 0 ) opened++;
+  return result;
+}
+
+int snd_pcm_close( snd_pcm_t *pcm )
+{
+  static auto original = next<int ( * )( snd_pcm_t * )>( "snd_pcm_close" );
+  opened--;
+  return original( pcm );
+}
+
+static snd_pcm_sframes_t transfer( snd_pcm_uframes_t frames )
+{
+  std::this_thread::sleep_for( std::chrono::microseconds( 500 ) );
+  if ( gone ) return -ENODEV;
+  return (snd_pcm_sframes_t) frames;
+}
+
+snd_pcm_sframes_t snd_pcm_writei( snd_pcm_t *, const void *, snd_pcm_uframes_t frames ) { return transfer( frames ); }
+snd_pcm_sframes_t snd_pcm_readi( snd_pcm_t *, void *, snd_pcm_uframes_t frames ) { return transfer( frames ); }
+
+int snd_pcm_prepare( snd_pcm_t *pcm )
+{
+  if ( gone ) return -ENODEV;
+  static auto original = next<int ( * )( snd_pcm_t * )>( "snd_pcm_prepare" );
+  return original( pcm );
+}
+
+int snd_pcm_drain( snd_pcm_t *pcm )
+{
+  if ( gone ) return -ENODEV;
+  static auto original = next<int ( * )( snd_pcm_t * )>( "snd_pcm_drain" );
+  return original( pcm );
+}
+
+int snd_pcm_drop( snd_pcm_t *pcm )
+{
+  if ( gone ) return -ENODEV;
+  static auto original = next<int ( * )( snd_pcm_t * )>( "snd_pcm_drop" );
+  return original( pcm );
+}
+
+} // extern "C"
+
+static int failures = 0;
+#define CHECK( condition ) \
+  do { if ( !( condition ) ) { failures++; std::cout << "FAILED, line " << __LINE__ << ": " #condition << std::endl; } } while ( 0 )
+
+static void sleepMs( int ms ) { std::this_thread::sleep_for( std::chrono::milliseconds( ms ) ); }
+
+template <typename Condition> static bool waitFor( Condition condition )
+{
+  for ( int i=0; i<3000; i++ ) {
+    if ( condition() ) return true;
+    sleepMs( 1 );
+  }
+  return false;
+}
+
+struct Events {
+  std::atomic<int> callbacks, lost, others, inside, sleep, result;
+  std::atomic<bool> insideAtReport;
+  std::string text;
+  Events() : callbacks( 0 ), lost( 0 ), others( 0 ), inside( 0 ), sleep( 0 ), result( 0 ), insideAtReport( false ) {}
+
+  RtAudioErrorCallback errors()
+  {
+    return [this]( RtAudioErrorType type, const std::string &message ) {
+      if ( type != RTAUDIO_DEVICE_DISCONNECT ) { text = message; others++; return; }
+      insideAtReport = inside > 0;
+      lost++;
+    };
+  }
+};
+
+static int callback( void *, void *, unsigned int, double, RtAudioStreamStatus, void *data )
+{
+  Events *events = static_cast<Events *>( data );
+  events->inside++;
+  if ( events->sleep ) sleepMs( events->sleep );
+  events->callbacks++;
+  const int result = events->result;
+  events->inside--;
+  return result;
+}
+
+enum { OUTPUT = 1, INPUT = 2 };
+
+static RtAudioErrorType open( RtAudio &audio, Events &events, int directions, const std::string &name = "" )
+{
+  RtAudio::StreamParameters output, input;
+  output.deviceId = audio.getDefaultOutputDevice();
+  output.nChannels = 2;
+  input.deviceId = audio.getDefaultInputDevice();
+  input.nChannels = 2;
+  unsigned int frames = 256;
+  RtAudio::StreamOptions options;
+  options.streamName = name;
+  return audio.openStream( directions & OUTPUT ? &output : NULL, directions & INPUT ? &input : NULL,
+                           RTAUDIO_FLOAT32, 48000, &frames, callback, &events, &options );
+}
+
+static void checkLost( RtAudio &audio, Events &events )
+{
+  CHECK( waitFor( [&] { return events.lost > 0; } ) );
+  CHECK( !audio.isStreamOpen() );
+  CHECK( !events.insideAtReport );
+  const int callbacks = events.callbacks;
+  sleepMs( 50 );
+  CHECK( events.callbacks == callbacks );
+  CHECK( events.lost == 1 );
+  CHECK( opened == 0 );
+  gone = false;
+}
+
+int main()
+{
+  for ( int directions = OUTPUT; directions <= ( OUTPUT | INPUT ); directions++ ) {
+    std::cout << "loss while the stream runs, directions " << directions << std::endl;
+    Events events;
+    RtAudio audio( RtAudio::LINUX_ALSA, events.errors() );
+    CHECK( open( audio, events, directions ) == RTAUDIO_NO_ERROR );
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return events.callbacks > 10; } ) );
+    CHECK( events.lost == 0 );
+    events.others = 0; // a duplex stream of the null plug-in cannot be linked
+    gone = true;
+    checkLost( audio, events );
+    CHECK( events.others == 0 );
+    // The same object opens the device again.
+    CHECK( open( audio, events, directions ) == RTAUDIO_NO_ERROR );
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    const int callbacks = events.callbacks;
+    CHECK( waitFor( [&] { return events.callbacks > callbacks + 10; } ) );
+    audio.closeStream();
+    CHECK( opened == 0 );
+  }
+
+  std::cout << "loss while the callback runs" << std::endl;
+  for ( int result = 0; result <= 2; result++ ) {
+    Events events;
+    RtAudio audio( RtAudio::LINUX_ALSA, events.errors() );
+    CHECK( open( audio, events, OUTPUT ) == RTAUDIO_NO_ERROR );
+    events.sleep = 100;
+    events.result = result;
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return events.inside > 0; } ) );
+    gone = true;
+    checkLost( audio, events );
+  }
+
+  std::cout << "loss of a stopped stream" << std::endl;
+  {
+    Events events;
+    RtAudio audio( RtAudio::LINUX_ALSA, events.errors() );
+    CHECK( open( audio, events, OUTPUT ) == RTAUDIO_NO_ERROR );
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+    gone = true;
+    CHECK( audio.startStream() == RTAUDIO_DEVICE_DISCONNECT );
+    checkLost( audio, events );
+  }
+
+  std::cout << "loss when the stream stops" << std::endl;
+  for ( int abort = 0; abort < 2; abort++ ) {
+    Events events;
+    RtAudio audio( RtAudio::LINUX_ALSA, events.errors() );
+    CHECK( open( audio, events, OUTPUT ) == RTAUDIO_NO_ERROR );
+    events.sleep = 50;
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return events.inside > 0; } ) );
+    gone = true;
+    CHECK( ( abort ? audio.abortStream() : audio.stopStream() ) == RTAUDIO_DEVICE_DISCONNECT );
+    checkLost( audio, events );
+  }
+
+  std::cout << "loss when the stream closes" << std::endl;
+  for ( int round = 0; round < 200; round++ ) {
+    Events events;
+    {
+      RtAudio audio( RtAudio::LINUX_ALSA, events.errors() );
+      CHECK( open( audio, events, OUTPUT ) == RTAUDIO_NO_ERROR );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      std::thread unplug( [round] {
+        std::this_thread::sleep_for( std::chrono::microseconds( round * 10 ) );
+        gone = true;
+      } );
+      std::this_thread::sleep_for( std::chrono::microseconds( 2000 - round * 5 ) );
+      if ( round % 2 && audio.isStreamOpen() ) audio.closeStream();
+      unplug.join();
+    }
+    CHECK( events.lost <= 1 );
+    CHECK( events.inside == 0 );
+    CHECK( opened == 0 );
+    gone = false;
+  }
+
+  std::cout << "loss while a duplex stream opens" << std::endl;
+  {
+    Events events;
+    RtAudio audio( RtAudio::LINUX_ALSA, events.errors() );
+    audio.getDeviceIds();
+    noInput = true;
+    CHECK( open( audio, events, OUTPUT | INPUT ) == RTAUDIO_SYSTEM_ERROR );
+    CHECK( events.text.find( "won't open for input" ) != std::string::npos );
+    CHECK( !audio.isStreamOpen() );
+    CHECK( opened == 0 );
+    noInput = false;
+    CHECK( open( audio, events, OUTPUT | INPUT ) == RTAUDIO_NO_ERROR );
+  }
+  CHECK( opened == 0 );
+
+  std::cout << "another stream from the error callback" << std::endl;
+  {
+    Events events;
+    std::unique_ptr<RtAudio> audio;
+    std::atomic<bool> reopened( false );
+    audio.reset( new RtAudio( RtAudio::LINUX_ALSA, [&]( RtAudioErrorType type, const std::string & ) {
+      if ( type != RTAUDIO_DEVICE_DISCONNECT ) return;
+      gone = false;
+      if ( open( *audio, events, OUTPUT ) == RTAUDIO_NO_ERROR && audio->startStream() == RTAUDIO_NO_ERROR )
+        reopened = true;
+    } ) );
+    CHECK( open( *audio, events, OUTPUT ) == RTAUDIO_NO_ERROR );
+    CHECK( audio->startStream() == RTAUDIO_NO_ERROR );
+    gone = true;
+    CHECK( waitFor( [&] { return reopened.load(); } ) );
+    const int callbacks = events.callbacks;
+    CHECK( waitFor( [&] { return events.callbacks > callbacks + 5; } ) );
+  }
+  CHECK( opened == 0 );
+
+  std::cout << "destruction in the error callback" << std::endl;
+  {
+    Events events;
+    RtAudio *audio = 0;
+    std::atomic<bool> destroyed( false );
+    audio = new RtAudio( RtAudio::LINUX_ALSA, [&]( RtAudioErrorType type, const std::string & ) {
+      if ( type != RTAUDIO_DEVICE_DISCONNECT ) return;
+      delete audio;
+      destroyed = true;
+    } );
+    CHECK( open( *audio, events, OUTPUT ) == RTAUDIO_NO_ERROR );
+    CHECK( audio->startStream() == RTAUDIO_NO_ERROR );
+    gone = true;
+    CHECK( waitFor( [&] { return destroyed.load(); } ) );
+    CHECK( opened == 0 );
+    gone = false;
+  }
+
+  std::cout << ( failures ? "failed" : "passed" ) << std::endl;
+  return failures ? 1 : 0;
+}

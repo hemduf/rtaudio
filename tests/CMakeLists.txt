@@ -99,7 +99,16 @@ target_link_libraries(testall ${LIBRTAUDIO} ${LINKLIBS})
 add_executable(teststops teststops.cpp)
 target_link_libraries(teststops ${LIBRTAUDIO} ${LINKLIBS})
 
+add_executable(devicelost devicelost.cpp)
+target_link_libraries(devicelost ${LIBRTAUDIO} ${LINKLIBS})
+
 add_test(NAME apinames COMMAND apinames)
+
+if (RTAUDIO_API_ALSA)
+    add_executable(alsalost alsalost.cpp)
+    target_link_libraries(alsalost ${LIBRTAUDIO} ${LINKLIBS} ${CMAKE_DL_LIBS})
+    add_test(NAME alsalost COMMAND alsalost)
+endif()
 
 if (RTAUDIO_API_CORE)
     add_executable(coredevice coredevice.cpp)

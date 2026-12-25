@@ -250,6 +250,14 @@ enum RtAudioErrorType {
 /*!
     \param type Type of error.
     \param errorText Error description.
+
+    #RTAUDIO_DEVICE_DISCONNECT is reported once for a stream whose device
+    is gone, after the stream was closed.  With CoreAudio, WASAPI, ALSA,
+    PulseAudio and PipeWire, the callback then runs on a thread of its
+    own, never on the audio thread.  It may open another stream, or
+    destroy the RtAudio object.  If another thread destroys the object at
+    that moment, it waits until the callback has returned, so the callback
+    must not wait for that thread.
  */
 typedef std::function<void(RtAudioErrorType type,
                            const std::string &errorText )>

@@ -8,3 +8,14 @@ playsaw = executable('playsaw', 'playsaw.cpp', dependencies: rtaudio_dep)
 record = executable('record', 'record.cpp', dependencies: rtaudio_dep)
 testall = executable('testall', 'testall.cpp', dependencies: rtaudio_dep)
 teststops = executable('teststops', 'teststops.cpp', dependencies: rtaudio_dep)
+devicelost = executable('devicelost', 'devicelost.cpp', dependencies: rtaudio_dep)
+
+if alsa_dep.found()
+	alsalost = executable('alsalost', 'alsalost.cpp', dependencies: [rtaudio_dep, alsa_dep, compiler.find_library('dl', required: false)])
+	test('ALSA device loss', alsalost)
+endif
+
+if core_dep.found()
+	coredevice = executable('coredevice', 'coredevice.cpp', dependencies: [rtaudio_dep, core_dep])
+	test('CoreAudio device', coredevice, is_parallel: false, timeout: 60)
+endif
