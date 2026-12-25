@@ -548,6 +548,7 @@ private:
                                  pw_stream_state state, const char *error );
 
   static void inputAddBuffer( void *data, pw_buffer *buffer );
+  static void outputAddBuffer( void *data, pw_buffer *buffer );
 
   static void processInput( void *data );
   static void processOutput( void *data );
@@ -595,7 +596,31 @@ private:
 
   pw_link *link = nullptr;
 
-  void *inputBuffer = nullptr;
+  // the buffers for the user's callback where those of PipeWire do not fit:
+  // the input of a duplex stream, which the output callback needs, and
+  // non-interleaved channels, which PipeWire has in a buffer for each.
+  // they grow on one thread while another can use them: read the capacity
+  // before the data, which is then at least as large.
+  struct Staging
+  {
+    std::atomic<char *> data { nullptr };
+    std::atomic<size_t> capacity { 0 };
+    std::vector<char *> old;
+
+    void reserve( size_t size );
+    void clear();
+  };
+
+  Staging staging[2];
+  size_t inputFrames = 0;
+
+  // cycles of silence to play before the stream stops, so that the last buffer
+  // of the callback is heard; -1 if the callback did not ask for the end.
+  int finishing = -1;
+
+  bool finished();
+  void handleResult( int result );
+  void fitInput( size_t &frames );
 
   // tell when the device or the server goes away.
   static void globalFound( void *data, uint32_t id, uint32_t permissions,
@@ -12359,6 +12384,7 @@ RtApiPipe :: RtApiPipe()
   
   outputEvents.version = PW_VERSION_STREAM_EVENTS;
   outputEvents.process = processOutput;
+  outputEvents.add_buffer = outputAddBuffer;
 
   registryEvents.version = PW_VERSION_REGISTRY_EVENTS;
   registryEvents.global = globalFound;
@@ -12500,9 +12526,9 @@ void RtApiPipe :: closeStream( void )
 
   pw_thread_loop_destroy( loop );
 
-  free( inputBuffer );
-
-  inputBuffer = nullptr;
+  staging[0].clear();
+  staging[1].clear();
+  inputFrames = 0;
 
   input = nullptr;
   output = nullptr;
@@ -12518,6 +12544,9 @@ void RtApiPipe :: closeStream( void )
 RtAudioErrorType RtApiPipe :: startStream( void )
 {
   StreamLock lock( guard_ );
+
+  // The callback asked for a stop, and the thread for it did not run yet.
+  if ( stream_.state == STREAM_STOPPING ) stopStream();
 
   if ( stream_.state != STREAM_STOPPED )
   {
@@ -12550,6 +12579,7 @@ RtAudioErrorType RtApiPipe :: startStream( void )
 
   else
   {
+    finishing = -1;
     stream_.state = STREAM_RUNNING;
     stream_.callbackInfo.isRunning = true;
 
@@ -12705,20 +12735,103 @@ void RtApiPipe :: inputStateChanged( void *data, pw_stream_state old,
   }
 }
 
-// this callback runs when an internal buffer is allocated for the input stream
-// (if created), allowing RtAudio to allocate an equivalent buffer to pass
-// input data into the output callback for duplex streams. this buffer cannot
-// be pre-allocated when the stream is created, because PipeWire may request
-// a larger buffer size than expected as the program runs.
+void RtApiPipe :: Staging :: reserve( size_t size )
+{
+  if ( size <= capacity )
+  {
+    return;
+  }
+
+  char *larger = (char *)calloc( size, 1 );
+
+  if ( !larger )
+  {
+    return;
+  }
+
+  if ( data )
+  {
+    // the audio callback may still use it.
+    old.push_back( data );
+  }
+
+  data = larger;
+  capacity = size;
+}
+
+void RtApiPipe :: Staging :: clear()
+{
+  for ( char *buffer : old )
+  {
+    free( buffer );
+  }
+
+  free( data );
+
+  old.clear();
+  data = nullptr;
+  capacity = 0;
+}
+
+// these callbacks run when an internal buffer is allocated for a stream. our
+// own buffers cannot be allocated when the stream is created, because PipeWire
+// may request a larger buffer size than expected as the program runs.
 void RtApiPipe :: inputAddBuffer( void *data, pw_buffer *buffer )
 {
-  ((RtApiPipe *)data)->inputBuffer = malloc( buffer->buffer->datas[0].maxsize );
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  if ( api->output || !api->stream_.deviceInterleaved[1] )
+  {
+    api->staging[1].reserve( (size_t)buffer->buffer->datas[0].maxsize * buffer->buffer->n_datas );
+  }
+}
+
+void RtApiPipe :: outputAddBuffer( void *data, pw_buffer *buffer )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  if ( !api->stream_.deviceInterleaved[0] )
+  {
+    api->staging[0].reserve( (size_t)buffer->buffer->datas[0].maxsize * buffer->buffer->n_datas );
+  }
+}
+
+// true if the user's callback must not be called any more.
+bool RtApiPipe :: finished()
+{
+  if ( stream_.state != STREAM_RUNNING )
+  {
+    return true;
+  }
+
+  if ( finishing > 0 && --finishing == 0 )
+  {
+    stopFromCallback();
+  }
+
+  return finishing >= 0;
+}
+
+// the stream cannot be stopped from here, because that waits for this thread.
+void RtApiPipe :: handleResult( int result )
+{
+  if ( result == 1 )
+  {
+    finishing = output ? 2 : 0;
+  }
+
+  if ( result == 2 || ( result == 1 && !output ) )
+  {
+    finishing = 0;
+
+    stopFromCallback();
+  }
 }
 
 // this is the audio callback for input streams. if an output stream exists,
 // this callback writes the input data into a separate buffer that will be read
 // by the upcoming output callback. otherwise, it calls the user's audio
-// callback with the internal input data.
+// callback with the input data.
 void RtApiPipe :: processInput( void *data )
 {
   RtApiPipe *api = (RtApiPipe *)data;
@@ -12727,37 +12840,61 @@ void RtApiPipe :: processInput( void *data )
 
   pw_buffer *input = pw_stream_dequeue_buffer( api->input );
 
+  if ( !input )
+  {
+    return;
+  }
+
+  const spa_buffer &source = *input->buffer;
+  Staging &staging = api->staging[1];
+
+  const size_t size = api->formatBytes( api->stream_.deviceFormat[1] );
+  const size_t stride = size * api->stream_.nDeviceChannels[1];
+  const bool planar = !api->stream_.deviceInterleaved[1];
+
+  size_t frames = source.datas[0].data ? source.datas[0].chunk->size / ( planar ? size : stride ) : 0;
+  void *samples = source.datas[0].data;
+
+  if ( api->output || planar )
+  {
+    frames = std::min( frames, staging.capacity / stride );
+    samples = staging.data;
+
+    if ( planar )
+    {
+      const size_t channels = std::min<size_t>( source.n_datas, api->stream_.nDeviceChannels[1] );
+
+      for ( size_t i = 0; frames && i < channels; i++ )
+      {
+        memcpy( staging.data + i * frames * size, source.datas[i].data, frames * size );
+      }
+    }
+
+    else if ( frames )
+    {
+      memcpy( staging.data, source.datas[0].data, frames * stride );
+    }
+  }
+
+  int result = 0;
+
   if ( api->output )
   {
-    memcpy( api->inputBuffer, input->buffer->datas[0].data, input->buffer->datas[0].chunk->size );
-
-    pw_stream_queue_buffer( api->input, input );
+    api->inputFrames = frames;
   }
 
-  else
+  else if ( frames && !api->finished() )
   {
-    const unsigned int size = api->formatBytes( api->stream_.deviceFormat[1] );
-    const unsigned int stride = size * api->stream_.nDeviceChannels[1];
-
     CallbackInfo &info = api->stream_.callbackInfo;
 
-    const int result = info.callback( nullptr, input->buffer->datas[0].data,
-                                      input->buffer->datas[0].chunk->size / stride,
-                                      input->time, api->stream_.streamTime,
-                                      info.userData );
-
-    pw_stream_queue_buffer( api->input, input );
-
-    if (result == 1)
-    {
-      api->stopStream();
-    }
-
-    if (result == 2)
-    {
-      api->abortStream();
-    }
+    result = info.callback( nullptr, samples, frames,
+                            input->time, api->stream_.streamTime,
+                            info.userData );
   }
+
+  pw_stream_queue_buffer( api->input, input );
+
+  api->handleResult( result );
 }
 
 // this is the audio callback for output streams. since it runs second for
@@ -12776,40 +12913,109 @@ void RtApiPipe :: processOutput( void *data )
 
   pw_buffer *output = pw_stream_dequeue_buffer( api->output );
 
-  if ( !output || ( api->input && !api->inputBuffer ) )
+  if ( !output )
   {
-    pw_stream_queue_buffer( api->output, output );
-
     return;
   }
 
-  void *dest = output->buffer->datas[0].data;
+  spa_buffer &target = *output->buffer;
 
-  const unsigned int size = api->formatBytes( api->stream_.deviceFormat[0] );
+  const size_t size = api->formatBytes( api->stream_.deviceFormat[0] );
+  const size_t channels = api->stream_.nDeviceChannels[0];
+  const bool planar = !api->stream_.deviceInterleaved[0];
+  const size_t step = planar ? size : size * channels;
 
-  CallbackInfo &info = api->stream_.callbackInfo;
+  // the server asks for a number of frames, or for none in particular.
+  size_t frames = output->requested ? output->requested : api->stream_.bufferSize;
 
-  const int result = info.callback( dest, api->inputBuffer, output->requested,
-                                    output->time, api->stream_.streamTime,
-                                    info.userData );
+  frames = target.datas[0].data ? std::min<size_t>( frames, target.datas[0].maxsize / step ) : 0;
 
-  const int32_t stride = size * api->stream_.nDeviceChannels[0];
+  char *samples = (char *)target.datas[0].data;
 
-  output->buffer->datas[0].chunk->offset = 0;
-  output->buffer->datas[0].chunk->stride = stride;
-  output->buffer->datas[0].chunk->size = output->requested * stride;
+  if ( planar )
+  {
+    frames = std::min( frames, api->staging[0].capacity / ( size * channels ) );
+    samples = api->staging[0].data;
+  }
+
+  if ( api->input )
+  {
+    api->fitInput( frames );
+  }
+
+  int result = 0;
+
+  if ( frames && api->finished() )
+  {
+    memset( samples, 0, frames * size * channels );
+  }
+
+  else if ( frames )
+  {
+    CallbackInfo &info = api->stream_.callbackInfo;
+
+    result = info.callback( samples, api->input ? api->staging[1].data.load() : nullptr, frames,
+                            output->time, api->stream_.streamTime,
+                            info.userData );
+  }
+
+  for ( size_t i = 0; i < target.n_datas; i++ )
+  {
+    if ( planar && frames && i < channels && target.datas[i].data )
+    {
+      memcpy( target.datas[i].data, samples + i * frames * size, frames * size );
+    }
+
+    target.datas[i].chunk->offset = 0;
+    target.datas[i].chunk->stride = step;
+    target.datas[i].chunk->size = frames * step;
+  }
 
   pw_stream_queue_buffer( api->output, output );
 
-  if (result == 1)
+  api->handleResult( result );
+}
+
+// gives the output callback as many frames of input as it has frames of
+// output. what the input did not deliver is silent.
+void RtApiPipe :: fitInput( size_t &frames )
+{
+  const size_t size = formatBytes( stream_.deviceFormat[1] );
+  const size_t channels = stream_.nDeviceChannels[1];
+  const size_t stride = size * channels;
+
+  frames = std::min( frames, staging[1].capacity / stride );
+
+  char *buffer = staging[1].data;
+
+  if ( frames == inputFrames || !frames )
   {
-    api->stopStream();
+    return;
   }
 
-  if (result == 2)
+  const size_t given = std::min( frames, inputFrames );
+
+  if ( stream_.deviceInterleaved[1] )
   {
-    api->abortStream();
+    memset( buffer + given * stride, 0, ( frames - given ) * stride );
   }
+
+  else
+  {
+    // move the channels to their new places, without writing over one that is
+    // still to be moved.
+    const bool larger = frames > inputFrames;
+
+    for ( size_t n = 0; n < channels; n++ )
+    {
+      const size_t i = larger ? channels - 1 - n : n;
+
+      memmove( buffer + i * frames * size, buffer + i * inputFrames * size, given * size );
+      memset( buffer + ( i * frames + given ) * size, 0, ( frames - given ) * size );
+    }
+  }
+
+  inputFrames = frames;
 }
 
 void RtApiPipe :: probeDevices( void )
@@ -12925,7 +13131,10 @@ void RtApiPipe :: probeDevices( void )
   for ( RtAudio::DeviceInfo& info : eventData.newInfos )
   {
     // all PipeWire streams run at 48000 Hz internally, but they are virtual,
-    // so they accept any sample rate and resample data as it is received.
+    // so they accept any sample rate and resample data as it is received. a
+    // device that was known before has the list already.
+    info.sampleRates.clear();
+
     for ( unsigned int i = 0; i < MAX_SAMPLE_RATES; i++ )
     {
       info.sampleRates.push_back( SAMPLE_RATES[i] );
