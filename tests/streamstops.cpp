@@ -22,6 +22,7 @@
 
 #include "RtAudio.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -288,12 +289,13 @@ static void testMemory()
 
 struct Signal {
   long total;                       // frames that the callback gives before it ends the stream
+  int result;                       // with which it ends the stream
   std::atomic<long> given, recorded;
   std::atomic<bool> begin;          // silence is played until then
   std::atomic<bool> after;          // a buffer from after the end was heard
   std::vector<float> heard;
   std::atomic<size_t> count;
-  Signal( long frames ) : total( frames ), given( 0 ), recorded( 0 ), begin( false ), after( false ), heard( 2 * frames ), count( 0 ) {}
+  Signal( long frames, int end ) : total( frames ), result( end ), given( 0 ), recorded( 0 ), begin( false ), after( false ), heard( 2 * frames ), count( 0 ) {}
 };
 
 // The level says which frame it is, also when the system changes the rate.
@@ -307,7 +309,7 @@ static int play( void *output, void *, unsigned int frames, double, RtAudioStrea
   }
   for ( unsigned int i=0; i<frames; i++, signal->given++ )
     samples[2*i] = samples[2*i+1] = signal->given < signal->total ? 0.25f + 0.2f * signal->given / signal->total : -0.25f;
-  return signal->given >= signal->total ? 1 : 0;
+  return signal->given >= signal->total ? signal->result : 0;
 }
 
 static int record( void *, void *input, unsigned int frames, double, RtAudioStreamStatus, void *data )
@@ -323,12 +325,12 @@ static int record( void *, void *input, unsigned int frames, double, RtAudioStre
 }
 
 // With the result 1, all that the callback has given is played, and then
-// nothing else.
-static void testEnd( const std::string &inputUid )
+// nothing else. With 2, the end may be cut, but nothing is played twice.
+static void testEnd( const std::string &inputUid, int result )
 {
-  std::cout << "end of the sound" << std::endl;
+  std::cout << "end of the sound, result " << result << std::endl;
   int complete = 0, disturbed = 0;
-  for ( int round=0; complete<5 && round<15; round++ ) {
+  for ( int round=0; complete<5 && round<10; round++ ) {
     Events events;
     RtAudio player( api, events.report() );
     RtAudio::StreamParameters output, input;
@@ -336,7 +338,7 @@ static void testEnd( const std::string &inputUid )
     output.nChannels = input.nChannels = 2;
     const unsigned int rate = player.getDeviceInfo( output.deviceId ).preferredSampleRate;
     unsigned int frames = 256, inputFrames = 256;
-    Signal signal( ( 40 + round ) * 256 );
+    Signal signal( ( 40 + round ) * 256, result );
     if ( !CHECK( player.openStream( &output, NULL, RTAUDIO_FLOAT32, rate, &frames, &play, &signal ) == RTAUDIO_NO_ERROR ) ) return;
     // With JACK, the player can be the input.
     RtAudio recorder( api, events.report() );
@@ -361,17 +363,40 @@ static void testEnd( const std::string &inputUid )
     if ( !CHECK( heard > 1000 ) ) continue;
     const auto position = [&]( long i ) { return ( signal.heard[i] - 0.25 ) / 0.2 * signal.total; };
     const long first = std::lround( position( heard / 2 ) - heard / 2 );
-    bool continuous = true;
-    for ( long i=edge; i<heard-edge; i++ ) continuous = continuous && std::fabs( position( i ) - first - i ) < 4;
+    long wrong = 0, where = 0;
+    for ( long i=edge; i<heard-edge; i++ )
+      if ( std::fabs( position( i ) - first - i ) >= 4 && wrong++ == 0 ) where = i;
     const long missing = signal.total - first - heard;
+    if ( result == 2 ) {
+      // Windows fades the sound out, so the level alone says nothing: a
+      // part that is played again also rises like the first time. The
+      // start is left out, because its edge can overshoot.
+      long again = 0;
+      double newest = position( heard / 2 );
+      for ( long i=heard/2+1; i<heard; i++ ) {
+        const double step = position( i ) - position( i-1 );
+        if ( position( i ) < newest - 4 && step > 0.5 && step < 1.5 ) ++again;
+        newest = std::max( newest, position( i ) );
+      }
+      std::cout << "  " << heard << " of " << signal.total << " frames, " << again << " played again" << std::endl;
+      if ( CHECK( again <= 4 ) ) ++complete;
+      continue;
+    }
     std::cout << "  " << heard << " of " << signal.total << " frames, " << first << " missing at the start, " << missing
-              << " at the end" << ( continuous ? "" : ", not continuous" ) << std::endl;
-    // A busy machine can lose samples in the middle. Such a round says
-    // nothing about the end and is done again; all others must be right.
-    if ( !continuous ) ++disturbed;
-    else if ( CHECK( std::labs( missing ) <= 4 && std::labs( first ) <= 4 ) ) ++complete;
+              << " at the end";
+    if ( wrong ) std::cout << ", " << wrong << " others in the middle, from " << where << ": " << std::lround( position( where ) - first );
+    std::cout << std::endl;
+    // A busy machine can lose samples in the middle, and at the start of the
+    // sound, because the stream runs before it. Such a round says nothing
+    // about the end and is done again; all others must be right, and at
+    // least half of all rounds.
+    // The loopback driver of Linux (snd-aloop) mixes up the last 200 frames
+    // or so when it drains, also for a program without RtAudio.
+    const bool driver = api == RtAudio::LINUX_ALSA && where >= heard - 512;
+    if ( ( wrong && !driver ) || std::labs( first ) > 4 ) ++disturbed;
+    else if ( CHECK( std::labs( missing ) <= 4 ) ) ++complete;
   }
-  std::cout << "  " << complete << " rounds complete, " << disturbed << " with lost samples in the middle" << std::endl;
+  std::cout << "  " << complete << " rounds complete, " << disturbed << " with samples lost before the end" << std::endl;
   CHECK( complete == 5 );
 }
 
@@ -412,7 +437,10 @@ int main( int argc, char *argv[] )
 #if defined(_WIN32)
   testMemory();
 #endif
-  if ( argc > 4 ) testEnd( argv[4] );
+  if ( argc > 4 ) {
+    testEnd( argv[4], 1 );
+    testEnd( argv[4], 2 );
+  }
 
   std::cout << ( failures ? "FAILED" : "passed" ) << std::endl;
   return failures ? 1 : 0;
