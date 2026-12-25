@@ -1601,12 +1601,16 @@ struct CoreQueue {
   std::vector<char> data;         // the blocks, and one more for the silence
   std::vector<UInt64> times;      // of the first frame of each block
   std::atomic<UInt64> directTime; // of the block in the buffer of the user
-  UInt32 reserve;                 // blocks that waited when the callback got the first one, or 0
+  // The rest is only for the output device.
+  UInt32 reserve;                 // blocks that must wait before a cycle, 0 at the start
+  UInt32 least;                   // blocks that waited at least, in this period
+  UInt32 count, period;           // blocks of this period so far, and of a whole one, about a second
+  bool filling;                   // the callback gets silence until the reserve waits
   bool given;                     // the callback has got a block since the start
 
-  CoreQueue() : mask( 0 ), blockBytes( 0 ) { cycle[0] = cycle[1] = 0; reset(); }
+  CoreQueue() : mask( 0 ), blockBytes( 0 ), period( 0 ) { cycle[0] = cycle[1] = 0; reset(); }
 
-  void reset( void ) { used = direct = given = false; head = tail = 0; directTime = 0; reserve = 0; }
+  void reset( void ) { used = direct = given = false; head = tail = 0; directTime = 0; reserve = least = count = 0; filling = false; }
 
   // Throws std::bad_alloc. The device can have cycles of up to "largest" frames.
   void setup( size_t bytes, UInt32 frames, UInt32 largest )
@@ -1618,6 +1622,7 @@ struct CoreQueue {
     data.assign( bytes * ( capacity + 1 ), 0 );
     times.assign( capacity, 0 );
   }
+    period = 48000 / frames + 1;
 
   // Blocks that must wait before a cycle of the output, whenever the next
   // cycle of the input comes.
@@ -1642,22 +1647,31 @@ struct CoreQueue {
       waiting = keep;
     }
     if ( waiting == 0 || need > reserve ) {
-      reserve = waiting < need ? 0 : waiting;
-      if ( reserve == 0 ) {
-        time = 0;
-        return silence();
-      }
+      filling = waiting < need;
+      reserve = need;
+      least = waiting;
+      count = 0;
     }
-    // The clocks of two devices differ, so the queue can get longer and
-    // longer. It is then cut back to its length at the start.
-    if ( waiting > 2 * reserve + 2 ) tail += waiting - reserve;
+    if ( filling && waiting < need ) {
+      time = 0;
+      return silence();
+    }
+    filling = false;
+    // More than the reserve can wait after a change. If twice as much waits
+    // all the time, the output device has paused, or its clock is slower.
+    least = std::min( least, waiting );
+    if ( ++count >= period ) {
+      if ( least > 2 * reserve + 2 ) tail += least - reserve;
+      least = mask;
+      count = 0;
+    }
     given = true;
     const UInt32 index = tail & mask;
     time = times[index];
     return &data[index * blockBytes];
   }
 
-  void taken( void ) { if ( reserve ) tail++; }
+  void taken( void ) { if ( !filling ) tail++; }
 
   char *silence( void )
   {
@@ -2589,7 +2603,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       UInt32 size = sizeof( range );
       AudioObjectPropertyAddress address = { kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal, KAUDIOOBJECTPROPERTYELEMENT };
       if ( AudioObjectGetPropertyData( handle->id[i], &address, 0, NULL, &size, &range ) == noErr )
-        largest = std::max( largest, (UInt32) std::min( range.mMaximum, 262144.0 ) );
+        largest = std::max( largest, (UInt32) std::min( range.mMaximum, 16384.0 ) );
     }
     try {
       handle->queued.setup( bufferBytes, *bufferSize, largest );

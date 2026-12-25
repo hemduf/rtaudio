@@ -376,6 +376,27 @@ static void testLateOutput()
 }
 
 // The same with a thread for each device, whose clocks are not in step.
+// The output device pauses when it gets a larger buffer. The input of this
+// time must not stay in the queue until the stream stops.
+static void testPausedOutput()
+{
+  for ( int pause : { 0, 2, 28, 200 } ) {
+    TwoDevices stream( 256, 4096 );
+    for ( int i=0; i<100; i++ ) { stream.input( 512 ); stream.output( 512 ); }
+    for ( int i=0; i<pause; i++ ) stream.input( 512 );
+    for ( int i=0; i<50; i++ ) {
+      for ( int k=0; k<8; k++ ) stream.input( 512 );
+      stream.output( 4096 );
+    }
+    CHECK( stream.whole );
+    CHECK( stream.queue.head - stream.queue.tail <= 2 * CoreQueue::needed( 256, 512, 4096 ) + 2 );
+    const long before = stream.silent;
+    for ( int k=0; k<8; k++ ) stream.input( 512 );
+    stream.output( 4096 );
+    CHECK( stream.silent == before );
+  }
+}
+
 static void testThreads()
 {
   TwoDevices stream( 128, 4096 );
@@ -413,6 +434,7 @@ int main( int argc, char *argv[] )
   for ( int i=0; i<rounds; i++ ) testRandom( random );
   for ( int i=0; i<rounds; i++ ) testTwoDevices( random );
   testLateOutput();
+  testPausedOutput();
   testThreads();
   testLayout();
   testEnd();
