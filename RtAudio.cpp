@@ -10236,44 +10236,60 @@ RtAudioErrorType RtApiAlsa :: streamFailed( int result )
   return error( RTAUDIO_SYSTEM_ERROR );
 }
 
-// The time at which the pointer of the device was read last, or zero, and the
-// frames between this pointer and the application. An underrun does not stop
-// the device, so an output frame can be late; it has no time then.
-static unsigned long long alsaTime( snd_pcm_t *handle, snd_pcm_sframes_t &delay )
+// Where a device was at one moment.
+struct AlsaPlace {
+  unsigned long long time; // or zero, if the system does not say it
+  snd_pcm_sframes_t ahead; // frames of the buffer between the device and the application
+  snd_pcm_sframes_t extra; // frames between the buffer and the connector, as far as the driver knows them
+  snd_pcm_sframes_t buffer;
+};
+
+static AlsaPlace alsaPlace( snd_pcm_t *handle )
 {
+  AlsaPlace place = {};
   snd_pcm_status_t *status;
   snd_pcm_status_alloca( &status );
-  if ( snd_pcm_status( handle, status ) < 0 || snd_pcm_status_get_state( status ) != SND_PCM_STATE_RUNNING ) return 0;
-  delay = snd_pcm_status_get_delay( status );
-  if ( delay < 0 ) {
-    // The device does not stop when it has overtaken the application, which
-    // is the usual state of a duplex stream. It plays what is written then
-    // when it comes to this place of its buffer again.
-    snd_pcm_uframes_t buffer = 0, period = 0;
-    if ( snd_pcm_get_params( handle, &buffer, &period ) < 0 || buffer == 0 ) return 0;
-    delay = ( (snd_pcm_sframes_t) buffer - ( -delay ) % (snd_pcm_sframes_t) buffer ) % (snd_pcm_sframes_t) buffer;
-  }
+  if ( snd_pcm_status( handle, status ) < 0 || snd_pcm_status_get_state( status ) != SND_PCM_STATE_RUNNING ) return place;
+  snd_pcm_uframes_t buffer = 0, period = 0;
+  if ( snd_pcm_get_params( handle, &buffer, &period ) < 0 || buffer == 0 ) return place;
+  place.buffer = (snd_pcm_sframes_t) buffer;
+  const snd_pcm_sframes_t available = (snd_pcm_sframes_t) snd_pcm_status_get_avail( status );
+  place.ahead = snd_pcm_stream( handle ) == SND_PCM_STREAM_PLAYBACK ? place.buffer - available : available;
+  place.extra = snd_pcm_status_get_delay( status ) - place.ahead;
 
   // Some plug-ins give no time, or that of another clock.
   snd_htimestamp_t stamp;
   snd_pcm_status_get_htstamp( status, &stamp );
   const unsigned long long time = (unsigned long long) stamp.tv_sec * 1000000000ull + (unsigned long long) stamp.tv_nsec;
   const unsigned long long now = steadyNanoseconds();
-  return time <= now && now - time < 1000000000ull ? time : 0;
+  if ( time <= now && now - time < 1000000000ull ) place.time = time;
+  return place;
 }
 
 RtAudio::StreamTimestamps RtApiAlsa :: getStreamTimestamps( void ) const
 {
   return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
     const AlsaHandle *apiInfo = (const AlsaHandle *) stream_.apiHandle;
-    snd_pcm_sframes_t delay = 0;
+    if ( !apiInfo ) return; // closed by this callback
+    const snd_pcm_sframes_t frames = (snd_pcm_sframes_t) stream_.bufferSize;
+    AlsaPlace input = {};
+    if ( stream_.mode != OUTPUT ) input = alsaPlace( apiInfo->handles[1] );
     if ( stream_.mode != INPUT ) {
-      const unsigned long long time = alsaTime( apiInfo->handles[0], delay );
-      setTime( times.hasOutputTime, times.outputTime, time, delay * 1e9 / stream_.sampleRate );
+      AlsaPlace output = alsaPlace( apiInfo->handles[0] );
+      // A duplex stream writes the output only after the next input has come.
+      // The device does not stop when it has overtaken the application by
+      // then, which is the usual state. It plays what is written when it
+      // comes to this place of its buffer again.
+      const snd_pcm_sframes_t until = stream_.mode == DUPLEX ? std::max( frames - input.ahead, (snd_pcm_sframes_t) 0 ) : 0;
+      if ( stream_.mode == DUPLEX && input.time == 0 ) output.time = 0;
+      if ( output.time && output.ahead < until )
+        output.ahead += ( until - output.ahead + output.buffer - 1 ) / output.buffer * output.buffer;
+      setTime( times.hasOutputTime, times.outputTime, output.time, ( output.ahead + output.extra ) * 1e9 / stream_.sampleRate );
     }
     if ( stream_.mode != OUTPUT && apiInfo->inputRead ) {
-      const unsigned long long time = alsaTime( apiInfo->handles[1], delay );
-      setTime( times.hasInputTime, times.inputTime, time, -( (double) delay + stream_.bufferSize ) * 1e9 / stream_.sampleRate );
+      // After an overrun, the device had written newer sound over this one.
+      if ( input.ahead + frames > input.buffer ) input.time = 0;
+      setTime( times.hasInputTime, times.inputTime, input.time, -(double) ( input.ahead + input.extra + frames ) * 1e9 / stream_.sampleRate );
     }
   } );
 }
