@@ -10250,6 +10250,15 @@ static AlsaPlace alsaPlace( snd_pcm_t *handle )
   AlsaPlace place = {};
   snd_pcm_status_t *status;
   snd_pcm_status_alloca( &status );
+#if SND_LIB_VERSION >= 0x010100
+  // The time is the one of the last change of the pointer. But some drivers,
+  // as that of USB cards, count the delay on from there until now, and the
+  // time must then be now as well. This makes the kernel do that.
+  snd_pcm_audio_tstamp_config_t config = {};
+  config.type_requested = SND_PCM_AUDIO_TSTAMP_TYPE_DEFAULT;
+  config.report_delay = 1;
+  snd_pcm_status_set_audio_htstamp_config( status, &config );
+#endif
   if ( snd_pcm_status( handle, status ) < 0 || snd_pcm_status_get_state( status ) != SND_PCM_STATE_RUNNING ) return place;
   snd_pcm_uframes_t buffer = 0, period = 0;
   if ( snd_pcm_get_params( handle, &buffer, &period ) < 0 || buffer == 0 ) return place;
@@ -10280,11 +10289,14 @@ RtAudio::StreamTimestamps RtApiAlsa :: getStreamTimestamps( void ) const
       // A duplex stream writes the output only after the next input has come.
       // The device does not stop when it has overtaken the application by
       // then, which is the usual state. It plays what is written when it
-      // comes to this place of its buffer again.
+      // comes to this place of its buffer again. Further behind, and for an
+      // output alone, the callbacks that catch up overwrite it before that.
       const snd_pcm_sframes_t until = stream_.mode == DUPLEX ? std::max( frames - input.ahead, (snd_pcm_sframes_t) 0 ) : 0;
       if ( stream_.mode == DUPLEX && input.time == 0 ) output.time = 0;
-      if ( output.time && output.ahead < until )
-        output.ahead += ( until - output.ahead + output.buffer - 1 ) / output.buffer * output.buffer;
+      if ( output.ahead < until ) {
+        output.ahead += output.buffer;
+        if ( stream_.mode == OUTPUT || output.ahead < until ) output.time = 0;
+      }
       setTime( times.hasOutputTime, times.outputTime, output.time, ( output.ahead + output.extra ) * 1e9 / stream_.sampleRate );
     }
     if ( stream_.mode != OUTPUT && apiInfo->inputRead ) {
