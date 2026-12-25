@@ -6860,6 +6860,7 @@ void RtApiWasapi::wasapiThread()
   unsigned long long renderPushed = 0;   // frames of the callback given to renderBuffer
   unsigned long long renderReleased = 0; // frames of renderBuffer given to WASAPI
   unsigned long long renderEnd = 0;      // renderPushed after the last buffer of the callback
+  unsigned int capturedFrames = 0;       // frames of the next buffer of the callback so far
   unsigned long long capturePushed = 0;  // frames of WASAPI given to captureBuffer
   unsigned long long callbackFrames = 0; // frames that the callback has given or got
   WasapiHandle* handle = ( WasapiHandle* ) stream_.apiHandle;
@@ -7147,10 +7148,11 @@ void RtApiWasapi::wasapiThread()
 
       if ( captureAudioClient )
       {
-        int samplesToPull = ( unsigned int ) floorf( stream_.bufferSize * captureSrRatio );
+        // What is converted already stays in deviceBuffer when captureBuffer
+        // has no more, and the next round goes on after it.
+        int samplesToPull = capturedFrames == 0 ? ( int ) floorf( stream_.bufferSize * captureSrRatio ) : 1;
 
-        convBufferSize = 0;
-        while ( convBufferSize < stream_.bufferSize )
+        while ( capturedFrames < stream_.bufferSize )
         {
           // Pull callback buffer from inputBuffer
           callbackPulled = captureBuffer.pullBuffer( convBuffer,
@@ -7163,21 +7165,22 @@ void RtApiWasapi::wasapiThread()
           }
 
           // Convert callback buffer to user sample rate
-          unsigned int deviceBufferOffset = convBufferSize * stream_.nDeviceChannels[INPUT] * formatBytes( stream_.deviceFormat[INPUT] );
+          unsigned int deviceBufferOffset = capturedFrames * stream_.nDeviceChannels[INPUT] * formatBytes( stream_.deviceFormat[INPUT] );
           unsigned int convSamples = 0;
 
           captureResampler->Convert( stream_.deviceBuffer + deviceBufferOffset,
                                      convBuffer,
                                      samplesToPull,
                                      convSamples,
-                                     convBufferSize == 0 ? -1 : stream_.bufferSize - convBufferSize );
+                                     capturedFrames == 0 ? -1 : stream_.bufferSize - capturedFrames );
 
-          convBufferSize += convSamples;
+          capturedFrames += convSamples;
           samplesToPull = 1; // now pull one sample at a time until we have stream_.bufferSize samples
         }
 
         if ( callbackPulled )
         {
+          capturedFrames = 0;
           if ( stream_.doConvertBuffer[INPUT] ) {
             // Convert callback buffer to user format
             convertBuffer( stream_.userBuffer[INPUT],
