@@ -431,6 +431,7 @@ public:
   RtAudioErrorType startStream( void ) override;
   RtAudioErrorType stopStream( void ) override;
   RtAudioErrorType abortStream( void ) override;
+  RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
 private:
   bool coInitialized_;
@@ -5919,13 +5920,40 @@ struct WasapiHandle
   HANDLE captureEvent;
   HANDLE renderEvent;
 
+  // For getStreamTimestamps(). Only the stream thread uses these.
+  // The clocks count the frames of the device since its stream was opened.
+  struct Anchor {
+    double frame;                // number of a frame of the input
+    unsigned long long time;     // when it was recorded, in nanoseconds, or 0
+  };
+  ComPtr<IAudioClock> renderClock;
+  unsigned long long released;   // frames of the output given to WASAPI
+  double waiting;                // frames of the output that wait in our buffer, before those of the callback
+  unsigned int deviceRate[2];
+  Anchor anchor, beforeGap;      // of the last packet, and of the last one before the input had a gap
+  double gap;                    // number of the first frame after this gap
+  double inputFrame;             // number of the first frame that the callback gets
+
   WasapiHandle()
   : captureAudioClient( NULL ),
     renderAudioClient( NULL ),
     captureClient( NULL ),
     renderClient( NULL ),
     captureEvent( NULL ),
-    renderEvent( NULL ) {}
+    renderEvent( NULL ),
+    renderClock( NULL ),
+    released( 0 ),
+    waiting( 0 )
+  {
+    deviceRate[0] = deviceRate[1] = 0;
+    resetInput();
+  }
+
+  void resetInput( void )
+  {
+    anchor.frame = beforeGap.frame = gap = inputFrame = 0;
+    anchor.time = beforeGap.time = 0;
+  }
 };
 
 //-----------------------------------------------------------------------------
@@ -6764,6 +6792,32 @@ DWORD WINAPI RtApiWasapi::runWasapiThread( void* wasapiPtr )
 
 //-----------------------------------------------------------------------------
 
+RtAudio::StreamTimestamps RtApiWasapi::getStreamTimestamps( void ) const
+{
+  return guard_->readTimes( [this]( RtAudio::StreamTimestamps &times ) {
+    const WasapiHandle *handle = ( const WasapiHandle* ) stream_.apiHandle;
+    if ( stream_.mode != INPUT && handle->renderClock ) {
+      UINT64 frequency = 0, position = 0, counter = 0;
+      // S_FALSE says that the position is not exact.
+      if ( handle->renderClock->GetFrequency( &frequency ) == S_OK && frequency > 0 &&
+           handle->renderClock->GetPosition( &position, &counter ) == S_OK ) {
+        const double played = ( double ) position / frequency; // seconds
+        const double given = ( double ) handle->released / handle->deviceRate[0];
+        // The clock stands still before the first frame, and after the last
+        // one that it got. Nobody knows then when the next one is played.
+        if ( position > 0 && played < given )
+          setTime( times.hasOutputTime, times.outputTime, counter * 100, ( given - played + handle->waiting / handle->deviceRate[0] ) * 1e9 );
+      }
+    }
+    if ( stream_.mode != OUTPUT ) {
+      const WasapiHandle::Anchor &anchor = handle->inputFrame < handle->gap ? handle->beforeGap : handle->anchor;
+      setTime( times.hasInputTime, times.inputTime, anchor.time, ( handle->inputFrame - anchor.frame ) * 1e9 / handle->deviceRate[1] );
+    }
+  } );
+}
+
+//-----------------------------------------------------------------------------
+
 void RtApiWasapi::wasapiThread()
 {
   // as this is a new thread, we must CoInitialize it
@@ -6802,6 +6856,9 @@ void RtApiWasapi::wasapiThread()
   unsigned long long renderPushed = 0;   // frames of the callback given to renderBuffer
   unsigned long long renderReleased = 0; // frames of renderBuffer given to WASAPI
   unsigned long long renderEnd = 0;      // renderPushed after the last buffer of the callback
+  unsigned long long capturePushed = 0;  // frames of WASAPI given to captureBuffer
+  unsigned long long callbackFrames = 0; // frames that the callback has given or got
+  WasapiHandle* handle = ( WasapiHandle* ) stream_.apiHandle;
 
   // convBuffer is used to store converted buffers between WASAPI and the user
   char* convBuffer = NULL;
@@ -6916,6 +6973,8 @@ void RtApiWasapi::wasapiThread()
         goto Exit;
       }
     }
+    handle->resetInput();
+    handle->deviceRate[INPUT] = captureFormat->nSamplesPerSec;
 
     unsigned int inBufferSize = 0;
     hr = captureAudioClient->GetBufferSize( &inBufferSize );
@@ -7021,7 +7080,12 @@ void RtApiWasapi::wasapiThread()
         errorText = "RtApiWasapi::wasapiThread: Unable to start render stream.";
         goto Exit;
       }
+
+      // Without it, there are no time stamps.
+      renderAudioClient->GetService( __uuidof( IAudioClock ), ( void** ) &handle->renderClock );
+      handle->released = 0;
     }
+    handle->deviceRate[OUTPUT] = renderFormat->nSamplesPerSec;
 
     unsigned int outBufferSize = 0;
     hr = renderAudioClient->GetBufferSize( &outBufferSize );
@@ -7136,9 +7200,17 @@ void RtApiWasapi::wasapiThread()
 
       // if callback has not requested the stream to stop
       if ( callbackPulled && !callbackStopped ) {
+        // The resamplers keep some frames back, so count at the rate of the stream.
+        if ( renderAudioClient )
+          handle->waiting = ( double ) callbackFrames * handle->deviceRate[OUTPUT] / stream_.sampleRate - ( double ) renderReleased;
+        if ( captureAudioClient )
+          handle->inputFrame = ( double ) callbackFrames * handle->deviceRate[INPUT] / stream_.sampleRate;
+        callbackFrames += stream_.bufferSize;
+
         // Execute user callback method
         {
           CallbackScope scope( *guard_ );
+          TimesScope times( *guard_ );
           callbackResult = callback( stream_.userBuffer[OUTPUT],
                                      stream_.userBuffer[INPUT],
                                      stream_.bufferSize,
@@ -7230,9 +7302,10 @@ void RtApiWasapi::wasapiThread()
       }
 
       // Get capture buffer from stream
+      UINT64 captureTime = 0;
       hr = captureClient->GetBuffer( &streamBuffer,
                                      &bufferFrameCount,
-                                     &captureFlags, NULL, NULL );
+                                     &captureFlags, NULL, &captureTime );
       if ( FAILED( hr ) ) {
         errorText = "RtApiWasapi::wasapiThread: Unable to retrieve capture buffer.";
         goto Exit;
@@ -7244,6 +7317,14 @@ void RtApiWasapi::wasapiThread()
                                        bufferFrameCount * stream_.nDeviceChannels[INPUT],
                                        stream_.deviceFormat[INPUT] ) )
         {
+          if ( captureFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY ) {
+            handle->beforeGap = handle->anchor;
+            handle->gap = ( double ) capturePushed;
+          }
+          handle->anchor.frame = ( double ) capturePushed;
+          handle->anchor.time = captureFlags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR ? 0 : captureTime * 100;
+          capturePushed += bufferFrameCount;
+
           // Release capture buffer
           hr = captureClient->ReleaseBuffer( bufferFrameCount );
           if ( FAILED( hr ) ) {
@@ -7325,6 +7406,7 @@ void RtApiWasapi::wasapiThread()
             goto Exit;
           }
           renderReleased += bufferFrameCount;
+          handle->released += bufferFrameCount;
         }
         else
         {
