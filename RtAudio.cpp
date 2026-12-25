@@ -10653,14 +10653,14 @@ public:
   int drain( int *error ) { return finish( pa_stream_drain, error ); }
   int flush( int *error )
   {
-    {
-      // The server says for a moment that the stream goes on. But it waits
-      // until its buffer is filled again, if it does not get that in time.
-      Lock lock( loop_ );
-      flushed_ = true;
-      filled_ = 0;
-    }
-    return finish( pa_stream_flush, error );
+    const int result = finish( pa_stream_flush, error );
+    // The server says for a moment that the stream goes on. But it waits
+    // until its buffer is filled again, if it does not get that in time.
+    // An earlier question for the time is answered by now.
+    Lock lock( loop_ );
+    flushed_ = true;
+    filled_ = 0;
+    return result;
   }
 
   // The time when the next frame that is written is played, or when the
