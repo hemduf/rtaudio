@@ -5813,6 +5813,8 @@ public:
     MFShutdown();
   }
 
+  // The resampler takes no new input before it has given all of its output,
+  // so call Pull() before, if maxOutSampleCount can be less than that.
   void Convert( char* outBuffer, const char* inBuffer, unsigned int inSampleCount, unsigned int& outSampleCount, int maxOutSampleCount = -1 )
   {
     unsigned int inputBufferSize = _bytesPerSample * _channelCount * inSampleCount;
@@ -5856,6 +5858,14 @@ public:
 
     _transform->ProcessInput( 0, rInSample.Get(), 0 );
 
+    outSampleCount = Pull( outBuffer, outputBufferSize );
+  }
+
+  // Gets what is converted already, at most this number of bytes, and returns the frames.
+  unsigned int Pull( char* outBuffer, unsigned int outputBufferSize )
+  {
+    if ( _sampleRatio == 1 ) return 0;
+
     // 7. Perform sample rate conversion
 
     ComPtr<IMFMediaBuffer> rOutBuffer = NULL;
@@ -5879,9 +5889,8 @@ public:
 
     if ( _transform->ProcessOutput( 0, 1, &rOutDataBuffer, &rStatus ) == MF_E_TRANSFORM_NEED_MORE_INPUT )
     {
-      outSampleCount = 0;
       SAFE_RELEASE( rOutDataBuffer.pSample );
-      return;
+      return 0;
     }
 
     // 7.3 Write output data to outBuffer
@@ -5893,8 +5902,8 @@ public:
     memcpy( outBuffer, rOutByteBuffer, rBytes );
     rOutBuffer->Unlock();
 
-    outSampleCount = rBytes / _bytesPerSample / _channelCount;
     SAFE_RELEASE( rOutDataBuffer.pSample );
+    return rBytes / _bytesPerSample / _channelCount;
   }
 
 private:
@@ -7151,33 +7160,31 @@ void RtApiWasapi::wasapiThread()
       {
         // What is converted already stays in deviceBuffer when captureBuffer
         // has no more, and the next round goes on after it.
-        int samplesToPull = capturedFrames == 0 ? ( int ) floorf( stream_.bufferSize * captureSrRatio ) : 1;
-
         while ( capturedFrames < stream_.bufferSize )
         {
-          // Pull callback buffer from inputBuffer
-          callbackPulled = captureBuffer.pullBuffer( convBuffer,
-                                                     samplesToPull * stream_.nDeviceChannels[INPUT],
-                                                     stream_.deviceFormat[INPUT] );
+          const unsigned int frameBytes = stream_.nDeviceChannels[INPUT] * formatBytes( stream_.deviceFormat[INPUT] );
+          const unsigned int missing = stream_.bufferSize - capturedFrames;
+          char* place = stream_.deviceBuffer + capturedFrames * frameBytes;
 
-          if ( !callbackPulled )
+          // First what did not fit into the last buffer
+          unsigned int convSamples = captureResampler->Pull( place, missing * frameBytes );
+          if ( convSamples == 0 )
           {
-            break;
+            // Pull callback buffer from inputBuffer
+            const unsigned int samplesToPull = std::max( ( unsigned int ) floorf( missing * captureSrRatio ), 1u );
+            if ( !captureBuffer.pullBuffer( convBuffer,
+                                            samplesToPull * stream_.nDeviceChannels[INPUT],
+                                            stream_.deviceFormat[INPUT] ) )
+            {
+              break;
+            }
+
+            // Convert callback buffer to user sample rate
+            captureResampler->Convert( place, convBuffer, samplesToPull, convSamples, missing );
           }
-
-          // Convert callback buffer to user sample rate
-          unsigned int deviceBufferOffset = capturedFrames * stream_.nDeviceChannels[INPUT] * formatBytes( stream_.deviceFormat[INPUT] );
-          unsigned int convSamples = 0;
-
-          captureResampler->Convert( stream_.deviceBuffer + deviceBufferOffset,
-                                     convBuffer,
-                                     samplesToPull,
-                                     convSamples,
-                                     capturedFrames == 0 ? -1 : stream_.bufferSize - capturedFrames );
-
           capturedFrames += convSamples;
-          samplesToPull = 1; // now pull one sample at a time until we have stream_.bufferSize samples
         }
+        callbackPulled = capturedFrames == stream_.bufferSize;
 
         if ( callbackPulled )
         {
