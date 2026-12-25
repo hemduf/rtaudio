@@ -620,6 +620,9 @@ private:
   // of the callback is heard; -1 if the callback did not ask for the end.
   int finishing = -1;
 
+  // what the callback has asked for with stopStream() (1) or abortStream() (2).
+  int asked = 0;
+
   bool finished();
   void handleResult( int result );
   void fitInput( size_t &frames );
@@ -1619,10 +1622,10 @@ struct CoreQueue {
     while ( capacity < 4 * needed( frames, largest, largest ) ) capacity *= 2;
     mask = capacity - 1;
     blockBytes = bytes;
+    period = 48000 / frames + 1;
     data.assign( bytes * ( capacity + 1 ), 0 );
     times.assign( capacity, 0 );
   }
-    period = 48000 / frames + 1;
 
   // Blocks that must wait before a cycle of the output, whenever the next
   // cycle of the input comes.
@@ -3625,15 +3628,15 @@ static void jackLost( JackHandle *handle )
 // returned, because JACK does not always do that.
 static void jackShutdown( void *handlePointer )
 {
-  JackHandle *handle = (JackHandle *) handlePointer;
-  Notice notice( handle->notices );
-  handle->noticed = true;
   // JACK can cancel this thread, which still runs the destructor.
   struct Notice {
     std::atomic<int> &count;
     explicit Notice( std::atomic<int> &notices ) : count( notices ) { count++; }
     ~Notice() { count--; }
   };
+  JackHandle *handle = (JackHandle *) handlePointer;
+  Notice notice( handle->notices );
+  handle->noticed = true;
   if ( !handle->leaving ) jackLost( handle ); // otherwise jackDeactivate() looks at it
 }
 
@@ -12747,6 +12750,15 @@ void RtApiPipe :: coreError( void *data, uint32_t id, int /*seq*/, int result, c
 
 void RtApiPipe :: closeStream( void )
 {
+  if ( guard_->inCallback() ) // this thread would wait for its own end
+  {
+    errorText_ = "RtApiPipe::closeStream(): the stream cannot be closed by its own callback.";
+
+    error( RTAUDIO_WARNING );
+
+    return;
+  }
+
   StreamLock lock( guard_ );
 
   if ( stream_.state == STREAM_CLOSED )
@@ -12850,6 +12862,7 @@ RtAudioErrorType RtApiPipe :: startStream( void )
   else
   {
     finishing = -1;
+    asked = 0;
     stream_.state = STREAM_RUNNING;
     stream_.callbackInfo.isRunning = true;
 
@@ -12869,6 +12882,13 @@ RtAudioErrorType RtApiPipe :: startStream( void )
 
 RtAudioErrorType RtApiPipe :: stopStream( void )
 {
+  if ( guard_->inCallback() ) // the same as if the callback returned 1
+  {
+    asked = std::max( asked, 1 );
+
+    return RTAUDIO_NO_ERROR;
+  }
+
   StreamLock lock( guard_ );
 
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING )
@@ -12891,6 +12911,13 @@ RtAudioErrorType RtApiPipe :: stopStream( void )
 
 RtAudioErrorType RtApiPipe :: abortStream( void )
 {
+  if ( guard_->inCallback() ) // the same as if the callback returned 2
+  {
+    asked = std::max( asked, 2 );
+
+    return RTAUDIO_NO_ERROR;
+  }
+
   StreamLock lock( guard_ );
 
   if ( stream_.state != STREAM_RUNNING )
@@ -13085,6 +13112,9 @@ bool RtApiPipe :: finished()
 // the stream cannot be stopped from here, because that waits for this thread.
 void RtApiPipe :: handleResult( int result )
 {
+  result = std::max( result, asked );
+  asked = 0;
+
   if ( result == 1 )
   {
     finishing = output ? 2 : 0;
