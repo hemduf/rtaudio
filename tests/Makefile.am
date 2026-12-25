@@ -34,7 +34,7 @@ streamstops_SOURCES = streamstops.cpp
 streamstops_LDADD = $(top_builddir)/librtaudio.la
 
 streamtimes_SOURCES = streamtimes.cpp
-streamtimes_LDADD = $(top_builddir)/librtaudio.la
+streamtimes_LDADD = $(top_builddir)/librtaudio.la $(dl_libs)
 
 EXTRA_DIST = Windows CMakeLists.txt alsalost.cpp coredevice.cpp coreblocks.cpp jacklost.sh pulselost.sh pipelost.sh streamtimes.sh pipedevice.c jackkill.c
 

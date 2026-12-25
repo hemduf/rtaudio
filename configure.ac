@@ -93,6 +93,7 @@ AS_IF([test "x${AR}" = "xno" ], [
 
 # Initialize libtool
 LT_INIT([win32-dll])
+AC_CHECK_LIB(dl, dlsym, [AC_SUBST([dl_libs], [-ldl])]) # only for a test
 AC_CONFIG_MACRO_DIR([m4])
 
 # Checks for header files.

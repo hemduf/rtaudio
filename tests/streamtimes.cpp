@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -56,7 +57,40 @@ static std::atomic<bool> noTimes( false );
     static int ( *original ) parameters = reinterpret_cast<int ( * ) parameters>( dlsym( RTLD_NEXT, #name ) ); \
     return noTimes ? -1 : original arguments; \
   }
-IN_FRONT_OF( snd_pcm_status, ( void *a, void *b ), ( a, b ) )
+#define ORIGINAL( name, type, parameters ) \
+  static type ( *original ) parameters = reinterpret_cast<type ( * ) parameters>( dlsym( RTLD_NEXT, name ) )
+
+// And for a device that moves by whole periods.
+static std::atomic<bool> wholePeriods( false );
+static const long PERIOD = 256;
+static thread_local bool playback;
+static bool isPlayback( void *pcm )
+{
+  ORIGINAL( "snd_pcm_stream", int, ( void * ) );
+  return original( pcm ) == 0;
+}
+extern "C" int snd_pcm_status( void *pcm, void *status )
+{
+  ORIGINAL( "snd_pcm_status", int, ( void *, void * ) );
+  playback = isPlayback( pcm );
+  return noTimes ? -1 : original( pcm, status );
+}
+static long missingFrames( const void *status )
+{
+  ORIGINAL( "snd_pcm_status_get_avail", unsigned long, ( const void * ) );
+  // The application is at the end of a period of the buffer.
+  return wholePeriods ? (long) ( original( status ) % PERIOD ) : 0;
+}
+extern "C" unsigned long snd_pcm_status_get_avail( const void *status )
+{
+  ORIGINAL( "snd_pcm_status_get_avail", unsigned long, ( const void * ) );
+  return original( status ) - missingFrames( status );
+}
+extern "C" long snd_pcm_status_get_delay( const void *status )
+{
+  ORIGINAL( "snd_pcm_status_get_delay", long, ( const void * ) );
+  return original( status ) + ( playback ? missingFrames( status ) : -missingFrames( status ) );
+}
 IN_FRONT_OF( jack_get_cycle_times, ( const void *a, uint32_t *b, uint64_t *c, uint64_t *d, float *e ), ( a, b, c, d, e ) )
 extern "C" const void *pa_stream_get_timing_info( void *stream )
 {
@@ -139,7 +173,7 @@ static int record( void *output, void *, unsigned int frames, double, RtAudioStr
 }
 
 // The times of one direction against the number of frames.
-static void checkSeries( const Record &times, bool input, unsigned int rate )
+static void checkSeries( const Record &times, bool input, unsigned int rate, bool monitor = false )
 {
   const char *name = input ? "  input" : "  output";
   int first = -1, missing = 0;
@@ -164,8 +198,8 @@ static void checkSeries( const Record &times, bool input, unsigned int rate )
       // A null sink of PipeWire plays the buffer in the cycle of the callback.
       const double least = api == RtAudio::LINUX_PIPE ? -1e9 * times.frames[i] / rate : 0;
       // The monitor of a null sink of PulseAudio gives the sound when it is played.
-      const double latest = api == RtAudio::LINUX_PULSE ? 1e6 : 0;
-      plausible = plausible && ( input ? ahead < latest && ahead > -3e9 : ahead > least && ahead < 3e9 );
+      const double latest = monitor ? 1e6 : 0;
+      plausible = plausible && ( input ? ahead < latest && ahead > -2e8 : ahead > least && ahead < 2e8 );
     }
     frame += times.frames[i];
   }
@@ -185,7 +219,7 @@ static void checkSeries( const Record &times, bool input, unsigned int rate )
             << " expected, at most " << worst / 1e3 << " us off; the last one "
             << ( (double) (long long) ( ( input ? last.inputTime : last.outputTime ) - times.called[COUNT-1] ) ) / 1e6
             << " ms from the callback; first time in callback " << first << ", " << missing << " missing after it" << std::endl;
-  if ( !CHECK( std::fabs( slope - 1 ) < 0.003 ) || worst > 5e6 ) {
+  if ( !CHECK( std::fabs( slope - 1 ) < 0.003 && worst < 2e6 ) ) {
     std::cout << "  callback, ms from the callback, ms from the line:";
     for ( size_t i=0; i<x.size(); i+=std::max( (size_t) 1, x.size() / 100 ) ) {
       const int k = COUNT - (int) x.size() + (int) i;
@@ -198,7 +232,7 @@ static void checkSeries( const Record &times, bool input, unsigned int rate )
 }
 
 static bool openStream( RtAudio &audio, const std::string &outputUid, const std::string &inputUid, unsigned int &rate,
-                        RtAudioCallback callback, void *data )
+                        RtAudioCallback callback, void *data, unsigned int frames = 256 )
 {
   RtAudio::StreamParameters output, input;
   const bool hasOutput = outputUid != "-", hasInput = inputUid != "-";
@@ -207,7 +241,6 @@ static bool openStream( RtAudio &audio, const std::string &outputUid, const std:
   output.nChannels = input.nChannels = 2;
   if ( input.deviceId && audio.getDeviceInfo( input.deviceId ).inputChannels < 2 ) input.nChannels = 1;
   if ( rate == 0 ) rate = audio.getDeviceInfo( hasOutput ? output.deviceId : input.deviceId ).preferredSampleRate;
-  unsigned int frames = 256;
   RtAudio::StreamOptions options;
   options.numberOfBuffers = 4; // PulseAudio takes two seconds otherwise
   return CHECK( audio.openStream( hasOutput ? &output : NULL, hasInput ? &input : NULL, RTAUDIO_FLOAT32, rate, &frames,
@@ -233,7 +266,7 @@ static void testTimes( const std::string &outputUid, const std::string &inputUid
       if ( !CHECK( waitFor( [&] { return times->count >= COUNT; }, 30000 ) ) ) break;
       CHECK( times->same );
       if ( output ) checkSeries( *times, false, rate );
-      if ( input ) checkSeries( *times, true, rate );
+      if ( input ) checkSeries( *times, true, rate, inputUid.size() > 8 && inputUid.compare( inputUid.size() - 8, 8, ".monitor" ) == 0 );
       for ( const RtAudio::StreamTimestamps &stamp : times->stamps ) {
         CHECK( output || !stamp.hasOutputTime );
         CHECK( input || !stamp.hasInputTime );
@@ -263,16 +296,59 @@ static void testTimes( const std::string &outputUid, const std::string &inputUid
   delete times;
 }
 
+// With the default buffer of PulseAudio, which takes two seconds. The sound
+// after a stop has no time until the server knows it.
+static void testRestart( const std::string &uid )
+{
+  std::cout << "restart with a long buffer" << std::endl;
+  RtAudio audio( api );
+  Record *times = new Record;
+  times->audio = &audio;
+  RtAudio::StreamParameters output;
+  output.deviceId = find( audio, uid, false );
+  output.nChannels = 2;
+  const unsigned int rate = 48000;
+  unsigned int frames = 480;
+  if ( CHECK( audio.openStream( &output, NULL, RTAUDIO_FLOAT32, rate, &frames, record, times ) == RTAUDIO_NO_ERROR ) ) {
+    for ( int pause : { 20, 100, 300, 600, 0 } ) {
+      times->count = 0;
+      if ( !CHECK( audio.startStream() == RTAUDIO_NO_ERROR ) || !CHECK( waitFor( [&] { return times->count >= COUNT; }, 30000 ) ) ) break;
+      // Each value says when the first frame of all is played.
+      double least = 1e18, most = -1e18, frame = 0;
+      int given = 0;
+      for ( int i=0; i<COUNT; i++ ) {
+        const RtAudio::StreamTimestamps &stamp = times->stamps[i];
+        if ( stamp.hasOutputTime ) {
+          const double first = (double) (long long) ( stamp.outputTime - times->called[0] ) / 1e6 - frame / rate * 1e3;
+          least = std::min( least, first );
+          most = std::max( most, first );
+          given++;
+        }
+        frame += times->frames[i];
+      }
+      std::cout << "  " << given << " of " << COUNT << " callbacks have a time; the first frame is played after " << least << " to " << most << " ms" << std::endl;
+      CHECK( given > 100 );
+      CHECK( most - least < 10 );
+      CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+      sleepMs( pause );
+    }
+  }
+  audio.closeStream();
+  delete times;
+}
+
 // ---- The same sound at both ends
 
 struct Loop {
   RtAudio *player, *recorder;
-  long frame;                 // of the player
+  long frame, recorded;       // of the player, and of the recorder
   float last;                 // sample of the recorder
   std::atomic<int> sent, heard;
   Time sentTime[1000], heardTime[1000];
+  double heardFrame[1000];
   double rate;
-  Loop() : player( NULL ), recorder( NULL ), frame( 0 ), last( 0 ), sent( 0 ), heard( 0 ), rate( 0 ) {}
+  int stallEvery, calls;      // the recorder loses input
+  Loop() : player( NULL ), recorder( NULL ), frame( 0 ), recorded( 0 ), last( 0 ), sent( 0 ), heard( 0 ), rate( 0 ), stallEvery( 0 ), calls( 0 ) {}
 };
 
 static const long INTERVAL = 12345, LENGTH = 1000;
@@ -298,16 +374,21 @@ static int hear( void *, void *input, unsigned int frames, double, RtAudioStream
 {
   Loop *loop = static_cast<Loop *>( data );
   const RtAudio::StreamTimestamps stamp = loop->recorder->getStreamTimestamps();
+  if ( !stamp.hasInputTime ) loop->last = 1; // the next frame may not be the one that follows
   for ( unsigned int i=0; i<frames; i++ ) {
     const float value = ( (const float *) input )[2*i];
     if ( value >= 0.2f && loop->last < 0.2f && stamp.hasInputTime && loop->heard < 1000 ) {
       // Where the level is half, also between two frames.
       const double place = i - ( value - 0.2 ) / ( value - loop->last ) + ( loop->last == 0 ? 0.5 : 0 );
       loop->heardTime[loop->heard] = stamp.inputTime + (Time) (long long) ( place / loop->rate * 1e9 );
+      loop->heardFrame[loop->heard] = loop->recorded + place;
       loop->heard++;
     }
     loop->last = value;
   }
+  loop->recorded += frames;
+  // Longer than the buffer of the device.
+  if ( loop->stallEvery && ++loop->calls % loop->stallEvery == 0 ) sleepMs( 35 );
   return 0;
 }
 
@@ -318,19 +399,20 @@ static int playAndHear( void *output, void *input, unsigned int frames, double t
 }
 
 // With one stream for both, or two.
-static void testLoop( const std::string &outputUid, const std::string &inputUid, unsigned int rate, double limitMs, double spreadMs, bool duplex )
+static void testLoop( const std::string &outputUid, const std::string &inputUid, unsigned int rate, double limitMs, double spreadMs, bool duplex, int stallEvery = 0, unsigned int frames = 256 )
 {
   RtAudio player( api );
   Loop *loop = new Loop;
   loop->player = &player;
+  loop->stallEvery = stallEvery;
   if ( rate == 0 ) rate = player.getDeviceInfo( find( player, outputUid, false ) ).preferredSampleRate;
-  std::cout << "the same sound at both ends, " << ( duplex ? "duplex, " : "" ) << rate << " Hz" << std::endl;
-  bool open = openStream( player, outputUid, duplex ? inputUid : "-", rate, duplex ? playAndHear : play, loop );
+  std::cout << "the same sound at both ends, " << ( duplex ? "duplex, " : "" ) << rate << " Hz" << ( stallEvery ? ", callbacks that take too long" : "" ) << std::endl;
+  bool open = openStream( player, outputUid, duplex ? inputUid : "-", rate, duplex ? playAndHear : play, loop, frames );
   loop->rate = rate;
   RtAudio recorder( api );
   loop->recorder = duplex ? &player : &recorder;
   unsigned int sameRate = rate;
-  if ( open && CHECK( player.startStream() == RTAUDIO_NO_ERROR ) && ( duplex || ( openStream( recorder, "-", inputUid, sameRate, hear, loop ) &&
+  if ( open && CHECK( player.startStream() == RTAUDIO_NO_ERROR ) && ( duplex || ( openStream( recorder, "-", inputUid, sameRate, hear, loop, frames ) &&
        CHECK( recorder.startStream() == RTAUDIO_NO_ERROR ) ) ) ) {
     sleepMs( 10000 );
     // With JACK the recorder is connected to the player itself, and hears it
@@ -339,13 +421,23 @@ static void testLoop( const std::string &outputUid, const std::string &inputUid,
     if ( !duplex ) recorder.closeStream();
     player.closeStream();
     std::vector<double> late;
+    std::ostringstream order; // for a failure: which of the three has changed
     for ( int i=0; i<loop->heard; i++ ) {
       double best = 1e18;
+      int sound = 0;
       for ( int k=0; k<loop->sent; k++ ) {
         const double difference = (double) (long long) ( loop->heardTime[i] - loop->sentTime[k] );
-        if ( std::fabs( difference ) < std::fabs( best ) ) best = difference;
+        if ( std::fabs( difference ) < std::fabs( best ) ) {
+          best = difference;
+          sound = k;
+        }
       }
-      if ( loop->heardTime[i] > loop->sentTime[0] + 2000000000ull ) late.push_back( best / 1e6 + early );
+      if ( loop->heardTime[i] <= loop->sentTime[0] + 2000000000ull ) continue;
+      late.push_back( best / 1e6 + early );
+      const double played = (double) ( loop->sentTime[sound] - loop->sentTime[0] ) / 1e6, sent = 1e3 * sound * INTERVAL / rate;
+      const double heard = (double) ( loop->heardTime[i] - loop->sentTime[0] ) / 1e6;
+      order << "  " << late.back() << " = heard " << heard - 1e3 * loop->heardFrame[i] / rate << " + " << 1e3 * loop->heardFrame[i] / rate - sent
+            << " - played " << played - sent << std::endl;
     }
     if ( late.size() <= 10 ) {
       std::cout << "  " << loop->frame << " frames played, " << loop->sent << " sounds sent, " << loop->heard << " heard; ms from the first one:";
@@ -359,7 +451,8 @@ static void testLoop( const std::string &outputUid, const std::string &inputUid,
       std::cout << "  " << late.size() << " sounds; heard after they were played: " << late.front() << " to " << late.back()
                 << " ms, in the middle " << late[late.size()/2] << std::endl;
       CHECK( std::fabs( late.front() ) <= limitMs && std::fabs( late.back() ) <= limitMs );
-      CHECK( late.back() - late.front() <= spreadMs );
+      if ( !CHECK( late.back() - late.front() <= spreadMs ) )
+        std::cout << "  ms; by the line of the input, the frames between and the line of the output:" << std::endl << order.str();
     }
   }
   delete loop;
@@ -379,7 +472,7 @@ int main( int argc, char *argv[] )
   const std::string output = argc > 2 ? argv[2] : "", input = argc > 3 ? argv[3] : "-";
 
   std::thread( [] { // a hang is a failure
-    std::this_thread::sleep_for( std::chrono::seconds( 170 ) );
+    std::this_thread::sleep_for( std::chrono::seconds( 190 ) );
     std::cout << "FAILED: hangs" << std::endl;
     std::_Exit( 1 );
   } ).detach();
@@ -398,10 +491,24 @@ int main( int argc, char *argv[] )
     const double limit = atof( argv[4] ), spread = argc > 5 ? atof( argv[5] ) : limit;
     testLoop( output, input, 0, limit, spread, false );
     if ( api != RtAudio::UNIX_JACK ) testLoop( output, input, 0, limit, spread, true );
-    if ( api != RtAudio::UNIX_JACK && api != RtAudio::LINUX_ALSA ) testLoop( output, input, 44100, limit, spread, false );
+#if defined(__linux__)
+    if ( api == RtAudio::LINUX_ALSA ) {
+      testLoop( output, input, 0, limit, spread, false, 37 );
+      std::cout << "a device that moves by whole periods" << std::endl;
+      wholePeriods = true;
+      testLoop( output, input, 0, limit, spread, false );
+      testLoop( output, input, 0, limit, spread, true );
+      wholePeriods = false;
+    }
+#endif
+    if ( api != RtAudio::UNIX_JACK && api != RtAudio::LINUX_ALSA )
+      for ( unsigned int rate : { 44100, 32000 } ) testLoop( output, input, rate, limit, spread, false );
+    // Here the packets of WASAPI often end in the middle of a buffer.
+    if ( api == RtAudio::WINDOWS_WASAPI ) testLoop( output, input, 32000, limit, spread, false, 0, 441 );
   }
   else {
     if ( output != "-" ) testTimes( output, "-" );
+    if ( output != "-" && api == RtAudio::LINUX_PULSE ) testRestart( output );
     if ( input != "-" ) testTimes( "-", input );
     if ( output != "-" && input != "-" ) testTimes( output, input );
   }

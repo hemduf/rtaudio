@@ -28,9 +28,12 @@ jack)
   ;;
 pulse)
   pulseaudio -n --daemonize=no --exit-idle-time=-1 --load=module-native-protocol-unix \
-    --load="module-null-sink sink_name=x" > "$work/log" 2>&1 &
+    --load="module-null-sink sink_name=x rate=48000" \
+    --load="module-pipe-sink sink_name=other file=$work/pipe rate=48000 use_system_clock_for_timing=yes" > "$work/log" 2>&1 &
   for i in $(seq 50); do pactl info > /dev/null 2>&1 && break; sleep 0.1; done
+  cat "$work/pipe" > /dev/null &
   run x x.monitor
+  run other - # a device that cannot take sound back tells less
   run x x.monitor 3
   ;;
 pipe)

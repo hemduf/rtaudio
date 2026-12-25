@@ -32,7 +32,9 @@ struct Events {
   std::atomic<int> callbacks, lost, others, inside;
   std::atomic<bool> insideAtReport;
   std::atomic<std::thread::id> audioThread, reporter;
-  Events() : callbacks( 0 ), lost( 0 ), others( 0 ), inside( 0 ), insideAtReport( false )
+  std::atomic<int> wrongTimes; // of the callbacks
+  RtAudio *audio;
+  Events() : callbacks( 0 ), lost( 0 ), others( 0 ), inside( 0 ), insideAtReport( false ), wrongTimes( 0 ), audio( NULL )
   {
     audioThread = std::thread::id();
     reporter = std::thread::id();
@@ -46,6 +48,9 @@ static int silence( void *output, void * /*input*/, unsigned int frames, double 
   events->inside++;
   events->audioThread = std::this_thread::get_id();
   if ( output ) memset( output, 0, frames * 2 * sizeof( float ) );
+  // The time stamps are there or absent, also while the device goes.
+  const RtAudio::StreamTimestamps times = events->audio->getStreamTimestamps();
+  if ( times.hasOutputTime != ( times.outputTime != 0 ) || times.hasInputTime != ( times.inputTime != 0 ) ) events->wrongTimes++;
   events->callbacks++;
   events->inside--;
   return 0;
@@ -101,6 +106,7 @@ int main( int argc, char *argv[] )
   }
   events.others = 0;
 
+  events.audio = &audio;
   unsigned int frames = 256;
   CHECK( audio.openStream( input ? NULL : &parameters, input ? &parameters : NULL, RTAUDIO_FLOAT32,
                            48000, &frames, silence, &events ) == RTAUDIO_NO_ERROR );
@@ -145,6 +151,7 @@ int main( int argc, char *argv[] )
   CHECK( events.reporter.load() != events.audioThread.load() );
   std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) );
   CHECK( events.callbacks == callbacks );
+  CHECK( events.wrongTimes == 0 );
   CHECK( events.lost == 1 );
 
   // The object can still be used.
