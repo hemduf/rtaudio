@@ -376,6 +376,7 @@ private:
   static DWORD WINAPI stopWasapiThread( void* wasapiPtr );
   static DWORD WINAPI abortWasapiThread( void* wasapiPtr );
   void wasapiThread();
+  void joinStreamThread( void );
 };
 
 #endif
@@ -871,6 +872,16 @@ void RtApi :: detachGuard( void )
 // thread that is neither the audio thread nor one of the application.
 void RtApi :: closeLostStream( std::shared_ptr<StreamGuard> guard, unsigned long stream )
 {
+#if defined(__WINDOWS_WASAPI__)
+  // For the interfaces that closeStream() releases, and for an error
+  // callback that opens another stream.
+  struct ComScope {
+    HRESULT result;
+    ComScope() : result( CoInitializeEx( NULL, COINIT_MULTITHREADED ) ) {}
+    ~ComScope() { if ( SUCCEEDED( result ) ) CoUninitialize(); }
+  } com;
+#endif
+
 #if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
   // The audio thread starts this one, and passes on its realtime priority.
   struct sched_param normal = {};
@@ -5213,6 +5224,16 @@ struct WasapiHandle
 
 //-----------------------------------------------------------------------------
 
+// True if the device was unplugged, disabled or reconfigured, or if the
+// audio service is gone.  The stream cannot go on after any of these.
+static bool wasapiDeviceIsLost( HRESULT hr )
+{
+  const HRESULT resourcesInvalidated = (HRESULT) 0x88890026L; // AUDCLNT_E_RESOURCES_INVALIDATED, not in all headers
+  return hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING || hr == resourcesInvalidated;
+}
+
+//-----------------------------------------------------------------------------
+
 RtApiWasapi::RtApiWasapi()
   : coInitialized_( false ), deviceEnumerator_( NULL )
 {
@@ -5231,6 +5252,7 @@ RtApiWasapi::RtApiWasapi()
 
 RtApiWasapi::~RtApiWasapi()
 {
+  detachGuard();
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_CLOSED )
   {
@@ -5642,8 +5664,21 @@ bool RtApiWasapi::probeDeviceInfo( RtAudio::DeviceInfo &info, LPWSTR deviceId, b
   return true;
 }
 
+// The stream thread ends by itself after an error, for example when the
+// device is gone.  Nothing of the stream may be freed or replaced before.
+void RtApiWasapi::joinStreamThread( void )
+{
+  if ( !stream_.callbackInfo.thread ) return;
+  WaitForSingleObject( ( void* ) stream_.callbackInfo.thread, INFINITE );
+  CloseHandle( ( void* ) stream_.callbackInfo.thread );
+  stream_.callbackInfo.thread = (ThreadHandle) NULL;
+}
+
+//-----------------------------------------------------------------------------
+
 void RtApiWasapi::closeStream( void )
 {
+  StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiWasapi::closeStream: No open stream to close.";
@@ -5658,6 +5693,7 @@ void RtApiWasapi::closeStream( void )
     stopStream();
     MUTEX_LOCK( &stream_.mutex );
   }
+  joinStreamThread();
 
   // clean up stream memory
 
@@ -5690,6 +5726,7 @@ void RtApiWasapi::closeStream( void )
 
 RtAudioErrorType RtApiWasapi::startStream( void )
 {
+  StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_STOPPED ) {
     if ( stream_.state == STREAM_RUNNING )
@@ -5706,6 +5743,8 @@ RtAudioErrorType RtApiWasapi::startStream( void )
   #endif
   */
   
+  joinStreamThread();
+
   // update stream state
   stream_.state = STREAM_RUNNING;
 
@@ -5729,6 +5768,7 @@ RtAudioErrorType RtApiWasapi::startStream( void )
 
 RtAudioErrorType RtApiWasapi::stopStream( void )
 {
+  StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
     if ( stream_.state == STREAM_STOPPED )
@@ -5760,6 +5800,7 @@ RtAudioErrorType RtApiWasapi::stopStream( void )
 
 RtAudioErrorType RtApiWasapi::abortStream( void )
 {
+  StreamLock lock( guard_ );
   MUTEX_LOCK( &stream_.mutex );
   if ( stream_.state != STREAM_RUNNING ) {
     if ( stream_.state == STREAM_STOPPED )
@@ -5799,7 +5840,6 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   ComPtr<IMMDevice> devicePtr = NULL;
   WAVEFORMATEX* deviceFormat = NULL;
   unsigned int bufferBytes;
-  stream_.state = STREAM_STOPPED;
   bool isInput = false;
   std::string id;
 
@@ -5840,6 +5880,10 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   if ( !stream_.apiHandle )
     stream_.apiHandle = ( void* ) new WasapiHandle();
 
+  // From here on there is something to close, here or if the second half of a
+  // duplex stream fails.
+  stream_.state = STREAM_STOPPED;
+
   if ( isInput ) {
     ComPtr<IAudioClient>& captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
 
@@ -5866,7 +5910,8 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     ComPtr<IAudioClient>& renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
     if ( !renderAudioClient ) {
       MUTEX_UNLOCK( &stream_.mutex );
-      probeDeviceOpen( deviceId, OUTPUT, channels, firstChannel, sampleRate, format, bufferSize, options );
+      if ( !probeDeviceOpen( deviceId, OUTPUT, channels, firstChannel, sampleRate, format, bufferSize, options ) )
+        return FAILURE; // openStream() closes what is left
       MUTEX_LOCK( &stream_.mutex );
     }
 
@@ -5981,9 +6026,11 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // if method failed, close the stream
   if ( methodResult == FAILURE )
   {
+    const std::string text = errorText_;
     MUTEX_UNLOCK( &stream_.mutex );
     closeStream();
     MUTEX_LOCK( &stream_.mutex );
+    errorText_ = text;
   }
 
   if ( !errorText_.empty() )
@@ -6026,7 +6073,7 @@ void RtApiWasapi::wasapiThread()
   // as this is a new thread, we must CoInitialize it
   CoInitialize( NULL );
 
-  HRESULT hr;
+  HRESULT hr = S_OK;
 
   ComPtr<IAudioClient> captureAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->captureAudioClient;
   ComPtr<IAudioClient> renderAudioClient = ( ( WasapiHandle* ) stream_.apiHandle )->renderAudioClient;
@@ -6627,14 +6674,21 @@ Exit:
 
   CoUninitialize();
 
-  if ( !errorText.empty() )
+  const bool lost = !errorText.empty() && errorType == RTAUDIO_DRIVER_ERROR && wasapiDeviceIsLost( hr );
+  if ( !errorText.empty() && !lost )
   {
     errorText_ = errorText;
     error( errorType );
   }
 
+  // closeStream() waits for the end of this thread, so the object stays
+  // valid until here.
+  const std::shared_ptr<StreamGuard> guard = guard_;
+  const unsigned long stream = guard->stream;
+
   // update stream state
   stream_.state = STREAM_STOPPED;
+  if ( lost ) reportLostDevice( guard, stream );
 }
 
 //******************** End of __WINDOWS_WASAPI__ *********************//
