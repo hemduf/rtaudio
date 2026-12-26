@@ -757,6 +757,9 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     input at once, or if the output of such devices would be only just in
     time, it is one buffer more.  Devices that do not start together give five
     buffers of input before the first callback, to find that out.
+    What a plug-in keeps back is not included: dsnoop gives its input only at
+    the end of its own periods, which can be more than one of them later.
+    getStreamTimestamps() has this time.
 
     With JACK, it is the latency of the ports, which includes a period of the
     server for each direction.  If the server gets another buffer size while
