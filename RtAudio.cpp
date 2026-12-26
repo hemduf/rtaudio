@@ -569,6 +569,7 @@ public:
 
 #if defined(__LINUX_PIPE__)
 
+#include <map>
 #include <unordered_map>
 
 #include <pipewire/extensions/metadata.h>
@@ -577,6 +578,7 @@ public:
 #include <spa/param/audio/format-utils.h>
 #include <spa/utils/json.h>
 #include <spa/utils/result.h>
+#include <unistd.h>
 
 class RtApiPipe : public RtApi
 {
@@ -595,9 +597,6 @@ public:
   RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
 private:
-  static void inputStateChanged( void *data, pw_stream_state old,
-                                 pw_stream_state state, const char *error );
-
   static void inputAddBuffer( void *data, pw_buffer *buffer );
   static void outputAddBuffer( void *data, pw_buffer *buffer );
 
@@ -644,8 +643,6 @@ private:
 
   pw_stream_events inputEvents = { 0 };
   pw_stream_events outputEvents = { 0 };
-
-  pw_link *link = nullptr;
 
   // the buffers for the user's callback where those of PipeWire do not fit:
   // the input of a duplex stream, which the output callback needs, and
@@ -697,6 +694,9 @@ private:
   bool found[2] = { false, false };
   std::string openedUid[2];
   int registrySync = 0;
+
+  // the names of the sink and of the source of each device, by its number.
+  std::map<unsigned int, std::string> nodes[2];
 
 };
 
@@ -13419,6 +13419,16 @@ struct EventData : public CallbackData
   std::vector<RtAudio::DeviceInfo> oldInfos;
   std::vector<RtAudio::DeviceInfo> newInfos;
 
+  // the sinks and the sources.
+  struct Node
+  {
+    std::string name;
+    uint32_t device;
+    int priority;
+  };
+
+  std::vector<Node> nodes[2];
+
   int seq = 0;
 
 private:
@@ -13713,8 +13723,32 @@ void nodeInfo( void *data, const pw_node_info *info )
     return;
   }
 
-  nodeData->name = strdup( spa_dict_lookup( info->props, PW_KEY_NODE_NAME ) );
+  const char *name = spa_dict_lookup( info->props, PW_KEY_NODE_NAME );
+
+  nodeData->name = strdup( name ? name : "" );
   nodeData->device = strtoul( device, nullptr, 10 );
+
+  if ( const char *media = spa_dict_lookup( info->props, PW_KEY_MEDIA_CLASS ) )
+  {
+    const char *priority = spa_dict_lookup( info->props, PW_KEY_PRIORITY_SESSION );
+
+    const std::string kind = media;
+
+    // "Audio/Source/Internal" is behind another node of the same device, which is better.
+    const bool internal = kind.find( "/Internal" ) != std::string::npos;
+
+    const EventData::Node node = { nodeData->name, nodeData->device, internal ? -1 : priority ? atoi( priority ) : 0 };
+
+    if ( kind.find( "Audio/Sink" ) == 0 || kind == "Audio/Duplex" )
+    {
+      nodeData->eventData->nodes[0].push_back( node );
+    }
+
+    if ( kind.find( "Audio/Source" ) == 0 || kind == "Audio/Duplex" )
+    {
+      nodeData->eventData->nodes[1].push_back( node );
+    }
+  }
 
   pw_node_enum_params( nodeData->node, nodeData->eventData->seq,
                        SPA_PARAM_EnumFormat, 0, -1, nullptr );
@@ -13811,7 +13845,6 @@ RtApiPipe :: RtApiPipe()
 
   inputEvents.version = PW_VERSION_STREAM_EVENTS;
   inputEvents.process = processInput;
-  inputEvents.state_changed = inputStateChanged;
   inputEvents.add_buffer = inputAddBuffer;
   
   outputEvents.version = PW_VERSION_STREAM_EVENTS;
@@ -13943,11 +13976,6 @@ void RtApiPipe :: closeStream( void )
     pw_stream_destroy( output );
   }
 
-  if ( link )
-  {
-    pw_proxy_destroy( (pw_proxy *)link );
-  }
-
   if ( registry )
   {
     spa_hook_remove( &registryListener );
@@ -13973,7 +14001,6 @@ void RtApiPipe :: closeStream( void )
 
   input = nullptr;
   output = nullptr;
-  link = nullptr;
   registry = nullptr;
   core = nullptr;
   context = nullptr;
@@ -14141,56 +14168,6 @@ RtAudioErrorType RtApiPipe :: deactivate( bool flush )
   stream_.callbackInfo.isRunning = false;
 
   return RTAUDIO_NO_ERROR;
-}
-
-// this callback runs before the input stream (if created) begins streaming. if
-// an output stream has already been connected, meaning that the user requested
-// a duplex stream, this callback links the two streams so that their buffers
-// and callbacks are synchronized.
-void RtApiPipe :: inputStateChanged( void *data, pw_stream_state old,
-                                     pw_stream_state state, const char *error )
-{
-  RtApiPipe *api = (RtApiPipe *)data;
-
-  if ( state == PW_STREAM_STATE_PAUSED && api->output &&
-       pw_stream_get_state(api->output, nullptr) == PW_STREAM_STATE_PAUSED )
-  {
-    if ( !pw_context_load_module( api->context, "libpipewire-module-link-factory",
-                                  nullptr, nullptr ) )
-    {
-      api->errorText_ = "RtApiPipe::inputStateChanged: failed to load link factory module.";
-
-      api->error( RTAUDIO_SYSTEM_ERROR );
-
-      return;
-    }
-
-    char inputId[11];
-    char outputId[11];
-
-    snprintf( inputId, 11, "%u", pw_stream_get_node_id( api->input ) );
-    snprintf( outputId, 11, "%u", pw_stream_get_node_id( api->output ) );
-
-    pw_properties *linkProps = pw_properties_new
-    (
-      PW_KEY_LINK_INPUT_NODE, inputId,
-      PW_KEY_LINK_OUTPUT_NODE, outputId,
-      nullptr
-    );
-
-    api->link = (pw_link *)pw_core_create_object( api->core, "link-factory",
-                                                  PW_TYPE_INTERFACE_Link, PW_VERSION_LINK,
-                                                  &linkProps->dict, 0 );
-
-    if ( !api->link )
-    {
-      api->errorText_ = "RtApiPipe::inputStateChanged: failed to link input and output streams.";
-
-      api->error( RTAUDIO_SYSTEM_ERROR );
-    }
-
-    pw_properties_free( linkProps );
-  }
 }
 
 void RtApiPipe :: Staging :: reserve( size_t size )
@@ -14640,6 +14617,31 @@ void RtApiPipe :: probeDevices( void )
 
   deviceList_.clear();
 
+  for ( int i = 0; i < 2; i++ )
+  {
+    const std::string &standard = i == 0 ? eventData.defaultOutput : eventData.defaultInput;
+
+    nodes[i].clear();
+
+    for ( const RtAudio::DeviceInfo &info : eventData.newInfos )
+    {
+      const EventData::Node *best = nullptr;
+
+      for ( const EventData::Node &node : eventData.nodes[i] )
+      {
+        if ( node.device == info.ID && ( !best || node.name == standard || ( best->name != standard && node.priority > best->priority ) ) )
+        {
+          best = &node;
+        }
+      }
+
+      if ( best )
+      {
+        nodes[i][info.ID] = best->name;
+      }
+    }
+  }
+
   for ( RtAudio::DeviceInfo& info : eventData.newInfos )
   {
     // all PipeWire streams run at 48000 Hz internally, but they are virtual,
@@ -14754,6 +14756,23 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     spa_format_audio_raw_build( &builder, SPA_PARAM_EnumFormat, &info )
   };
 
+  // a device can have a sink and a source, and the sink has an output for its
+  // monitor as well. so name the one that is meant.
+  const auto node = nodes[mode].find( deviceId );
+
+  if ( node == nodes[mode].end() )
+  {
+    // the session manager would take another device.
+    errorText_ = std::string( "RtApiPipe::probeDeviceOpen: the device has no " ) + ( mode == INPUT ? "input." : "output." );
+
+    return FAILURE;
+  }
+
+  const std::string &target = node->second;
+
+  // both directions of a duplex stream must run in the same cycles.
+  const std::string group = "rtaudio-" + std::to_string( getpid() ) + "-" + std::to_string( (uintptr_t)this );
+
   if ( mode == INPUT )
   {
     pw_properties *inputProps = pw_properties_new
@@ -14781,6 +14800,10 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       pw_properties_add(inputProps, &dict);
     }
 
+    pw_properties_set( inputProps, PW_KEY_NODE_GROUP, group.c_str() );
+
+    pw_properties_set( inputProps, PW_KEY_TARGET_OBJECT, target.c_str() );
+
     input = pw_stream_new( core, "rtaudio-input", inputProps );
 
     if ( !input )
@@ -14792,7 +14815,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pw_stream_add_listener( input, &inputListener, &inputEvents, this );
     
-    if ( const int result = pw_stream_connect( input, PW_DIRECTION_INPUT, deviceId,
+    if ( const int result = pw_stream_connect( input, PW_DIRECTION_INPUT, PW_ID_ANY,
                                                (pw_stream_flags)flags, streamParams, 1 ) )
     {
       errorText_ = "RtApiPipe::probeDeviceOpen: error connecting stream.";
@@ -14837,6 +14860,10 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       pw_properties_add(outputProps, &dict);
     }
 
+    pw_properties_set( outputProps, PW_KEY_NODE_GROUP, group.c_str() );
+
+    pw_properties_set( outputProps, PW_KEY_TARGET_OBJECT, target.c_str() );
+
     output = pw_stream_new( core, "rtaudio-output", outputProps );
 
     if ( !output )
@@ -14848,7 +14875,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pw_stream_add_listener( output, &outputListener, &outputEvents, this );
     
-    if ( const int result = pw_stream_connect( output, PW_DIRECTION_OUTPUT, deviceId,
+    if ( const int result = pw_stream_connect( output, PW_DIRECTION_OUTPUT, PW_ID_ANY,
                                                (pw_stream_flags)flags, streamParams, 1 ) )
     {
       errorText_ = "RtApiPipe::probeDeviceOpen: error connecting stream.";

@@ -45,8 +45,6 @@ pulse)
   ;;
 pipe)
   export XDG_CONFIG_HOME=$work
-  mkdir -p "$work/pipewire/pipewire.conf.d"
-  echo 'context.spa-libs = { audiotestsrc = audiotestsrc/libspa-audiotestsrc }' > "$work/pipewire/pipewire.conf.d/test.conf"
   cc -o "$work/device" "$here/pipedevice.c" $(pkg-config --cflags --libs libpipewire-0.3) || exit 2
   pipewire > "$work/log" 2>&1 &
   sleep 1
@@ -58,22 +56,22 @@ pipe)
   for i in $(seq 50); do [ -s "$work/id" ] && break; sleep 0.1; done
   of_device="object.linger=true audio.position=[FL FR] device.id=$(cat "$work/id")"
   pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=test.sink media.class=Audio/Sink $of_device }" > /dev/null
-  pw-cli create-node adapter "{ factory.name=audiotestsrc node.name=test.source media.class=Audio/Source $of_device }" > /dev/null
-  sleep 1
+  # The source gives what the node test.loop gets: silence, and more from below.
+  pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=test.quiet media.class=Audio/Sink object.linger=true audio.position=[FL FR] }" > /dev/null
+  pw-loopback --capture-props="{ node.name=test.loop stream.capture.sink=true target.object=test.quiet }" \
+    --playback-props="{ node.name=test.source media.class=Audio/Source $of_device }" > /dev/null 2>&1 3>&- &
+  sleep 2
   run fake.device fake.device
-  # The input stream gets the output stream itself, whatever the server has
-  # connected. The monitor of the sink would be one cycle later, and does not
-  # say so.
+  # The source gives it in the same cycle. The monitor of the sink would be one
+  # cycle later, and does not say so.
+  # pw-link can wait for good if the stream closes at that moment.
   while sleep 0.05; do
     for c in FL FR; do
-      to=streamtimes:input_$c
-      pw-link -i 2> /dev/null | grep -q "^$to$" || continue
-      others=$(pw-link -i -l 2> /dev/null | awk -v to=$to '/^[^ ]/ { this = $1 } /\|<-/ && this == to { print $NF }')
-      for from in $others; do [ $from = ${from_stream:-streamtimes:output}_$c ] || pw-link -d $from $to 2> /dev/null; done
-      pw-link ${from_stream:-streamtimes:output}_$c $to 2> /dev/null
-    done
+      for name in streamtimes formats chain-player; do timeout 0.5 pw-link $name:output_$c test.loop:input_$c; done
+    done 2> /dev/null
   done 3>&- &
   run fake.device fake.device 0.1
+  formats fake.device fake.device
   ;;
 esac
 
