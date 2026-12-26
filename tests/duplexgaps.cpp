@@ -74,6 +74,7 @@ struct Test {
   bool stamps;                // ask for the times; without them, only the sound tells the gaps
   int silent;                 // frames of silence one after the other in the input
   int silences;               // times that this was 1 ms or more
+  int excused;                // those that a long callback has made
   int longest;                // frames of the longest one
   double lateTime;            // when a callback last came after such a time, in seconds after the start, or less than 0
   unsigned long long next;    // when the input of the next callback begins, or 0
@@ -94,7 +95,7 @@ struct Test {
     low[0] = low[1] = 1;
     high[0] = high[1] = -1;
     had = waiting = false;
-    silent = silences = longest = 0;
+    silent = silences = excused = longest = 0;
     lateTime = -1;
     next = 0;
   }
@@ -131,6 +132,7 @@ static int callback( void *output, void *input, unsigned int frames, double, RtA
       if ( test->silent == (int) test->rate / 1000 ) {
         test->silences++;
         // The gap is heard some time after it was made.
+        if ( test->stall > 20 && seconds( test->stalled, now ) < 0.4 ) test->excused++;
         if ( !test->stamps && !test->stall && test->lateTime >= 0 && seconds( test->begin, now ) - test->lateTime < 0.3 ) test->late++;
       }
       continue;
@@ -266,14 +268,16 @@ int main( int argc, char *argv[] )
     if ( test.loop ) check( test.wrong * 50 < test.heard, "each channel arrives in its place" );
     // A longer callback makes a gap. If that is about as long as the output
     // lasts, WASAPI does not say whether there was one, and the times are absent
-    // until there surely is one.
-    const bool gap = test.stall > 20, maybe = gap && test.stall < 60;
+    // until there surely is one. Then only the sound can tell the gaps.
+    const bool maybe = api == RtAudio::WINDOWS_WASAPI && test.stall > 20 && test.stall < latency + 15;
     if ( test.load < 90 ) {
       check( begins && test.gaps.empty(), "no gaps" );
+      check( !maybe || test.loop, "callbacks of this length need the loop" );
+      check( test.excused <= length + 1, "one gap for each long callback" );
       check( test.late <= 1, "the system was late more than once" );
       check( test.stall || test.lost <= 1, "all input arrives" );
       check( given / test.rate > 0.8 * length - 0.5, "enough callbacks" );
-      if ( test.loop ) check( test.silences <= ( gap ? (int) ( length + 1 ) : 0 ) + test.late + (int) test.gaps.size(), "the sound has no other gaps" );
+      if ( test.loop ) check( test.silences <= test.excused + test.late + (int) test.gaps.size(), "the sound has no other gaps" );
       if ( test.loop ) check( test.longest < ( 0.15 + 1e-3 * test.stall ) * test.rate, "a gap is short" );
     }
     if ( test.load < 90 && test.stamps ) {

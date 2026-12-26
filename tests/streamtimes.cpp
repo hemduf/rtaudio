@@ -189,7 +189,10 @@ static void checkSeries( const Record &times, bool input, unsigned int rate, boo
     const Time time = input ? stamp.inputTime : stamp.outputTime;
     if ( !has ) zero = zero && time == 0;
     if ( has && first < 0 ) first = i;
-    if ( !has && first >= 0 ) { ++missing; ++part; }
+    if ( !has && first >= 0 ) {
+      ++missing;
+      if ( api == RtAudio::WINDOWS_WASAPI && !input ) ++part; // the output can have had a gap
+    }
     // A busy computer can miss a cycle of PipeWire. Its frames are lost, and the
     // next callback comes a cycle later, as does the time. The one after it can
     // come at once then, with the same time.
@@ -216,7 +219,7 @@ static void checkSeries( const Record &times, bool input, unsigned int rate, boo
   CHECK( ordered );
   CHECK( plausible );
   // The best lines through them: their slope and the largest distance. The time
-  // is absent after a gap, and all that follows is later by an unknown time. So
+  // of the output of WASAPI is absent after a gap, and all that follows is later by an unknown time. So
   // each part has a line of its own, but the slope is the same.
   std::vector<double> mx( x.size() ), my( x.size() );
   for ( size_t from=0, to; from<x.size(); from=to ) {
@@ -231,11 +234,22 @@ static void checkSeries( const Record &times, bool input, unsigned int rate, boo
   double worst = 0;
   for ( size_t i=0; i<x.size(); i++ ) worst = std::max( worst, std::fabs( y[i] - my[i] - slope * ( x[i] - mx[i] ) ) );
   const RtAudio::StreamTimestamps &last = times.stamps[COUNT-1];
+  // From one line to the next, the time can only become later, by a short gap.
+  double step = 0;
+  bool steps = true;
+  for ( size_t i=1; i<x.size(); i++ ) {
+    if ( parts[i] == parts[i-1] ) continue;
+    const double by = my[i] - my[i-1] - slope * ( mx[i] - mx[i-1] );
+    steps = steps && by > -2e6 && by < 1e8;
+    step = std::max( step, by );
+  }
+  CHECK( steps );
   std::cout << name << ": buffers " << slope * 1e9 * times.frames[COUNT-1] / rate / 1e6 << " ms apart, " << 1e3 * times.frames[COUNT-1] / rate
             << " expected, at most " << worst / 1e3 << " us off; the last one "
             << ( (double) (long long) ( ( input ? last.inputTime : last.outputTime ) - times.called[COUNT-1] ) ) / 1e6
             << " ms from the callback; first time in callback " << first << ", " << missing << " missing after it";
   if ( late ) std::cout << ", " << late << " callbacks came a cycle late";
+  if ( step > 0 ) std::cout << ", then up to " << step / 1e6 << " ms later";
   std::cout << std::endl;
   if ( !CHECK( std::fabs( slope - 1 ) < 0.003 && worst < 2e6 ) ) {
     std::cout << "  callback, ms from the callback, ms from the line:";
