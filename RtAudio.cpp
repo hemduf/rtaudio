@@ -13657,30 +13657,39 @@ void registryEvent( void *data, uint32_t id, uint32_t permissions,
 }
 
 // helper for extracting the default input/output node names, which are
-// reported as JSON by PipeWire.
+// reported as JSON by PipeWire. only uses what PipeWire 1.0 has as well.
 std::string jsonGetName( const char *json )
 {
-  spa_json iter;
-
-  const char *val;
-
-  int length = spa_json_begin( &iter, json, 256, &val );
-
-  spa_json sub;
-
-  spa_json_enter( &iter, &sub );
-
-  char key[5];
-
-  while ( ( length = spa_json_object_next( &sub, key, 5, &val ) ) > 0 )
+  if ( !json )
   {
-    if ( !strncmp( key, "name", 5 ) )
+    return "";
+  }
+
+  spa_json iter, sub;
+
+  spa_json_init( &iter, json, strlen( json ) );
+
+  if ( spa_json_enter_object( &iter, &sub ) <= 0 )
+  {
+    return "";
+  }
+
+  char key[256];
+
+  while ( spa_json_get_string( &sub, key, sizeof( key ) ) > 0 )
+  {
+    if ( !strcmp( key, "name" ) )
     {
-      char name[256];
+      char name[1024];
 
-      spa_json_parse_string( val, length, name );
+      return spa_json_get_string( &sub, name, sizeof( name ) ) > 0 ? name : "";
+    }
 
-      return name;
+    const char *value;
+
+    if ( spa_json_next( &sub, &value ) <= 0 )
+    {
+      break;
     }
   }
 
@@ -14857,7 +14866,8 @@ void RtApiPipe :: probeDevices( void )
 
   eventData.sync();
 
-  if ( const int result = pw_main_loop_run( loop ) )
+  // PipeWire 1.0 gives the number of events, and later versions 0.
+  if ( pw_main_loop_run( loop ) < 0 )
   {
     errorText_ = "RtApiPipe::probeDevices: failed to run main loop.";
 
@@ -15001,7 +15011,8 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   spa_pod_builder builder = SPA_POD_BUILDER_INIT( buffer, sizeof(buffer) );
 
-  const spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT
+  // not const, for PipeWire 1.0.
+  spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT
   (
     .format = interleaved ? iFormats.at(format) : pFormats.at(format),
     .rate = sampleRate,
@@ -15049,10 +15060,10 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
       spa_dict_item items[1] =
       {
-        SPA_DICT_ITEM(PW_KEY_PRIORITY_DRIVER, priority)
+        SPA_DICT_ITEM_INIT(PW_KEY_PRIORITY_DRIVER, priority)
       };
 
-      const spa_dict dict = SPA_DICT(items, 1);
+      const spa_dict dict = SPA_DICT_INIT(items, 1);
 
       pw_properties_add(inputProps, &dict);
     }
@@ -15108,10 +15119,10 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
       spa_dict_item items[1] =
       {
-        SPA_DICT_ITEM(PW_KEY_PRIORITY_DRIVER, priority)
+        SPA_DICT_ITEM_INIT(PW_KEY_PRIORITY_DRIVER, priority)
       };
 
-      const spa_dict dict = SPA_DICT(items, 1);
+      const spa_dict dict = SPA_DICT_INIT(items, 1);
 
       pw_properties_add(outputProps, &dict);
     }
