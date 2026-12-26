@@ -5,11 +5,12 @@
 # PipeWire needs pipewire, wireplumber, cc and pkg-config, and must run in
 # "dbus-run-session --".
 #
-# usage: streamtimes.sh jack|pulse|pipe <path of the streamtimes program> [path of streamchain]
+# usage: streamtimes.sh jack|pulse|pipe <path of the streamtimes program> [path of streamchain] [path of formats]
 
 api=$1
 program=$2
 chain=${3:-}
+formats=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
 export XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -19,6 +20,7 @@ trap 'kill $(jobs -p) 2> /dev/null; rm -rf "$work"' EXIT
 
 run() { timeout 200 "$program" "$api" "$@" || failures=$((failures + 1)); }
 chain() { [ -z "$chain" ] || timeout 100 "$chain" "$api" "$@" || failures=$((failures + 1)); }
+formats() { [ -z "$formats" ] || timeout 100 "$formats" "$api" "$@" || failures=$((failures + 1)); }
 
 case $api in
 jack)
@@ -28,6 +30,7 @@ jack)
   run "" ""
   run "" RtApiJack 1 # the recorder is connected to the player itself
   chain 100 333 2048 512 256
+  formats "" streamtimes
   ;;
 pulse)
   pulseaudio -n --daemonize=no --exit-idle-time=-1 --load=module-native-protocol-unix \
@@ -38,6 +41,7 @@ pulse)
   run x x.monitor
   run other - # a device that cannot take sound back tells less
   run x x.monitor 3
+  formats x x.monitor
   ;;
 pipe)
   export XDG_CONFIG_HOME=$work
