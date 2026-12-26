@@ -45,6 +45,8 @@ typedef std::chrono::steady_clock Clock;
 
 static const float LEVEL = 0.001f;
 
+struct Gap { double time, without, stalled; }; // seconds after the start, without a callback before it, and since the last stall
+
 struct Test {
   RtAudio audio;
   unsigned int rate;
@@ -55,7 +57,8 @@ struct Test {
   double spread;              // the largest difference of them
   double absent;              // the longest time without output times, in seconds
   double more;                // the last one, less getStreamLatency()
-  std::vector<double> gaps;   // seconds after the start
+  std::vector<Gap> gaps;
+  double without[3];          // the last times between two callbacks, in seconds
   int expected;               // gaps after a callback that took too long
   int late;                   // gaps after a time without a callback that is longer than the output lasts
   int lost;                   // times that the input went on later than it must
@@ -65,7 +68,7 @@ struct Test {
   unsigned long long next;    // when the input of the next callback begins, or 0
   Clock::time_point begin, stalled, last, lastTime;
   Test( RtAudio::Api api ) : audio( api ), rate( 48000 ), stall( 0 ), load( 0 ), loop( false ), least( 1e9 ), most( -1e9 ), spread( 0 ), absent( 0 ), more( 1e9 ),
-    expected( 0 ), late( 0 ), lost( 0 ), callbacks( 0 ), times( 0 ), first( -1 ), heard( 0 ), wrong( 0 ), had( false ), waiting( false ), next( 0 ) {}
+    expected( 0 ), late( 0 ), lost( 0 ), callbacks( 0 ), times( 0 ), first( -1 ), heard( 0 ), wrong( 0 ), had( false ), waiting( false ), next( 0 ) { without[0] = without[1] = without[2] = 0; }
 };
 
 static double seconds( Clock::time_point from, Clock::time_point to ) { return std::chrono::duration<double>( to - from ).count(); }
@@ -86,13 +89,17 @@ static int callback( void *output, void *input, unsigned int frames, double, RtA
 
   const Clock::time_point now = Clock::now();
   const RtAudio::StreamTimestamps stamps = test->audio.getStreamTimestamps();
-  if ( test->callbacks == 0 ) test->begin = test->lastTime = now;
+  if ( test->callbacks == 0 ) test->begin = test->lastTime = test->last = now;
+  test->without[2] = test->without[1];
+  test->without[1] = test->without[0];
+  test->without[0] = seconds( test->last, now );
   if ( test->had && !stamps.hasOutputTime ) {
     // The first gap after a stall is the one that it has made.
     if ( test->waiting && seconds( test->stalled, now ) < 0.2 ) test->expected++;
     // The computer was busy, or the input more than two periods of 10 ms late.
     else if ( seconds( test->last, now ) > 0.03 + (double) frames / test->rate ) test->late++;
-    else if ( test->gaps.size() < 1000 ) test->gaps.push_back( seconds( test->begin, now ) );
+    else if ( test->gaps.size() < 1000 ) test->gaps.push_back( { seconds( test->begin, now ), *std::max_element( test->without, test->without + 3 ),
+                                                               test->stall ? seconds( test->stalled, now ) : 0 } );
     test->waiting = false;
     test->least = 1e9;
     test->most = -1e9;
@@ -168,7 +175,11 @@ int main( int argc, char *argv[] )
     test.audio.closeStream();
 
     std::cout << "stream " << i + 1 << ": " << test.callbacks << " callbacks of " << frames << " frames, " << test.gaps.size() << " gaps";
-    for ( size_t k=0; k<std::min( test.gaps.size(), (size_t) 20 ); k++ ) std::cout << ( k ? ", " : " at " ) << test.gaps[k] << " s";
+    for ( size_t k=0; k<std::min( test.gaps.size(), (size_t) 20 ); k++ ) {
+      std::cout << ( k ? ", " : " at " ) << test.gaps[k].time << " s (" << 1e3 * test.gaps[k].without << " ms without a callback";
+      if ( test.stall ) std::cout << ", " << 1e3 * test.gaps[k].stalled << " ms after a long one";
+      std::cout << ")";
+    }
     if ( test.late ) std::cout << ", and " << test.late << " after the system was late";
     if ( test.stall ) std::cout << ", and " << test.expected << " after callbacks of " << test.stall << " ms";
     if ( test.lost ) std::cout << ", input lost " << test.lost << " times";
