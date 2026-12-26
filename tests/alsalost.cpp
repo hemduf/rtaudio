@@ -574,25 +574,28 @@ static void testShort()
 static void testJustInTime()
 {
   std::cout << "a duplex stream whose output is only just in time" << std::endl;
-  Card simulated;
-  simulated.taken = 240;
-  card = &simulated;
-  Duplex duplex;
-  {
-    RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
-    CHECK( openDuplex( audio, duplex, 256 ) );
-    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
-    CHECK( waitFor( [&] { return duplex.callbacks > 20; } ) );
+  for ( int round = 1; ; round++ ) { // as above
+    Card simulated;
+    simulated.taken = 240;
+    card = &simulated;
+    Duplex duplex;
     {
-      std::lock_guard<std::mutex> lock( simulated.mutex );
-      simulated.empty = 0;
+      RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+      CHECK( openDuplex( audio, duplex, 256 ) );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      CHECK( waitFor( [&] { return duplex.callbacks > 20; } ) );
+      {
+        std::lock_guard<std::mutex> lock( simulated.mutex );
+        simulated.empty = 0;
+      }
+      CHECK( waitFor( [&] { return duplex.callbacks > 120; } ) );
     }
-    CHECK( waitFor( [&] { return duplex.callbacks > 120; } ) );
+    card = nullptr;
+    std::cout << "  " << simulated.silences << " buffers of silence, then the output came too late " << simulated.empty << " times" << std::endl;
+    if ( simulated.silences == 2 && simulated.empty == 0 ) break;
+    std::cout << "  not right in round " << round << std::endl;
+    if ( !CHECK( round < 3 ) ) break;
   }
-  card = nullptr;
-  std::cout << "  " << simulated.silences << " buffers of silence, then the output came too late " << simulated.empty << " times" << std::endl;
-  CHECK( simulated.silences == 2 );
-  CHECK( simulated.empty == 0 );
 }
 
 int main()

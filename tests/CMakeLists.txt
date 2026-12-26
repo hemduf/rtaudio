@@ -114,6 +114,9 @@ target_link_libraries(duplexgaps ${LIBRTAUDIO} ${LINKLIBS})
 add_executable(streamchain streamchain.cpp)
 target_link_libraries(streamchain ${LIBRTAUDIO} ${LINKLIBS})
 
+add_executable(formats formats.cpp)
+target_link_libraries(formats ${LIBRTAUDIO} ${LINKLIBS})
+
 add_test(NAME apinames COMMAND apinames)
 
 if (RTAUDIO_API_ALSA)

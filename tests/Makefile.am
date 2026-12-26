@@ -1,5 +1,5 @@
 
-noinst_PROGRAMS = audioprobe playsaw playraw record duplex apinames testall teststops devicelost streamstops streamtimes duplexgaps streamchain
+noinst_PROGRAMS = audioprobe playsaw playraw record duplex apinames testall teststops devicelost streamstops streamtimes duplexgaps streamchain formats
 
 AM_CXXFLAGS = -Wall -I$(top_srcdir)
 
@@ -41,6 +41,9 @@ duplexgaps_LDADD = $(top_builddir)/librtaudio.la
 
 streamchain_SOURCES = streamchain.cpp
 streamchain_LDADD = $(top_builddir)/librtaudio.la
+
+formats_SOURCES = formats.cpp
+formats_LDADD = $(top_builddir)/librtaudio.la
 
 EXTRA_DIST = Windows CMakeLists.txt alsalost.cpp coredevice.cpp coreblocks.cpp jacklost.sh pulselost.sh pipelost.sh streamtimes.sh pipedevice.c jackkill.c
 

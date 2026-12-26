@@ -569,6 +569,7 @@ public:
 
 #if defined(__LINUX_PIPE__)
 
+#include <map>
 #include <unordered_map>
 
 #include <pipewire/extensions/metadata.h>
@@ -577,6 +578,7 @@ public:
 #include <spa/param/audio/format-utils.h>
 #include <spa/utils/json.h>
 #include <spa/utils/result.h>
+#include <unistd.h>
 
 class RtApiPipe : public RtApi
 {
@@ -595,9 +597,6 @@ public:
   RtAudio::StreamTimestamps getStreamTimestamps( void ) const override;
 
 private:
-  static void inputStateChanged( void *data, pw_stream_state old,
-                                 pw_stream_state state, const char *error );
-
   static void inputAddBuffer( void *data, pw_buffer *buffer );
   static void outputAddBuffer( void *data, pw_buffer *buffer );
 
@@ -616,7 +615,7 @@ private:
   {
     { RTAUDIO_SINT8, SPA_AUDIO_FORMAT_S8P },
     { RTAUDIO_SINT16, SPA_AUDIO_FORMAT_S16P },
-    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24P },
+    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24_32P },
     { RTAUDIO_SINT32, SPA_AUDIO_FORMAT_S32P },
     { RTAUDIO_FLOAT32, SPA_AUDIO_FORMAT_F32P },
     { RTAUDIO_FLOAT64, SPA_AUDIO_FORMAT_F64P }
@@ -626,7 +625,7 @@ private:
   {
     { RTAUDIO_SINT8, SPA_AUDIO_FORMAT_S8 },
     { RTAUDIO_SINT16, SPA_AUDIO_FORMAT_S16 },
-    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24 },
+    { RTAUDIO_SINT24, SPA_AUDIO_FORMAT_S24_32 },
     { RTAUDIO_SINT32, SPA_AUDIO_FORMAT_S32 },
     { RTAUDIO_FLOAT32, SPA_AUDIO_FORMAT_F32 },
     { RTAUDIO_FLOAT64, SPA_AUDIO_FORMAT_F64 }
@@ -645,8 +644,6 @@ private:
   pw_stream_events inputEvents = { 0 };
   pw_stream_events outputEvents = { 0 };
 
-  pw_link *link = nullptr;
-
   // the buffers for the user's callback where those of PipeWire do not fit:
   // the input of a duplex stream, which the output callback needs, and
   // non-interleaved channels, which PipeWire has in a buffer for each.
@@ -663,8 +660,53 @@ private:
   };
 
   Staging staging[2];
-  size_t inputFrames = 0;
-  pw_time inputTime = {}; // of these frames
+
+  // the input of a duplex stream on its way to the output callback. one thread
+  // puts frames in, and perhaps another one takes them. nobody waits. PipeWire
+  // does not say which of the two runs first in a cycle, and that can change at
+  // any moment. so the frames of one cycle are kept in reserve.
+  struct Fifo
+  {
+    // the time of a frame: that of the graph and the nanoseconds after it.
+    struct Mark
+    {
+      size_t frame;
+      long long time;
+      double offset;
+    };
+
+    std::vector<char> data;     // the ring, and one after the other if planar
+    std::vector<char> block;    // what the callback gets
+    size_t capacity = 0;        // frames of each
+    size_t size = 0;            // bytes of a sample
+    size_t channels = 0;
+    bool planar = false;
+    std::atomic<size_t> written { 0 }, read { 0 }; // frames since the start
+    std::atomic<size_t> last { 0 };                // frames that came at once
+    std::atomic<bool> full { false };              // some had no room
+    std::atomic<bool> resampled { false };         // so that number can change by a few frames
+    Mark marks[256];
+    std::atomic<size_t> marked { 0 };
+    unsigned int rate = 0;
+    size_t asked = 0;       // the length of a cycle that the stream has asked for
+
+    // only for the thread that takes them.
+    bool begun = false;     // some were taken
+    size_t reserve = 0;     // what waited when both directions had run, after the last change
+    size_t silent = 0;      // frames of silence that come before those that wait
+    double latency = 0;     // frames from the connector to the output callback
+
+    void setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t cycle );
+    void clear();
+    void push( const spa_buffer &source, size_t frames, const pw_time &time, double offset );
+    Mark pull( size_t frames, long long now );
+
+  private:
+    void copy( char *to, size_t toFrames, size_t toPlace, const char *from, size_t fromFrames, size_t fromPlace, size_t frames );
+  };
+
+  Fifo fifo;
+  Fifo::Mark inputMark = { 0, 0, 0 }; // of the input that the callback gets
 
   // cycles of silence to play before the stream stops, so that the last buffer
   // of the callback is heard; -1 if the callback did not ask for the end.
@@ -675,7 +717,6 @@ private:
 
   bool finished();
   void handleResult( int result );
-  void fitInput( size_t &frames );
 
   // tell when the device or the server goes away.
   static void globalFound( void *data, uint32_t id, uint32_t permissions,
@@ -697,6 +738,9 @@ private:
   bool found[2] = { false, false };
   std::string openedUid[2];
   int registrySync = 0;
+
+  // the names of the sink and of the source of each device, by its number.
+  std::map<unsigned int, std::string> nodes[2];
 
 };
 
@@ -11184,7 +11228,7 @@ struct rtaudio_pa_format_mapping_t {
 
 static const rtaudio_pa_format_mapping_t supported_sampleformats[] = {
   {RTAUDIO_SINT16, PA_SAMPLE_S16LE},
-  {RTAUDIO_SINT24, PA_SAMPLE_S24LE},
+  {RTAUDIO_SINT24, PA_SAMPLE_S24_32LE},
   {RTAUDIO_SINT32, PA_SAMPLE_S32LE},
   {RTAUDIO_FLOAT32, PA_SAMPLE_FLOAT32LE},
   {0, PA_SAMPLE_INVALID}};
@@ -13419,6 +13463,16 @@ struct EventData : public CallbackData
   std::vector<RtAudio::DeviceInfo> oldInfos;
   std::vector<RtAudio::DeviceInfo> newInfos;
 
+  // the sinks and the sources.
+  struct Node
+  {
+    std::string name;
+    uint32_t device;
+    int priority;
+  };
+
+  std::vector<Node> nodes[2];
+
   int seq = 0;
 
 private:
@@ -13713,8 +13767,32 @@ void nodeInfo( void *data, const pw_node_info *info )
     return;
   }
 
-  nodeData->name = strdup( spa_dict_lookup( info->props, PW_KEY_NODE_NAME ) );
+  const char *name = spa_dict_lookup( info->props, PW_KEY_NODE_NAME );
+
+  nodeData->name = strdup( name ? name : "" );
   nodeData->device = strtoul( device, nullptr, 10 );
+
+  if ( const char *media = spa_dict_lookup( info->props, PW_KEY_MEDIA_CLASS ) )
+  {
+    const char *priority = spa_dict_lookup( info->props, PW_KEY_PRIORITY_SESSION );
+
+    const std::string kind = media;
+
+    // "Audio/Source/Internal" is behind another node of the same device, which is better.
+    const bool internal = kind.find( "/Internal" ) != std::string::npos;
+
+    const EventData::Node node = { nodeData->name, nodeData->device, internal ? -1 : priority ? atoi( priority ) : 0 };
+
+    if ( kind.find( "Audio/Sink" ) == 0 || kind == "Audio/Duplex" )
+    {
+      nodeData->eventData->nodes[0].push_back( node );
+    }
+
+    if ( kind.find( "Audio/Source" ) == 0 || kind == "Audio/Duplex" )
+    {
+      nodeData->eventData->nodes[1].push_back( node );
+    }
+  }
 
   pw_node_enum_params( nodeData->node, nodeData->eventData->seq,
                        SPA_PARAM_EnumFormat, 0, -1, nullptr );
@@ -13811,7 +13889,6 @@ RtApiPipe :: RtApiPipe()
 
   inputEvents.version = PW_VERSION_STREAM_EVENTS;
   inputEvents.process = processInput;
-  inputEvents.state_changed = inputStateChanged;
   inputEvents.add_buffer = inputAddBuffer;
   
   outputEvents.version = PW_VERSION_STREAM_EVENTS;
@@ -13943,11 +14020,6 @@ void RtApiPipe :: closeStream( void )
     pw_stream_destroy( output );
   }
 
-  if ( link )
-  {
-    pw_proxy_destroy( (pw_proxy *)link );
-  }
-
   if ( registry )
   {
     spa_hook_remove( &registryListener );
@@ -13969,11 +14041,10 @@ void RtApiPipe :: closeStream( void )
 
   staging[0].clear();
   staging[1].clear();
-  inputFrames = 0;
+  fifo.setup( 0, 0, 0, false, 0, 0 );
 
   input = nullptr;
   output = nullptr;
-  link = nullptr;
   registry = nullptr;
   core = nullptr;
   context = nullptr;
@@ -14008,6 +14079,9 @@ RtAudioErrorType RtApiPipe :: startStream( void )
 
   int result = 0;
 
+  fifo.clear(); // before a callback can run
+  stream_.latency[0] = stream_.latency[1] = 0;
+
   if ( input && ( result = pw_stream_set_active( input, true ) ) )
   {
     errorText_ = "RtApiPipe::startStream: failed to activate input stream: " + std::string( spa_strerror( result ) );
@@ -14022,8 +14096,6 @@ RtAudioErrorType RtApiPipe :: startStream( void )
   {
     finishing = -1;
     asked = 0;
-    inputFrames = 0;
-    inputTime = {};
     stream_.state = STREAM_RUNNING;
     stream_.callbackInfo.isRunning = true;
 
@@ -14143,56 +14215,6 @@ RtAudioErrorType RtApiPipe :: deactivate( bool flush )
   return RTAUDIO_NO_ERROR;
 }
 
-// this callback runs before the input stream (if created) begins streaming. if
-// an output stream has already been connected, meaning that the user requested
-// a duplex stream, this callback links the two streams so that their buffers
-// and callbacks are synchronized.
-void RtApiPipe :: inputStateChanged( void *data, pw_stream_state old,
-                                     pw_stream_state state, const char *error )
-{
-  RtApiPipe *api = (RtApiPipe *)data;
-
-  if ( state == PW_STREAM_STATE_PAUSED && api->output &&
-       pw_stream_get_state(api->output, nullptr) == PW_STREAM_STATE_PAUSED )
-  {
-    if ( !pw_context_load_module( api->context, "libpipewire-module-link-factory",
-                                  nullptr, nullptr ) )
-    {
-      api->errorText_ = "RtApiPipe::inputStateChanged: failed to load link factory module.";
-
-      api->error( RTAUDIO_SYSTEM_ERROR );
-
-      return;
-    }
-
-    char inputId[11];
-    char outputId[11];
-
-    snprintf( inputId, 11, "%u", pw_stream_get_node_id( api->input ) );
-    snprintf( outputId, 11, "%u", pw_stream_get_node_id( api->output ) );
-
-    pw_properties *linkProps = pw_properties_new
-    (
-      PW_KEY_LINK_INPUT_NODE, inputId,
-      PW_KEY_LINK_OUTPUT_NODE, outputId,
-      nullptr
-    );
-
-    api->link = (pw_link *)pw_core_create_object( api->core, "link-factory",
-                                                  PW_TYPE_INTERFACE_Link, PW_VERSION_LINK,
-                                                  &linkProps->dict, 0 );
-
-    if ( !api->link )
-    {
-      api->errorText_ = "RtApiPipe::inputStateChanged: failed to link input and output streams.";
-
-      api->error( RTAUDIO_SYSTEM_ERROR );
-    }
-
-    pw_properties_free( linkProps );
-  }
-}
-
 void RtApiPipe :: Staging :: reserve( size_t size )
 {
   if ( size <= capacity )
@@ -14238,7 +14260,7 @@ void RtApiPipe :: inputAddBuffer( void *data, pw_buffer *buffer )
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
-  if ( api->output || !api->stream_.deviceInterleaved[1] )
+  if ( !api->output && !api->stream_.deviceInterleaved[1] )
   {
     api->staging[1].reserve( (size_t)buffer->buffer->datas[0].maxsize * buffer->buffer->n_datas );
   }
@@ -14308,14 +14330,210 @@ RtAudio::StreamTimestamps RtApiPipe :: getStreamTimestamps( void ) const
       setTime( times.hasOutputTime, times.outputTime, time.now, pipeDelay( time, stream_.sampleRate ) );
     }
 
-    time = inputTime;
-
     // the input of a duplex stream was taken before this callback.
-    if ( input && ( output ? inputFrames > 0 : pw_stream_get_time_n( input, &time, sizeof( time ) ) == 0 ) && time.now > 0 )
+    if ( input && output )
+    {
+      setTime( times.hasInputTime, times.inputTime, inputMark.time, inputMark.offset );
+    }
+
+    else if ( input && pw_stream_get_time_n( input, &time, sizeof( time ) ) == 0 && time.now > 0 )
     {
       setTime( times.hasInputTime, times.inputTime, time.now, -pipeDelay( time, stream_.sampleRate ) );
     }
   } );
+}
+
+// not while the callbacks run.
+void RtApiPipe :: Fifo :: setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t cycle )
+{
+  rate = sampleRate;
+  asked = cycle;
+  capacity = frames;
+  size = sampleSize;
+  channels = count;
+  planar = noninterleaved;
+  data.assign( frames * size * channels, 0 );
+  block.assign( frames * size * channels, 0 );
+  clear();
+}
+
+void RtApiPipe :: Fifo :: clear()
+{
+  written = read = last = marked = 0;
+  full = resampled = begun = false;
+  reserve = silent = 0;
+  latency = 0;
+}
+
+void RtApiPipe :: Fifo :: copy( char *to, size_t toFrames, size_t toPlace, const char *from, size_t fromFrames, size_t fromPlace, size_t frames )
+{
+  const size_t step = planar ? size : size * channels;
+
+  for ( size_t i = 0; frames && i < ( planar ? channels : 1 ); i++ )
+  {
+    memcpy( to + ( i * toFrames + toPlace ) * step, from + ( i * fromFrames + fromPlace ) * step, frames * step );
+  }
+}
+
+// what has no room is lost. that can only be when nobody has taken any for
+// long, and pull() leaves out all that waits then.
+void RtApiPipe :: Fifo :: push( const spa_buffer &source, size_t frames, const pw_time &time, double offset )
+{
+  const size_t begin = written;
+
+  if ( frames > capacity - ( begin - read ) )
+  {
+    full = true;
+
+    return;
+  }
+
+  if ( !frames )
+  {
+    return;
+  }
+
+  // the clock of the graph has the rate of the graph.
+  resampled = time.rate.denom != (uint64_t)time.rate.num * rate;
+
+  const size_t place = begin % capacity, first = std::min( frames, capacity - place );
+  const size_t step = planar ? size : size * channels;
+
+  for ( size_t i = 0; i < ( planar ? channels : 1 ); i++ )
+  {
+    char *target = data.data() + i * capacity * step;
+
+    if ( i < source.n_datas && source.datas[i].data )
+    {
+      const char *samples = (const char *)source.datas[i].data;
+
+      memcpy( target + place * step, samples, first * step );
+      memcpy( target, samples + first * step, ( frames - first ) * step );
+    }
+
+    else
+    {
+      memset( target + place * step, 0, first * step );
+      memset( target, 0, ( frames - first ) * step );
+    }
+  }
+
+  const size_t count = marked;
+
+  marks[count % 256] = { begin, time.now, offset };
+  marked = count + 1;
+  last = frames;
+  written = begin + frames;
+}
+
+// puts the next frames into the block, and returns the time of the first one.
+// "now" is the time of the cycle.
+//
+// what waits after both directions have run must be enough for the next cycle,
+// because its output can come before its input. silence goes ahead for that at
+// the start, when the server makes the cycles longer, and after a cycle that
+// had no input, which is a gap anyway. another program can make the cycles
+// shorter than the stream has asked for, and they get longer when it ends, so
+// the reserve is never less than that. when the cycles get shorter, it stays as
+// it is: leaving something out would be a gap.
+RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, long long now )
+{
+  size_t begin = read;
+
+  // the output stood still, and all that waits is old.
+  if ( full.exchange( false ) )
+  {
+    begin = written;
+    begun = false;
+    silent = 0;
+  }
+
+  const size_t end = written;
+
+  // the time of the newest frames says if they are those of this cycle. the other
+  // thread can put more in meanwhile, which do not count yet.
+  size_t newest = marked;
+
+  while ( newest > 0 && (std::ptrdiff_t)( marks[( newest - 1 ) % 256].frame - end ) >= 0 )
+  {
+    newest--;
+  }
+
+  const bool any = begin != end;
+  const bool came = any && ( now == 0 || marks[( newest - 1 ) % 256].time == now );
+  const size_t cycle = std::max( asked, std::max<size_t>( frames, last ) );
+
+  if ( begun || any )
+  {
+    const size_t waiting = end - begin + silent;
+    size_t level = waiting + ( came ? 0 : frames );
+
+    if ( !begun || level < frames + cycle || level > frames + reserve + 2 * cycle )
+    {
+      reserve = cycle + ( resampled ? 8 : 0 );
+      begun = true;
+
+      const size_t wanted = frames + reserve;
+
+      if ( level < wanted )
+      {
+        silent += wanted - level;
+      }
+
+      else
+      {
+        const size_t much = std::min( level - wanted, waiting ), quiet = std::min( much, silent );
+
+        silent -= quiet;
+        begin += much - quiet;
+      }
+
+      level = wanted;
+    }
+
+    latency = (double)( level - frames );
+  }
+
+  const size_t missing = begun ? std::min( silent, frames ) : frames;
+  const size_t given = std::min( frames - missing, end - begin ), quiet = frames - given;
+  const size_t step = planar ? size : size * channels;
+
+  silent -= std::min( silent, missing );
+
+  for ( size_t i = 0; i < ( planar ? channels : 1 ); i++ )
+  {
+    memset( block.data() + i * frames * step, 0, quiet * step );
+  }
+
+  const size_t place = capacity ? begin % capacity : 0, first = std::min( given, capacity - place );
+
+  copy( block.data(), frames, quiet, data.data(), capacity, place, first );
+  copy( block.data(), frames, quiet + first, data.data(), capacity, 0, given - first );
+
+  Mark result = { 0, 0, 0 };
+
+  // the last one that is not after these frames. an old one can be written
+  // over, but not one of frames that still wait.
+  for ( size_t i = newest; given && i > 0 && i + 200 > newest; i-- )
+  {
+    const Mark &mark = marks[( i - 1 ) % 256];
+
+    if ( (std::ptrdiff_t)( begin - mark.frame ) >= 0 )
+    {
+      result = mark;
+      result.offset += ( (double)( begin - mark.frame ) - (double)quiet ) * 1e9 / rate;
+      break;
+    }
+  }
+
+  if ( any )
+  {
+    latency -= marks[( newest - 1 ) % 256].offset * rate / 1e9; // the way from the device
+  }
+
+  read = begin + given;
+
+  return result;
 }
 
 // this is the audio callback for input streams. if an output stream exists,
@@ -14345,26 +14563,18 @@ void RtApiPipe :: processInput( void *data )
   size_t frames = source.datas[0].data ? source.datas[0].chunk->size / ( planar ? size : stride ) : 0;
   void *samples = source.datas[0].data;
 
-  if ( api->output || planar )
+  if ( !api->output && planar )
   {
     // in this order: a larger buffer can come at any moment.
     frames = std::min( frames, staging.capacity / stride );
     char *target = staging.data;
     samples = target;
 
-    if ( planar )
-    {
-      const size_t channels = std::min<size_t>( source.n_datas, api->stream_.nDeviceChannels[1] );
+    const size_t channels = std::min<size_t>( source.n_datas, api->stream_.nDeviceChannels[1] );
 
-      for ( size_t i = 0; frames && i < channels; i++ )
-      {
-        memcpy( target + i * frames * size, source.datas[i].data, frames * size );
-      }
-    }
-
-    else if ( frames )
+    for ( size_t i = 0; frames && i < channels; i++ )
     {
-      memcpy( target, source.datas[0].data, frames * stride );
+      memcpy( target + i * frames * size, source.datas[i].data, frames * size );
     }
   }
 
@@ -14372,11 +14582,14 @@ void RtApiPipe :: processInput( void *data )
 
   if ( api->output )
   {
-    api->inputFrames = frames;
-    if ( frames == 0 || pw_stream_get_time_n( api->input, &api->inputTime, sizeof( api->inputTime ) ) != 0 )
+    pw_time time = {};
+
+    if ( pw_stream_get_time_n( api->input, &time, sizeof( time ) ) != 0 )
     {
-      api->inputTime = {};
+      time = {};
     }
+
+    api->fifo.push( source, frames, time, -pipeDelay( time, api->stream_.sampleRate ) );
   }
 
   else if ( frames && !api->finished() )
@@ -14386,8 +14599,11 @@ void RtApiPipe :: processInput( void *data )
     TimesScope times( *api->guard_ );
 
     result = info.callback( nullptr, samples, frames,
-                            input->time, api->stream_.streamTime,
+                            api->getStreamTime(), 0,
                             info.userData );
+
+    // the server decides about the number of frames.
+    api->stream_.streamTime += (double)frames / api->stream_.sampleRate;
   }
 
   pw_stream_queue_buffer( api->input, input );
@@ -14402,11 +14618,9 @@ void RtApiPipe :: processInput( void *data )
 // this is the audio callback for output streams. since it runs second for
 // duplex streams, it always calls the user's audio callback regardless of
 // whether or not an input stream exists; the contents of the input buffer are
-// either null or were determined beforehand in the input stream callback. note
-// that "runs second" is just a conceptual ordering enforced by this API;
-// although PipeWire guarantees that the input and output callbacks will
-// be evenly interleaved for linked streams, it does not guarantee that the
-// input callback will be called first.
+// either null or were put into the fifo by the input stream callback. note that
+// "runs second" is just a conceptual ordering enforced by this API; both
+// callbacks run once in each cycle, but in any order, and perhaps on two threads.
 void RtApiPipe :: processOutput( void *data )
 {
   RtApiPipe *api = (RtApiPipe *)data;
@@ -14442,7 +14656,18 @@ void RtApiPipe :: processOutput( void *data )
 
   if ( api->input )
   {
-    api->fitInput( frames );
+    pw_time time = {};
+
+    if ( pw_stream_get_time_n( api->output, &time, sizeof( time ) ) != 0 )
+    {
+      time = {};
+    }
+
+    frames = std::min( frames, api->fifo.capacity / 4 );
+
+    api->inputMark = api->fifo.pull( frames, time.now );
+    api->stream_.latency[0] = (unsigned long)std::max( 0.0, pipeDelay( time, api->stream_.sampleRate ) * api->stream_.sampleRate / 1e9 + 0.5 );
+    api->stream_.latency[1] = (unsigned long)std::max( 0.0, api->fifo.latency + 0.5 );
   }
 
   int result = 0;
@@ -14458,9 +14683,18 @@ void RtApiPipe :: processOutput( void *data )
 
     TimesScope times( *api->guard_ );
 
-    result = info.callback( samples, api->input ? api->staging[1].data.load() : nullptr, frames,
-                            output->time, api->stream_.streamTime,
+    result = info.callback( samples, api->input ? api->fifo.block.data() : nullptr, frames,
+                            api->getStreamTime(), 0,
                             info.userData );
+
+    // the server decides about the number of frames.
+    api->stream_.streamTime += (double)frames / api->stream_.sampleRate;
+
+    // the callback has aborted the stream, and has perhaps given nothing.
+    if ( result == 2 || api->asked == 2 )
+    {
+      memset( samples, 0, frames * size * channels );
+    }
   }
 
   for ( size_t i = 0; i < target.n_datas; i++ )
@@ -14480,48 +14714,6 @@ void RtApiPipe :: processOutput( void *data )
   pw_stream_queue_buffer( api->output, output );
 
   api->handleResult( result );
-}
-
-// gives the output callback as many frames of input as it has frames of
-// output. what the input did not deliver is silent.
-void RtApiPipe :: fitInput( size_t &frames )
-{
-  const size_t size = formatBytes( stream_.deviceFormat[1] );
-  const size_t channels = stream_.nDeviceChannels[1];
-  const size_t stride = size * channels;
-
-  frames = std::min( frames, staging[1].capacity / stride );
-
-  char *buffer = staging[1].data;
-
-  if ( frames == inputFrames || !frames )
-  {
-    return;
-  }
-
-  const size_t given = std::min( frames, inputFrames );
-
-  if ( stream_.deviceInterleaved[1] )
-  {
-    memset( buffer + given * stride, 0, ( frames - given ) * stride );
-  }
-
-  else
-  {
-    // move the channels to their new places, without writing over one that is
-    // still to be moved.
-    const bool larger = frames > inputFrames;
-
-    for ( size_t n = 0; n < channels; n++ )
-    {
-      const size_t i = larger ? channels - 1 - n : n;
-
-      memmove( buffer + i * frames * size, buffer + i * inputFrames * size, given * size );
-      memset( buffer + ( i * frames + given ) * size, 0, ( frames - given ) * size );
-    }
-  }
-
-  inputFrames = frames;
 }
 
 void RtApiPipe :: probeDevices( void )
@@ -14633,6 +14825,31 @@ void RtApiPipe :: probeDevices( void )
   pw_main_loop_destroy( loop );
 
   deviceList_.clear();
+
+  for ( int i = 0; i < 2; i++ )
+  {
+    const std::string &standard = i == 0 ? eventData.defaultOutput : eventData.defaultInput;
+
+    nodes[i].clear();
+
+    for ( const RtAudio::DeviceInfo &info : eventData.newInfos )
+    {
+      const EventData::Node *best = nullptr;
+
+      for ( const EventData::Node &node : eventData.nodes[i] )
+      {
+        if ( node.device == info.ID && ( !best || node.name == standard || ( best->name != standard && node.priority > best->priority ) ) )
+        {
+          best = &node;
+        }
+      }
+
+      if ( best )
+      {
+        nodes[i][info.ID] = best->name;
+      }
+    }
+  }
 
   for ( RtAudio::DeviceInfo& info : eventData.newInfos )
   {
@@ -14748,6 +14965,23 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     spa_format_audio_raw_build( &builder, SPA_PARAM_EnumFormat, &info )
   };
 
+  // a device can have a sink and a source, and the sink has an output for its
+  // monitor as well. so name the one that is meant.
+  const auto node = nodes[mode].find( deviceId );
+
+  if ( node == nodes[mode].end() )
+  {
+    // the session manager would take another device.
+    errorText_ = std::string( "RtApiPipe::probeDeviceOpen: the device has no " ) + ( mode == INPUT ? "input." : "output." );
+
+    return FAILURE;
+  }
+
+  const std::string &target = node->second;
+
+  // both directions of a duplex stream must run in the same cycles.
+  const std::string group = "rtaudio-" + std::to_string( getpid() ) + "-" + std::to_string( (uintptr_t)this );
+
   if ( mode == INPUT )
   {
     pw_properties *inputProps = pw_properties_new
@@ -14775,6 +15009,10 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       pw_properties_add(inputProps, &dict);
     }
 
+    pw_properties_set( inputProps, PW_KEY_NODE_GROUP, group.c_str() );
+
+    pw_properties_set( inputProps, PW_KEY_TARGET_OBJECT, target.c_str() );
+
     input = pw_stream_new( core, "rtaudio-input", inputProps );
 
     if ( !input )
@@ -14786,7 +15024,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pw_stream_add_listener( input, &inputListener, &inputEvents, this );
     
-    if ( const int result = pw_stream_connect( input, PW_DIRECTION_INPUT, deviceId,
+    if ( const int result = pw_stream_connect( input, PW_DIRECTION_INPUT, PW_ID_ANY,
                                                (pw_stream_flags)flags, streamParams, 1 ) )
     {
       errorText_ = "RtApiPipe::probeDeviceOpen: error connecting stream.";
@@ -14799,7 +15037,6 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     stream_.deviceInterleaved[1] = interleaved;
     stream_.doByteSwap[1] = false;
     stream_.doConvertBuffer[1] = false;
-    stream_.latency[1] = *bufferSize / sampleRate;
     stream_.nDeviceChannels[1] = channels;
     stream_.nUserChannels[1] = channels;
   }
@@ -14831,6 +15068,10 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       pw_properties_add(outputProps, &dict);
     }
 
+    pw_properties_set( outputProps, PW_KEY_NODE_GROUP, group.c_str() );
+
+    pw_properties_set( outputProps, PW_KEY_TARGET_OBJECT, target.c_str() );
+
     output = pw_stream_new( core, "rtaudio-output", outputProps );
 
     if ( !output )
@@ -14842,7 +15083,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pw_stream_add_listener( output, &outputListener, &outputEvents, this );
     
-    if ( const int result = pw_stream_connect( output, PW_DIRECTION_OUTPUT, deviceId,
+    if ( const int result = pw_stream_connect( output, PW_DIRECTION_OUTPUT, PW_ID_ANY,
                                                (pw_stream_flags)flags, streamParams, 1 ) )
     {
       errorText_ = "RtApiPipe::probeDeviceOpen: error connecting stream.";
@@ -14855,7 +15096,6 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     stream_.deviceInterleaved[0] = interleaved;
     stream_.doByteSwap[0] = false;
     stream_.doConvertBuffer[0] = false;
-    stream_.latency[0] = *bufferSize / sampleRate;
     stream_.nDeviceChannels[0] = channels;
     stream_.nUserChannels[0] = channels;
   }
@@ -14872,6 +15112,30 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   else
   {
+    try
+    {
+      // eight times the longest cycle of the server, or of the stream.
+      const size_t longest = 8192 * ( ( std::max( sampleRate, 48000u ) + 47999 ) / 48000 );
+
+      // the server makes cycles of the next lower power of two for the size asked for,
+      // as long as its settings do not say something else.
+      size_t cycle = 1;
+
+      while ( 2 * cycle <= stream_.bufferSize )
+      {
+        cycle *= 2;
+      }
+
+      fifo.setup( 8 * std::max( longest, cycle ), formatBytes( format ), stream_.nDeviceChannels[1], !interleaved, sampleRate, cycle );
+    }
+
+    catch ( std::bad_alloc & )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: error allocating buffer memory.";
+
+      return FAILURE;
+    }
+
     stream_.mode = DUPLEX;
   }
 

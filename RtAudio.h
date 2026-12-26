@@ -758,6 +758,15 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     server for each direction.  If the server gets another buffer size while
     the stream is open, the stream keeps its own.  What has to wait for a full
     buffer then is included.
+
+    With PipeWire, a duplex stream reports what the server says about both
+    directions and what waits between them.  That is one cycle of the server,
+    because PipeWire can call the two directions in any order, and not less
+    than the largest power of two in the buffer size that the stream has asked
+    for.  When the server makes longer cycles than before, the input has a gap,
+    and more waits from then on until the next start.  Up to twice as much is
+    added when the output misses cycles.  The part of the input is zero
+    until the first input comes.
   */
   long getStreamLatency( void );
 
