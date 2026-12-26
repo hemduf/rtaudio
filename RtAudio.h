@@ -664,7 +664,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     If a stream is not open, an RTAUDIO_WARNING will be passed to the
     user-provided errorCallback function (or otherwise printed to
     stderr).  The audio callback should not call this function.  With
-    WASAPI, JACK and PipeWire it then does nothing and gives an RTAUDIO_WARNING.
+    WASAPI, JACK, ALSA, PulseAudio and PipeWire it then does nothing and gives
+    an RTAUDIO_WARNING.
   */
   void closeStream( void );
 
@@ -744,6 +745,19 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     it begins again, maybe with another latency.  The few frames that a
     change of the sample rate keeps back are not included.  An output or an
     input alone reports zero.
+
+    With ALSA, a duplex stream writes the output of a callback before it
+    reads the next input, with one buffer of silence before the first one. So
+    the input is heard two buffers later, and up to half a buffer more if the
+    two devices do not start together.  If a plug-in gives two buffers of the
+    input at once, or if the output of such devices would be only just in
+    time, it is one buffer more.  Devices that do not start together give five
+    buffers of input before the first callback, to find that out.
+
+    With JACK, it is the latency of the ports, which includes a period of the
+    server for each direction.  If the server gets another buffer size while
+    the stream is open, the stream keeps its own.  What has to wait for a full
+    buffer then is included.
   */
   long getStreamLatency( void );
 
@@ -1004,7 +1018,7 @@ protected:
     unsigned int nUserChannels[2];    // Playback and record, respectively.
     unsigned int nDeviceChannels[2];  // Playback and record channels, respectively.
     unsigned int channelOffset[2];    // Playback and record, respectively.
-    unsigned long latency[2];         // Playback and record, respectively.
+    std::atomic<unsigned long> latency[2]; // Playback and record, respectively (written by the audio thread, read by any).
     RtAudioFormat userFormat;
     RtAudioFormat deviceFormat[2];    // Playback and record, respectively.
     StreamMutex mutex;

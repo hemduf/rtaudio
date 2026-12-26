@@ -23,10 +23,10 @@ start_server() {
 }
 # "jackd" sometimes runs on but refuses each program after the first client
 # has left (2 of 1440 times). The program under
-# test says so with 77, before it has a stream. The case is only done again
-# if a program of JACK itself does not get an answer either.
+# test says so with 77, before it has a stream. The case was not tested then,
+# and is done again with another server, at most three times.
 is_deaf() {
-  [ $1 -eq 77 ] && ! jack_lsp 2> /dev/null | grep -q '^system:' && echo "   this server does not answer, another one is started"
+  [ $1 -eq 77 ] && echo "   this server gave no device, another one is started"
 }
 trap 'kill $server 2> /dev/null; rm -rf "$work"' EXIT
 
