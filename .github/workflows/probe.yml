@@ -1,0 +1,20 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+jobs:
+  formats:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { v: [new, base], api: [pipe] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        set +e
+        sudo apt-get update -qq; sudo apt-get install -yqq libpulse-dev pulseaudio pulseaudio-utils libpipewire-0.3-dev pipewire pipewire-bin wireplumber > /dev/null 2>&1
+        if [ ${{matrix.v}} = base ]; then cp base/RtAudio.cpp RtAudio.cpp; fi
+        if [ ${{matrix.api}} = pulse ]; then D=-D__LINUX_PULSE__; L=-lpulse; R=; else D="-D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L=$(pkg-config --libs libpipewire-0.3); R="dbus-run-session --"; fi
+        for t in formats streamtimes streamchain duplexgaps devicelost streamstops; do g++ -std=c++11 -g -O2 $D -I. tests/$t.cpp RtAudio.cpp -o $t $L -lpthread -ldl & done; wait
+        timeout 400 $R tests/streamtimes.sh ${{matrix.api}} $PWD/streamtimes $PWD/formats $PWD/streamchain 2>&1 | tail -90
+        g++ -std=c++11 -g -O1 -fsanitize=thread $D -I. tests/streamchain.cpp RtAudio.cpp -o streamchain-tsan $L -lpthread -ldl
+        echo "== lost"; timeout 300 $R tests/pipelost.sh $PWD/devicelost $PWD/streamstops 2>&1 | tail -40
+        echo "== tsan"; sed 's/^  run .*//; s#^  pw-cli create-node adapter "{ factory.name=support#  mkdir -p $work/pipewire/client-rt.conf.d $work/pipewire/client.conf.d; for d in client-rt client; do echo "context.properties = { context.num-data-loops = 2 }" > $work/pipewire/$d.conf.d/l.conf; done\n&#' tests/streamtimes.sh > tests/tsan.sh
+        timeout 200 $R bash tests/tsan.sh ${{matrix.api}} $PWD/streamtimes "" $PWD/streamchain-tsan 2>&1 | grep -v "^ *#[6-9]" | head -150
