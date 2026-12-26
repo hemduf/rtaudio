@@ -753,6 +753,11 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     input at once, or if the output of such devices would be only just in
     time, it is one buffer more.  Devices that do not start together give five
     buffers of input before the first callback, to find that out.
+
+    With JACK, it is the latency of the ports, which includes a period of the
+    server for each direction.  If the server gets another buffer size while
+    the stream is open, the stream keeps its own.  What has to wait for a full
+    buffer then is included.
   */
   long getStreamLatency( void );
 

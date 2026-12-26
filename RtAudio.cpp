@@ -3469,7 +3469,20 @@ struct JackHandle {
   jack_client_t *client;
   jack_port_t **ports[2];
   std::string deviceName[2];
-  jack_time_t inputTime;     // of the cycle whose input the user buffer has, or 0; only for the process thread
+  // Only for the process thread. The server can get another buffer size while
+  // the stream is open, and the stream keeps its own. So the samples pass
+  // through one block for each direction, which are the buffers of the stream.
+  // Nothing is lost or repeated.
+  unsigned int cycle;        // frames of the last cycle of the server
+  bool resized;              // that was not always the size of the stream
+  unsigned int fill[2];      // output: frames still to be played, input: frames that wait
+  double playTime;           // frames from the start of the cycle to the first one that the callback gives
+  struct {                   // for a block of the input that began in an earlier cycle:
+    jack_time_t cycle;       // when that cycle began
+    double place, latency;   // frames from there to the block, and the latency of the port then
+  } from;
+  bool aborted;              // the callback has called abortStream()
+  char *blocks[2];           // non-interleaved, as the ports: in the user buffer, or in the device buffer
   std::atomic<bool> xrun[2]; // set by the JACK xrun callback, read and cleared by callbackEvent()
   pthread_cond_t condition;
   std::atomic<int> drainCounter; // Tracks callback counts when draining; shared with the JACK process thread
@@ -3485,7 +3498,7 @@ struct JackHandle {
   pthread_mutex_t *mutex; // stream_.mutex
 
   JackHandle()
-    :client(0), inputTime(0), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), notices(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; }
+    :client(0), cycle(0), resized(false), drainCounter(0), internalDrain(false), drained(false), leaving(false), noticed(false), lost(false), closing(false), active(0), notices(0), mutex(0) { ports[0] = 0; ports[1] = 0; xrun[0] = false; xrun[1] = false; fill[0] = fill[1] = 0; playTime = 0; from.cycle = 0; from.place = from.latency = 0; aborted = false; blocks[0] = blocks[1] = 0; }
 };
 
 std::string escapeJackPortRegex(std::string &str)
@@ -3821,7 +3834,8 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   // Get the buffer size.  The buffer size and number of buffers
   // (periods) is set when the jack server is started.
-  stream_.bufferSize = (int) jack_get_buffer_size( client );
+  // It can change before the second direction is opened, which keeps the first one.
+  if ( stream_.mode == UNINITIALIZED ) stream_.bufferSize = (int) jack_get_buffer_size( client );
   *bufferSize = stream_.bufferSize;
 
   stream_.nDeviceChannels[mode] = channels;
@@ -3876,28 +3890,20 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     goto error;
   }
 
+  handle->blocks[mode] = stream_.userBuffer[mode];
   if ( stream_.doConvertBuffer[mode] ) {
-
-    bool makeBuffer = true;
-    if ( mode == OUTPUT )
-      bufferBytes = stream_.nDeviceChannels[0] * formatBytes( stream_.deviceFormat[0] );
-    else { // mode == INPUT
-      bufferBytes = stream_.nDeviceChannels[1] * formatBytes( stream_.deviceFormat[1] );
-      if ( stream_.mode == OUTPUT && stream_.deviceBuffer ) {
-        unsigned long bytesOut = stream_.nDeviceChannels[0] * formatBytes(stream_.deviceFormat[0]);
-        if ( bufferBytes < bytesOut ) makeBuffer = false;
-      }
+    // A duplex stream has a part for each direction, the output first.
+    const bool second = mode == INPUT && stream_.mode == OUTPUT && stream_.doConvertBuffer[0];
+    const size_t blockBytes = (size_t) *bufferSize * sizeof( jack_default_audio_sample_t );
+    const size_t outputBytes = second ? stream_.nDeviceChannels[0] * blockBytes : 0;
+    if ( stream_.deviceBuffer ) free( stream_.deviceBuffer );
+    stream_.deviceBuffer = (char *) calloc( outputBytes + stream_.nDeviceChannels[mode] * blockBytes, 1 );
+    if ( stream_.deviceBuffer == NULL ) {
+      errorText_ = "RtApiJack::probeDeviceOpen: error allocating device buffer memory.";
+      goto error;
     }
-
-    if ( makeBuffer ) {
-      bufferBytes *= *bufferSize;
-      if ( stream_.deviceBuffer ) free( stream_.deviceBuffer );
-      stream_.deviceBuffer = (char *) calloc( bufferBytes, 1 );
-      if ( stream_.deviceBuffer == NULL ) {
-        errorText_ = "RtApiJack::probeDeviceOpen: error allocating device buffer memory.";
-        goto error;
-      }
-    }
+    if ( second ) handle->blocks[0] = stream_.deviceBuffer;
+    handle->blocks[mode] = stream_.deviceBuffer + outputBytes;
   }
 
   // Allocate memory for the Jack ports (channels) identifiers.
@@ -4088,7 +4094,8 @@ RtAudioErrorType RtApiJack :: startStream( void )
   // never sees these being written concurrently.
   handle->drainCounter = 0;
   handle->internalDrain = false;
-  handle->inputTime = 0;
+  handle->cycle = handle->fill[0] = handle->fill[1] = 0;
+  handle->aborted = false;
   handle->closing = false;
   MUTEX_LOCK( &stream_.mutex );
   handle->drained = false;
@@ -4245,6 +4252,7 @@ RtAudioErrorType RtApiJack :: abortStream( void )
 
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
   if ( guard_->inCallback() ) { // the same as if the callback returned 2
+    handle->aborted = true;
     if ( handle->drainCounter.exchange( 2 ) != 0 ) jackSignalDrained( handle, &stream_.mutex );
     stopFromCallback();
     return RTAUDIO_NO_ERROR;
@@ -4303,18 +4311,39 @@ RtAudio::StreamTimestamps RtApiJack :: getStreamTimestamps( void ) const
     const bool same = jack + 1000 > before && jack <= after;
     const double offset = same ? 0 : (double) (long long) ( before - jack ) + 0.5 * (double) ( after - before );
 
+    const jack_time_t begin = jackCycle( handle->client );
+    const double frame = 1e9 / stream_.sampleRate;
     jack_latency_range_t latency;
     if ( stream_.mode != INPUT ) {
       jack_port_get_latency_range( handle->ports[0][0], JackPlaybackLatency, &latency );
-      setTime( times.hasOutputTime, times.outputTime, jackCycle( handle->client ) * 1000ull,
-               offset + latency.max * 1e9 / stream_.sampleRate );
+      setTime( times.hasOutputTime, times.outputTime, begin * 1000ull,
+               offset + ( latency.max + handle->playTime ) * frame );
     }
-    if ( stream_.mode != OUTPUT ) {
+    if ( stream_.mode != OUTPUT && handle->resized )
+      setTime( times.hasInputTime, times.inputTime, handle->from.cycle * 1000ull,
+               offset - ( handle->from.latency - handle->from.place ) * frame );
+    else if ( stream_.mode != OUTPUT ) {
       jack_port_get_latency_range( handle->ports[1][0], JackCaptureLatency, &latency );
-      setTime( times.hasInputTime, times.inputTime, handle->inputTime * 1000ull,
-               offset - latency.max * 1e9 / stream_.sampleRate );
+      setTime( times.hasInputTime, times.inputTime, begin * 1000ull, offset - latency.max * frame );
     }
   } );
+}
+
+static jack_default_audio_sample_t *jackPort( JackHandle *handle, int side, unsigned int channel, unsigned int nframes )
+{
+  return (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[side][channel], nframes );
+}
+
+// Copies frames from the block of the output to its ports, or from the ports of the input to its block.
+static void jackCopy( JackHandle *handle, int side, unsigned int channels, unsigned int size, unsigned int blockOffset,
+                      unsigned int nframes, unsigned int offset, unsigned int frames )
+{
+  for ( unsigned int i=0; frames && i<channels; i++ ) {
+    jack_default_audio_sample_t *block = (jack_default_audio_sample_t *) handle->blocks[side] + (size_t) i * size + blockOffset;
+    jack_default_audio_sample_t *port = jackPort( handle, side, i, nframes ) + offset;
+    if ( side == 0 ) memcpy( port, block, frames * sizeof( *block ) );
+    else memcpy( block, port, frames * sizeof( *block ) );
+  }
 }
 
 // "written" becomes true when the output ports have got their samples.
@@ -4326,12 +4355,6 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
     error( RTAUDIO_WARNING );
     return FAILURE;
   }
-  if ( stream_.bufferSize != nframes ) {
-    errorText_ = "RtApiJack::callbackEvent(): the JACK buffer size has changed ... cannot process!";
-    error( RTAUDIO_WARNING );
-    return FAILURE;
-  }
-
   CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
 
@@ -4348,8 +4371,76 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
     return SUCCESS;
   }
 
-  // Invoke user callback first, to get fresh output data.
-  if ( handle->drainCounter == 0 ) {
+  const bool hasOutput = stream_.mode != INPUT, hasInput = stream_.mode != OUTPUT;
+  const unsigned int size = stream_.bufferSize, count = (unsigned int) nframes;
+  unsigned int *fill = handle->fill;
+  jack_latency_range_t latency;
+  if ( count != size ) handle->resized = true;
+  // The frames can wait for a later cycle then, which can have another time and
+  // another latency.
+  jack_time_t begin = 0;
+  if ( hasInput && handle->resized ) {
+    begin = jackCycle( handle->client );
+    jack_port_get_latency_range( handle->ports[1][0], JackCaptureLatency, &latency );
+    stream_.latency[1] = latency.max;
+  }
+  const auto blockBegins = [&]( double place ) {
+    handle->from.cycle = begin;
+    handle->from.place = place;
+    handle->from.latency = latency.max;
+  };
+  if ( count != handle->cycle ) {
+    handle->cycle = count;
+    if ( hasInput && hasOutput ) {
+      // With this reserve, a whole block of input is there each time when the
+      // output needs one. It is always less than one block, and none if the
+      // server has the buffer size of the stream.
+      unsigned int step = size, other = count;
+      while ( other ) { const unsigned int rest = step % other; step = other; other = rest; }
+      const unsigned int reserve = size - step + fill[0] % step;
+      if ( fill[0] + fill[1] < reserve ) {
+        // Silence, in front, so that the time of the block fits every frame that waits.
+        const unsigned int missing = reserve - fill[0] - fill[1];
+        for ( unsigned int i=0; i<stream_.nDeviceChannels[1]; i++ ) {
+          jack_default_audio_sample_t *block = (jack_default_audio_sample_t *) handle->blocks[1] + (size_t) i * size;
+          memmove( block + missing, block, fill[1] * sizeof( *block ) );
+          memset( block, 0, missing * sizeof( *block ) );
+        }
+        if ( fill[1] == 0 ) blockBegins( 0 );
+        handle->from.place -= missing;
+        fill[1] += missing;
+      }
+    }
+  }
+  if ( hasOutput && handle->resized ) { // so it is not the one of openStream() any more
+    jack_latency_range_t playback;
+    jack_port_get_latency_range( handle->ports[0][0], JackPlaybackLatency, &playback );
+    stream_.latency[0] = playback.max + ( hasInput ? fill[0] + fill[1] : 0 );
+  }
+
+  unsigned int in = 0, out = 0; // frames of this cycle that are done
+  bool called = false;
+  for ( ;; ) {
+    if ( hasInput && handle->drainCounter == 0 ) { // don't bother draining input
+      const unsigned int frames = std::min( count - in, size - fill[1] );
+      if ( fill[1] == 0 && handle->resized ) blockBegins( in );
+      jackCopy( handle, 1, stream_.nDeviceChannels[1], size, fill[1], count, in, frames );
+      in += frames;
+      fill[1] += frames;
+    }
+    if ( hasOutput ) {
+      const unsigned int frames = std::min( count - out, fill[0] );
+      jackCopy( handle, 0, stream_.nDeviceChannels[0], size, size - fill[0], count, out, frames );
+      out += frames;
+      fill[0] -= frames;
+    }
+    if ( handle->drainCounter != 0 || ( hasInput ? fill[1] < size : out == count ) ) break;
+
+    // A block of the input is full, and the one of the output is played.
+    if ( hasInput && stream_.doConvertBuffer[1] )
+      convertBuffer( stream_.userBuffer[1], handle->blocks[1], stream_.convertInfo[1] );
+    handle->playTime = out;
+
     RtAudioCallback callback = info->callback;
     double streamTime = getStreamTime();
     RtAudioStreamStatus status = 0;
@@ -4367,6 +4458,9 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
       cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                 stream_.bufferSize, streamTime, status, info->userData );
     }
+    called = true;
+    fill[1] = 0;
+    if ( handle->aborted ) return SUCCESS; // it has perhaps given no output
     if ( cbReturnValue == 2 ) {
       // If an external stopStream() started a drain meanwhile, it is
       // waiting; we are aborting, so wake it now.
@@ -4381,64 +4475,25 @@ bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
       if ( handle->drainCounter.compare_exchange_strong( expected, 1 ) )
         handle->internalDrain = true;
     }
+    if ( hasOutput ) {
+      if ( stream_.doConvertBuffer[0] )
+        convertBuffer( handle->blocks[0], stream_.userBuffer[0], stream_.convertInfo[0] );
+      fill[0] = size;
+    }
+    RtApi::tickStreamTime();
   }
 
-  jack_default_audio_sample_t *jackbuffer;
-  unsigned long bufferBytes = nframes * sizeof( jack_default_audio_sample_t );
-  if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
-
-    if ( handle->drainCounter > 1 ) { // write zeros to the output stream
-
-      for ( unsigned int i=0; i<stream_.nDeviceChannels[0]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[0][i], (jack_nframes_t) nframes );
-        memset( jackbuffer, 0, bufferBytes );
-      }
-
-    }
-    else if ( stream_.doConvertBuffer[0] ) {
-
-      convertBuffer( stream_.deviceBuffer, stream_.userBuffer[0], stream_.convertInfo[0] );
-
-      for ( unsigned int i=0; i<stream_.nDeviceChannels[0]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[0][i], (jack_nframes_t) nframes );
-        memcpy( jackbuffer, &stream_.deviceBuffer[i*bufferBytes], bufferBytes );
-      }
-    }
-    else { // no buffer conversion
-      for ( unsigned int i=0; i<stream_.nUserChannels[0]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[0][i], (jack_nframes_t) nframes );
-        memcpy( jackbuffer, &stream_.userBuffer[0][i*bufferBytes], bufferBytes );
-      }
-    }
+  if ( hasOutput ) { // and silence for the rest
+    for ( unsigned int i=0; out<count && i<stream_.nDeviceChannels[0]; i++ )
+      memset( jackPort( handle, 0, i, count ) + out, 0, ( count - out ) * sizeof( jack_default_audio_sample_t ) );
     written = true;
   }
 
-  // Don't bother draining input
-  if ( handle->drainCounter ) {
+  // The drain goes on when all output of the callback is played.
+  if ( handle->drainCounter && fill[0] == 0 ) {
     handle->drainCounter++;
-    goto unlock;
+    if ( !called ) RtApi::tickStreamTime();
   }
-
-  if ( stream_.mode == INPUT || stream_.mode == DUPLEX ) {
-
-    if ( stream_.doConvertBuffer[1] ) {
-      for ( unsigned int i=0; i<stream_.nDeviceChannels[1]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[1][i], (jack_nframes_t) nframes );
-        memcpy( &stream_.deviceBuffer[i*bufferBytes], jackbuffer, bufferBytes );
-      }
-      convertBuffer( stream_.userBuffer[1], stream_.deviceBuffer, stream_.convertInfo[1] );
-    }
-    else { // no buffer conversion
-      for ( unsigned int i=0; i<stream_.nUserChannels[1]; i++ ) {
-        jackbuffer = (jack_default_audio_sample_t *) jack_port_get_buffer( handle->ports[1][i], (jack_nframes_t) nframes );
-        memcpy( &stream_.userBuffer[1][i*bufferBytes], jackbuffer, bufferBytes );
-      }
-    }
-    handle->inputTime = jackCycle( handle->client ); // the next callback gets this input
-  }
-
- unlock:
-  RtApi::tickStreamTime();
   return SUCCESS;
 }
   //******************** End of __UNIX_JACK__ *********************//
