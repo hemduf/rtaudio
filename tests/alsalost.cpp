@@ -6,6 +6,9 @@
   card: the functions below stand in front of those of the ALSA library.
   The device is its "null" plug-in, and from a chosen moment on every call
   on it gives -ENODEV, as the kernel does for a card that was unplugged.
+
+  For the last tests they play a sound card with an output and an input,
+  which can report an underrun or an overrun.
 */
 /******************************************/
 
@@ -17,11 +20,13 @@
 #include <pthread.h>
 #include <sys/resource.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -37,7 +42,128 @@ template <typename Function> static Function next( const char *name )
   return reinterpret_cast<Function>( dlsym( RTLD_NEXT, name ) );
 }
 
+// A card whose two directions run with the steady clock at 48 kHz, for a duplex
+// stream. As with RtAudio, a device that is not served in time goes on.
+struct Card {
+  typedef std::chrono::steady_clock Clock;
+  struct Side {
+    bool running, failed;
+    Clock::time_point start;
+    long place; // frames written or read since the start
+  };
+  std::mutex mutex;
+  Side side[2];  // output, input
+  bool linked;
+  long buffer;   // frames of the buffer of a device
+  long together; // the input comes in parts of so many frames
+  long taken;    // frames that the output takes from the buffer before they are played
+  int fail;      // the direction that fails with the next call, or -1
+  long given;    // frames of the input since the card was made, which have these numbers
+  int empty;     // times that the output came too late
+  int silences;  // buffers of silence
+  long way;      // frames from the input to the output, of the last buffer
+  Card() : linked( false ), buffer( 1024 ), together( 1 ), taken( 0 ), fail( -1 ), given( 0 ), empty( 0 ), silences( 0 ), way( 0 ) { side[0] = side[1] = Side(); }
+
+  long now( int i ) const
+  {
+    if ( !side[i].running ) return 0;
+    const long frames = (long) ( std::chrono::duration<double>( Clock::now() - side[i].start ).count() * 48000 );
+    return i ? frames / together * together : frames + taken;
+  }
+  void reset( int i )
+  {
+    for ( int k=0; k<2; k++ )
+      if ( linked || k == i ) side[k] = Side();
+  }
+  void begin( int i )
+  {
+    const Clock::time_point time = Clock::now();
+    if ( side[i].running ) return;
+    for ( int k=0; k<2; k++ )
+      if ( linked || k == i ) { side[k].running = true; side[k].start = time; }
+  }
+  bool fails( int i )
+  {
+    if ( fail == i ) {
+      fail = -1;
+      for ( int k=0; k<2; k++ )
+        if ( linked || k == i ) { side[k].running = false; side[k].failed = true; }
+    }
+    return side[i].failed;
+  }
+  snd_pcm_sframes_t transfer( int i, float *samples, long frames )
+  {
+    std::unique_lock<std::mutex> lock( mutex );
+    if ( fails( i ) ) return -EPIPE;
+    if ( i == 0 ) {
+      const long waiting = side[0].place - now( 0 );
+      if ( waiting < 0 ) empty++;
+      if ( samples[0] == 0 ) silences++;
+      else way = waiting + now( 1 ) - side[1].place + frames;
+      side[0].place += frames;
+    }
+    begin( i );
+    // Until the input is there, or the output has room.
+    const long until = i ? side[1].place + frames : side[0].place - buffer;
+    while ( now( i ) < until ) {
+      lock.unlock();
+      std::this_thread::sleep_for( std::chrono::microseconds( 100 ) );
+      lock.lock();
+      if ( !side[i].running ) return -EPIPE;
+    }
+    if ( i == 1 ) {
+      side[1].place += frames;
+      for ( long k=0; k<frames; k++ ) samples[2*k] = samples[2*k+1] = (float) ++given;
+    }
+    return frames;
+  }
+};
+static std::atomic<Card *> card( nullptr );
+
 extern "C" {
+
+int snd_pcm_link( snd_pcm_t *one, snd_pcm_t *two )
+{
+  if ( card ) return card.load()->linked ? 0 : -EINVAL;
+  static auto original = next<int ( * )( snd_pcm_t *, snd_pcm_t * )>( "snd_pcm_link" );
+  return original( one, two );
+}
+
+snd_pcm_state_t snd_pcm_state( snd_pcm_t *pcm )
+{
+  if ( Card *c = card ) {
+    std::lock_guard<std::mutex> lock( c->mutex );
+    const Card::Side &side = c->side[snd_pcm_stream( pcm )];
+    return side.failed ? SND_PCM_STATE_XRUN : side.running ? SND_PCM_STATE_RUNNING : SND_PCM_STATE_PREPARED;
+  }
+  static auto original = next<snd_pcm_state_t ( * )( snd_pcm_t * )>( "snd_pcm_state" );
+  return original( pcm );
+}
+
+int snd_pcm_delay( snd_pcm_t *pcm, snd_pcm_sframes_t *frames )
+{
+  if ( Card *c = card ) {
+    std::lock_guard<std::mutex> lock( c->mutex );
+    const int i = snd_pcm_stream( pcm );
+    if ( c->side[i].failed ) return -EPIPE;
+    *frames = i ? c->now( 1 ) - c->side[1].place : c->side[0].place - c->now( 0 ) + c->taken;
+    return 0;
+  }
+  static auto original = next<int ( * )( snd_pcm_t *, snd_pcm_sframes_t * )>( "snd_pcm_delay" );
+  return original( pcm, frames );
+}
+
+snd_pcm_sframes_t snd_pcm_avail( snd_pcm_t *pcm )
+{
+  if ( Card *c = card ) {
+    std::lock_guard<std::mutex> lock( c->mutex );
+    const int i = snd_pcm_stream( pcm );
+    if ( c->side[i].failed ) return -EPIPE;
+    return i ? c->now( 1 ) - c->side[1].place : c->buffer - ( c->side[0].place - c->now( 0 ) );
+  }
+  static auto original = next<snd_pcm_sframes_t ( * )( snd_pcm_t * )>( "snd_pcm_avail" );
+  return original( pcm );
+}
 
 int snd_ctl_open( snd_ctl_t **ctl, const char *name, int )
 {
@@ -73,8 +199,18 @@ static snd_pcm_sframes_t transfer( snd_pcm_uframes_t frames )
   return (snd_pcm_sframes_t) frames;
 }
 
-snd_pcm_sframes_t snd_pcm_writei( snd_pcm_t *, const void *, snd_pcm_uframes_t frames ) { return transfer( frames ); }
-snd_pcm_sframes_t snd_pcm_readi( snd_pcm_t *, void *, snd_pcm_uframes_t frames ) { return transfer( frames ); }
+snd_pcm_sframes_t snd_pcm_writei( snd_pcm_t *, const void *samples, snd_pcm_uframes_t frames )
+{
+  if ( Card *c = card ) return c->transfer( 0, static_cast<float *>( const_cast<void *>( samples ) ), frames );
+  return transfer( frames );
+}
+
+snd_pcm_sframes_t snd_pcm_readi( snd_pcm_t *, void *samples, snd_pcm_uframes_t frames )
+{
+  if ( Card *c = card ) return c->transfer( 1, static_cast<float *>( samples ), frames );
+  return transfer( frames );
+}
+
 
 int pthread_create( pthread_t *thread, const pthread_attr_t *attributes, void *( *function )( void * ), void *data )
 {
@@ -87,6 +223,11 @@ int snd_pcm_prepare( snd_pcm_t *pcm )
 {
   if ( gone ) return -ENODEV;
   if ( badDevice ) return -EINVAL;
+  if ( Card *c = card ) {
+    std::lock_guard<std::mutex> lock( c->mutex );
+    c->reset( snd_pcm_stream( pcm ) );
+    return 0;
+  }
   static auto original = next<int ( * )( snd_pcm_t * )>( "snd_pcm_prepare" );
   return original( pcm );
 }
@@ -94,6 +235,11 @@ int snd_pcm_prepare( snd_pcm_t *pcm )
 int snd_pcm_drain( snd_pcm_t *pcm )
 {
   if ( gone ) return -ENODEV;
+  if ( Card *c = card ) {
+    std::lock_guard<std::mutex> lock( c->mutex );
+    c->reset( snd_pcm_stream( pcm ) );
+    return 0;
+  }
   static auto original = next<int ( * )( snd_pcm_t * )>( "snd_pcm_drain" );
   return original( pcm );
 }
@@ -101,6 +247,11 @@ int snd_pcm_drain( snd_pcm_t *pcm )
 int snd_pcm_drop( snd_pcm_t *pcm )
 {
   if ( gone ) return -ENODEV;
+  if ( Card *c = card ) {
+    std::lock_guard<std::mutex> lock( c->mutex );
+    c->reset( snd_pcm_stream( pcm ) );
+    return 0;
+  }
   static auto original = next<int ( * )( snd_pcm_t * )>( "snd_pcm_drop" );
   return original( pcm );
 }
@@ -108,8 +259,12 @@ int snd_pcm_drop( snd_pcm_t *pcm )
 } // extern "C"
 
 static int failures = 0;
-#define CHECK( condition ) \
-  do { if ( !( condition ) ) { failures++; std::cout << "FAILED, line " << __LINE__ << ": " #condition << std::endl; } } while ( 0 )
+static bool check( bool condition, int line, const char *text )
+{
+  if ( !condition ) { failures++; std::cout << "FAILED, line " << line << ": " << text << std::endl; }
+  return condition;
+}
+#define CHECK( condition ) check( condition, __LINE__, #condition )
 
 static void sleepMs( int ms ) { std::this_thread::sleep_for( std::chrono::milliseconds( ms ) ); }
 
@@ -301,6 +456,145 @@ static void testC()
   }
 }
 
+struct Duplex {
+  std::atomic<int> callbacks, old, silent;
+  float last;
+  Duplex() : callbacks( 0 ), old( 0 ), silent( 0 ), last( 0 ) {}
+};
+
+// The input is silence, or newer than all of the callbacks before.
+static int duplexCallback( void *output, void *input, unsigned int frames, double, RtAudioStreamStatus, void *data )
+{
+  Duplex *duplex = static_cast<Duplex *>( data );
+  const float *in = static_cast<const float *>( input );
+  float *out = static_cast<float *>( output );
+  if ( in[0] == 0 ) duplex->silent++;
+  else if ( in[0] <= duplex->last ) duplex->old++;
+  duplex->last = std::max( duplex->last, in[2*frames-1] );
+  for ( unsigned int i=0; i<2*frames; i++ ) out[i] = 1;
+  duplex->callbacks++;
+  return 0;
+}
+
+static bool openDuplex( RtAudio &audio, Duplex &duplex, unsigned int frames )
+{
+  RtAudio::StreamParameters output, input;
+  output.deviceId = audio.getDefaultOutputDevice();
+  input.deviceId = audio.getDefaultInputDevice();
+  output.nChannels = input.nChannels = 2;
+  const unsigned int wanted = frames;
+  return audio.openStream( &output, &input, RTAUDIO_FLOAT32, 48000, &frames, duplexCallback, &duplex ) == RTAUDIO_NO_ERROR && frames == wanted;
+}
+
+// After an error, and after a start, the output has the same distance to the
+// input as before, and does not run empty again.
+static void testErrors( bool linked, long together )
+{
+  std::cout << "errors of a duplex stream, " << ( linked ? "linked" : together > 1 ? "not linked, two buffers at once" : "not linked" ) << std::endl;
+  const long frames = 256;
+  const double most = together > 1 ? 3.8 : 2.8; // buffers
+  for ( int what = -1; what < 2; what++ ) { // a new start, an error of the output, one of the input
+    // The threads of a busy computer can be late themselves.
+    for ( int round = 1; ; round++ ) {
+      Card simulated;
+      simulated.linked = linked;
+      simulated.together = together;
+      card = &simulated;
+      Duplex duplex;
+      bool ok = true;
+      {
+        RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+        CHECK( openDuplex( audio, duplex, frames ) );
+        CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+        CHECK( waitFor( [&] { return duplex.callbacks > 30; } ) );
+        long way[2];
+        int empty[2], silent[2];
+        for ( int part = 0; part < 2; part++ ) {
+          if ( part && what < 0 ) {
+            CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+            CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+          }
+          int before = duplex.callbacks;
+          if ( part && what >= 0 ) {
+            std::lock_guard<std::mutex> lock( simulated.mutex );
+            simulated.fail = what;
+          }
+          if ( part ) CHECK( waitFor( [&] { return duplex.callbacks > before + 20; } ) );
+          {
+            std::lock_guard<std::mutex> lock( simulated.mutex );
+            simulated.empty = 0;
+          }
+          duplex.silent = 0;
+          before = duplex.callbacks;
+          CHECK( waitFor( [&] { return duplex.callbacks > before + 50; } ) );
+          std::lock_guard<std::mutex> lock( simulated.mutex );
+          way[part] = simulated.way;
+          empty[part] = simulated.empty;
+          silent[part] = duplex.silent;
+          if ( empty[part] || silent[part] || way[part] < 1.9 * frames || way[part] > most * frames ) ok = false;
+        }
+        audio.closeStream();
+        if ( duplex.old ) ok = false;
+        std::cout << "  " << ( what < 0 ? "new start" : what ? "input" : "output" ) << ": " << way[0] << " frames from the input to the output, then " << way[1] << "; the output came too late "
+                  << empty[0] << " times, then " << empty[1] << "; " << duplex.old << " times an old input" << std::endl;
+      }
+      card = nullptr;
+      if ( ok ) break;
+      std::cout << "  not right in round " << round << std::endl;
+      if ( !CHECK( round < 3 ) ) break;
+    }
+  }
+}
+
+// The output is ready with less than 1 ms left when the buffer is that short.
+static void testShort()
+{
+  std::cout << "a duplex stream with 32 frames" << std::endl;
+  int least = 1000;
+  for ( int round = 0; round < 5 && least > 1; round++ ) {
+    Card simulated;
+    simulated.buffer = 128;
+    card = &simulated;
+    Duplex duplex;
+    {
+      RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+      CHECK( openDuplex( audio, duplex, 32 ) );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      CHECK( waitFor( [&] { return duplex.callbacks > 100; } ) );
+    }
+    card = nullptr;
+    least = std::min( least, simulated.silences );
+  }
+  std::cout << "  " << least << " buffers of silence" << std::endl;
+  CHECK( least == 1 );
+}
+
+// An output that takes nearly a buffer in advance would run empty all the time,
+// so one more buffer of silence goes ahead.
+static void testJustInTime()
+{
+  std::cout << "a duplex stream whose output is only just in time" << std::endl;
+  Card simulated;
+  simulated.taken = 240;
+  card = &simulated;
+  Duplex duplex;
+  {
+    RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+    CHECK( openDuplex( audio, duplex, 256 ) );
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return duplex.callbacks > 20; } ) );
+    {
+      std::lock_guard<std::mutex> lock( simulated.mutex );
+      simulated.empty = 0;
+    }
+    CHECK( waitFor( [&] { return duplex.callbacks > 120; } ) );
+  }
+  card = nullptr;
+  std::cout << "  " << simulated.silences << " buffers of silence, then the output came too late " << simulated.empty << " times" << std::endl;
+  CHECK( simulated.silences == 2 );
+  CHECK( simulated.empty == 0 );
+}
+
 int main()
 {
   for ( int directions = OUTPUT; directions <= ( OUTPUT | INPUT ); directions++ ) {
@@ -440,6 +734,12 @@ int main()
     CHECK( opened == 0 );
     gone = false;
   }
+
+  testErrors( true, 1 );
+  testErrors( false, 1 );
+  testErrors( false, 512 );
+  testShort();
+  testJustInTime();
 
   std::cout << ( failures ? "failed" : "passed" ) << std::endl;
   return failures ? 1 : 0;

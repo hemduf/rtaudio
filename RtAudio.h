@@ -745,6 +745,14 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     it begins again, maybe with another latency.  The few frames that a
     change of the sample rate keeps back are not included.  An output or an
     input alone reports zero.
+
+    With ALSA, a duplex stream writes the output of a callback before it
+    reads the next input, with one buffer of silence before the first one. So
+    the input is heard two buffers later, and up to half a buffer more if the
+    two devices do not start together.  If a plug-in gives two buffers of the
+    input at once, or if the output of such devices would be only just in
+    time, it is one buffer more.  Devices that do not start together give five
+    buffers of input before the first callback, to find that out.
   */
   long getStreamLatency( void );
 

@@ -9545,17 +9545,22 @@ struct AlsaHandle {
   // snd_pcm_writen), one array per mode. Sized in probeDeviceOpen() so the
   // callback thread never allocates.
   std::vector<void *> channelBuffers[2];
+  std::vector<char> silence; // one buffer of the output of a duplex stream
   bool synchronized;
   bool xrun[2];
   pthread_cond_t runnable_cv;
   bool runnable;
   bool inputRead; // the user buffer has the input of the last read, and nothing was read after it
+  int ahead; // buffers of silence that the output of a duplex stream still needs before its first one
+  int reserve; // what "ahead" was at the start, or zero if that is not known yet
+  int checks; // callbacks that still look if that was enough
+  std::atomic<unsigned int> starts; // of the stream
 
   AlsaHandle()
 #if _cplusplus >= 201103L
-    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false) { xrun[0] = false; xrun[1] = false; }
+    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), starts(0) { xrun[0] = false; xrun[1] = false; }
 #else 
-    : synchronized(false), runnable(false), inputRead(false) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
+    : synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), starts(0) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
 #endif
 };
 
@@ -10338,6 +10343,14 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   if ( stream_.mode == OUTPUT && mode == INPUT ) {
     // We had already set up an output stream.
     stream_.mode = DUPLEX;
+    try {
+      apiInfo->silence.assign( (size_t) stream_.bufferSize * apiInfo->channelBuffers[0].size() *
+                               std::max( formatBytes( stream_.userFormat ), formatBytes( stream_.deviceFormat[0] ) ), 0 );
+    }
+    catch ( std::bad_alloc& ) {
+      errorText_ = "RtApiAlsa::probeDeviceOpen: error allocating buffer memory.";
+      goto error;
+    }
     // Link the streams if possible.
     apiInfo->synchronized = false;
     if ( snd_pcm_link( apiInfo->handles[0], apiInfo->handles[1] ) == 0 )
@@ -10572,6 +10585,10 @@ RtAudioErrorType RtApiAlsa :: startStream()
 
   stream_.state = STREAM_RUNNING;
   apiInfo->inputRead = false;
+  apiInfo->ahead = 1;
+  apiInfo->reserve = 0;
+  apiInfo->checks = 16;
+  apiInfo->starts++;
   apiInfo->runnable = true;
   pthread_cond_signal( &apiInfo->runnable_cv );
 
@@ -10734,17 +10751,9 @@ RtAudio::StreamTimestamps RtApiAlsa :: getStreamTimestamps( void ) const
     if ( stream_.mode != OUTPUT ) input = alsaPlace( apiInfo->handles[1] );
     if ( stream_.mode != INPUT ) {
       AlsaPlace output = alsaPlace( apiInfo->handles[0] );
-      // A duplex stream writes the output only after the next input has come.
-      // The device does not stop when it has overtaken the application by
-      // then, which is the usual state. It plays what is written when it
-      // comes to this place of its buffer again. Further behind, and for an
-      // output alone, the callbacks that catch up overwrite it before that.
-      const snd_pcm_sframes_t until = stream_.mode == DUPLEX ? std::max( frames - input.ahead, (snd_pcm_sframes_t) 0 ) : 0;
-      if ( stream_.mode == DUPLEX && input.time == 0 ) output.time = 0;
-      if ( output.ahead < until ) {
-        output.ahead += output.buffer;
-        if ( stream_.mode == OUTPUT || output.ahead < until ) output.time = 0;
-      }
+      // The device does not stop when it has overtaken the application. The
+      // callbacks that catch up overwrite this output before it is played.
+      if ( output.ahead < 0 ) output.time = 0;
       setTime( times.hasOutputTime, times.outputTime, output.time, ( output.ahead + output.extra ) * 1e9 / stream_.sampleRate );
     }
     if ( stream_.mode != OUTPUT && apiInfo->inputRead ) {
@@ -10755,10 +10764,42 @@ RtAudio::StreamTimestamps RtApiAlsa :: getStreamTimestamps( void ) const
   } );
 }
 
+// True if the output has room for two buffers of silence and the first one.
+static bool alsaHoldsThree( snd_pcm_t *handle, unsigned int frames )
+{
+  snd_pcm_uframes_t buffer = 0, period = 0;
+  return snd_pcm_get_params( handle, &buffer, &period ) == 0 && buffer >= 3 * (snd_pcm_uframes_t) frames;
+}
+
+// True if hardly any output waits when the next one is ready, and there is room
+// for one more. The delay of the device says less, because it can include
+// frames that have left the buffer already.
+static bool alsaJustInTime( snd_pcm_t *handle, unsigned int frames, unsigned int sampleRate )
+{
+  snd_pcm_uframes_t buffer = 0, period = 0;
+  if ( !alsaHoldsThree( handle, frames ) || snd_pcm_get_params( handle, &buffer, &period ) < 0 ) return false;
+  const snd_pcm_sframes_t room = snd_pcm_avail( handle );
+  return room >= 0 && (snd_pcm_sframes_t) buffer - room < (snd_pcm_sframes_t) std::min( sampleRate / 1000, frames / 4 );
+}
+
+// After an error of one direction of a duplex stream, both begin again as at the
+// start. Otherwise the time from the input to the output would not be the same.
+static int alsaBeginAgain( AlsaHandle *apiInfo )
+{
+  for ( int i=0; i<2; i++ ) snd_pcm_drop( apiInfo->handles[i] );
+  int result = 0;
+  for ( int i=0; i<2 && result >= 0; i++ ) result = snd_pcm_prepare( apiInfo->handles[i] );
+  apiInfo->ahead = std::max( 1, apiInfo->reserve );
+  apiInfo->checks = 16;
+  apiInfo->inputRead = false;
+  return result;
+}
+
 void RtApiAlsa :: callbackEvent()
 {
   CallbackScope scope( *guard_ );
   AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
+  unsigned int start = apiInfo->starts;
   if ( stream_.state == STREAM_STOPPED ) {
     MUTEX_LOCK( &stream_.mutex );
     while ( !apiInfo->runnable )
@@ -10768,6 +10809,7 @@ void RtApiAlsa :: callbackEvent()
       MUTEX_UNLOCK( &stream_.mutex );
       return;
     }
+    start = apiInfo->starts;
     MUTEX_UNLOCK( &stream_.mutex );
   }
 
@@ -10777,22 +10819,31 @@ void RtApiAlsa :: callbackEvent()
     return;
   }
 
+  // Two devices that are not linked begin at different times. So take the
+  // first input before the output begins, and before the first callback.
+  const bool inputOnly = stream_.mode == DUPLEX && !apiInfo->synchronized && apiInfo->ahead > 0 && !apiInfo->inputRead;
+
   int doStopStream = 0;
-  RtAudioCallback callback = stream_.callbackInfo.callback;
-  double streamTime = getStreamTime();
-  RtAudioStreamStatus status = 0;
-  if ( stream_.mode != INPUT && apiInfo->xrun[0] == true ) {
-    status |= RTAUDIO_OUTPUT_UNDERFLOW;
-    apiInfo->xrun[0] = false;
-  }
-  if ( stream_.mode != OUTPUT && apiInfo->xrun[1] == true ) {
-    status |= RTAUDIO_INPUT_OVERFLOW;
-    apiInfo->xrun[1] = false;
-  }
-  {
-    TimesScope times( *guard_ );
-    doStopStream = callback( stream_.userBuffer[0], stream_.userBuffer[1],
-                             stream_.bufferSize, streamTime, status, stream_.callbackInfo.userData );
+  if ( !inputOnly ) {
+    RtAudioCallback callback = stream_.callbackInfo.callback;
+    double streamTime = getStreamTime();
+    RtAudioStreamStatus status = 0;
+    if ( stream_.mode != INPUT && apiInfo->xrun[0] == true ) {
+      status |= RTAUDIO_OUTPUT_UNDERFLOW;
+      apiInfo->xrun[0] = false;
+    }
+    if ( stream_.mode != OUTPUT && apiInfo->xrun[1] == true ) {
+      status |= RTAUDIO_INPUT_OVERFLOW;
+      apiInfo->xrun[1] = false;
+    }
+    // The buffer can have the input from before the last stop.
+    if ( stream_.mode != OUTPUT && !apiInfo->inputRead )
+      memset( stream_.userBuffer[1], 0, (size_t) stream_.bufferSize * stream_.nUserChannels[1] * formatBytes( stream_.userFormat ) );
+    {
+      TimesScope times( *guard_ );
+      doStopStream = callback( stream_.userBuffer[0], stream_.userBuffer[1],
+                               stream_.bufferSize, streamTime, status, stream_.callbackInfo.userData );
+    }
   }
 
   if ( doStopStream == 2 ) {
@@ -10804,6 +10855,10 @@ void RtApiAlsa :: callbackEvent()
 
   // The state might change while waiting on a mutex.
   if ( stream_.state == STREAM_STOPPED ) goto unlock;
+  if ( start != apiInfo->starts ) { // stopped and started again since the callback began
+    MUTEX_UNLOCK( &stream_.mutex );
+    return;
+  }
 
   int result;
   char *buffer;
@@ -10813,76 +10868,7 @@ void RtApiAlsa :: callbackEvent()
   RtAudioFormat format;
   handle = (snd_pcm_t **) apiInfo->handles;
 
-  if ( stream_.mode == INPUT || stream_.mode == DUPLEX ) {
-
-    // Setup parameters.
-    if ( stream_.doConvertBuffer[1] ) {
-      buffer = stream_.deviceBuffer;
-      channels = stream_.nDeviceChannels[1];
-      format = stream_.deviceFormat[1];
-    }
-    else {
-      buffer = stream_.userBuffer[1];
-      channels = stream_.nUserChannels[1];
-      format = stream_.userFormat;
-    }
-
-    // Read samples from device in interleaved/non-interleaved format.
-    apiInfo->inputRead = false;
-    if ( stream_.deviceInterleaved[1] )
-      result = snd_pcm_readi( handle[1], buffer, stream_.bufferSize );
-    else {
-      void **bufs = apiInfo->channelBuffers[1].data();
-      size_t offset = stream_.bufferSize * formatBytes( format );
-      for ( int i=0; i<channels; i++ )
-        bufs[i] = (void *) (buffer + (i * offset));
-      result = snd_pcm_readn( handle[1], bufs, stream_.bufferSize );
-    }
-
-    if ( result < (int) stream_.bufferSize ) {
-      if ( alsaDeviceIsLost( handle[1], result ) ) goto lost;
-      // Either an error or overrun occurred.
-      if ( result == -EPIPE ) {
-        snd_pcm_state_t state = snd_pcm_state( handle[1] );
-        if ( state == SND_PCM_STATE_XRUN ) {
-          apiInfo->xrun[1] = true;
-          result = snd_pcm_prepare( handle[1] );
-          if ( result < 0 ) {
-            errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after overrun, " << snd_strerror( result ) << ".";
-            errorText_ = errorStream_.str();
-          }
-        }
-        else {
-          errorStream_ << "RtApiAlsa::callbackEvent: error, current state is " << snd_pcm_state_name( state ) << ", " << snd_strerror( result ) << ".";
-          errorText_ = errorStream_.str();
-        }
-      }
-      else {
-        errorStream_ << "RtApiAlsa::callbackEvent: audio read error, " << snd_strerror( result ) << ".";
-        errorText_ = errorStream_.str();
-      }
-      error( RTAUDIO_WARNING );
-      goto tryOutput;
-    }
-
-    // Do byte swapping if necessary.
-    if ( stream_.doByteSwap[1] )
-      byteSwapBuffer( buffer, stream_.bufferSize * channels, format );
-
-    // Do buffer conversion if necessary.
-    if ( stream_.doConvertBuffer[1] )
-      convertBuffer( stream_.userBuffer[1], stream_.deviceBuffer, stream_.convertInfo[1] );
-
-    apiInfo->inputRead = true;
-
-    // Check stream latency
-    result = snd_pcm_delay( handle[1], &frames );
-    if ( result == 0 && frames > 0 ) stream_.latency[1] = frames;
-  }
-
- tryOutput:
-
-  if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
+  if ( !inputOnly && ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) ) {
 
     // Setup parameters and do buffer conversion if necessary.
     if ( stream_.doConvertBuffer[0] ) {
@@ -10901,25 +10887,53 @@ void RtApiAlsa :: callbackEvent()
     if ( stream_.doByteSwap[0] )
       byteSwapBuffer(buffer, stream_.bufferSize * channels, format);
 
+    // The output of a duplex stream is ready one buffer after its input has
+    // begun, and needs some time to get here. So one buffer of silence goes
+    // ahead of the first one, and the output is heard two buffers after the
+    // input. Linked devices begin together with this, and the first callback
+    // has silence as its input.
+    // Two devices that are not linked can take their buffers at such times that
+    // the output is only just in time. This shows at the start. One more buffer
+    // of silence goes after this output then, once, before the device runs empty.
+    bool late = false;
+    if ( stream_.mode == DUPLEX && apiInfo->reserve == 1 && apiInfo->checks > 0 && apiInfo->ahead == 0 ) {
+      apiInfo->checks--;
+      late = alsaJustInTime( handle[0], stream_.bufferSize, stream_.sampleRate );
+    }
+
     // Write samples to device in interleaved/non-interleaved format.
-    if ( stream_.deviceInterleaved[0] )
-      result = snd_pcm_writei( handle[0], buffer, stream_.bufferSize );
-    else {
-      void **bufs = apiInfo->channelBuffers[0].data();
-      size_t offset = stream_.bufferSize * formatBytes( format );
-      for ( int i=0; i<channels; i++ )
-        bufs[i] = (void *) (buffer + (i * offset));
-      result = snd_pcm_writen( handle[0], bufs, stream_.bufferSize );
+    for ( bool written = false; ; ) {
+      const bool begin = stream_.mode == DUPLEX && apiInfo->ahead > 0;
+      char *samples = begin || written ? apiInfo->silence.data() : buffer;
+      if ( stream_.deviceInterleaved[0] )
+        result = snd_pcm_writei( handle[0], samples, stream_.bufferSize );
+      else {
+        void **bufs = apiInfo->channelBuffers[0].data();
+        size_t offset = stream_.bufferSize * formatBytes( format );
+        for ( int i=0; i<channels; i++ )
+          bufs[i] = (void *) (samples + (i * offset));
+        result = snd_pcm_writen( handle[0], bufs, stream_.bufferSize );
+      }
+      if ( result < (int) stream_.bufferSize || written ) break;
+      if ( begin ) apiInfo->ahead--;
+      else {
+        written = true;
+        if ( !late ) break;
+        apiInfo->reserve = 2;
+        apiInfo->xrun[0] = true; // the sound is interrupted
+      }
     }
 
     if ( result < (int) stream_.bufferSize ) {
       if ( alsaDeviceIsLost( handle[0], result ) ) goto lost;
+      bool again = false;
       // Either an error or underrun occurred.
       if ( result == -EPIPE ) {
         snd_pcm_state_t state = snd_pcm_state( handle[0] );
         if ( state == SND_PCM_STATE_XRUN ) {
           apiInfo->xrun[0] = true;
-          result = snd_pcm_prepare( handle[0] );
+          result = stream_.mode == DUPLEX ? alsaBeginAgain( apiInfo ) : snd_pcm_prepare( handle[0] );
+          again = stream_.mode == DUPLEX && result >= 0;
           if ( result < 0 ) {
             errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after underrun, " << snd_strerror( result ) << ".";
             errorText_ = errorStream_.str();
@@ -10937,18 +10951,119 @@ void RtApiAlsa :: callbackEvent()
         errorText_ = errorStream_.str();
       }
       error( RTAUDIO_WARNING );
-      goto unlock;
+      if ( again ) goto unlock;
+      goto readInput;
     }
 
     // Check stream latency
     result = snd_pcm_delay( handle[0], &frames );
     if ( result == 0 && frames > 0 ) stream_.latency[0] = frames;
+    // The sum of a duplex stream is right only if both are of the same moment.
+    if ( stream_.mode == DUPLEX && snd_pcm_delay( handle[1], &frames ) == 0 && frames >= 0 ) stream_.latency[1] = frames;
+  }
+
+ readInput:
+
+  if ( stream_.mode == INPUT || stream_.mode == DUPLEX ) {
+
+    // Setup parameters.
+    if ( stream_.doConvertBuffer[1] ) {
+      buffer = stream_.deviceBuffer;
+      channels = stream_.nDeviceChannels[1];
+      format = stream_.deviceFormat[1];
+    }
+    else {
+      buffer = stream_.userBuffer[1];
+      channels = stream_.nUserChannels[1];
+      format = stream_.userFormat;
+    }
+
+    // Read samples from device in interleaved/non-interleaved format.
+    apiInfo->inputRead = false;
+    const int full = stream_.bufferSize;
+    int wanted = full, seen = 0;
+    unsigned long long last = 0;
+    for ( int tries=0; ; ) {
+      if ( stream_.deviceInterleaved[1] )
+        result = snd_pcm_readi( handle[1], buffer, wanted );
+      else {
+        void **bufs = apiInfo->channelBuffers[1].data();
+        size_t offset = stream_.bufferSize * formatBytes( format );
+        for ( int i=0; i<channels; i++ )
+          bufs[i] = (void *) (buffer + (i * offset));
+        result = snd_pcm_readn( handle[1], bufs, wanted );
+      }
+      if ( !inputOnly || result < wanted ) break;
+
+      // Some plug-ins give nothing for two buffers and then both at once. The
+      // output must last for that, so see how the input comes, if that is short.
+      const int watch = apiInfo->reserve == 0 && 20 * full <= (int) stream_.sampleRate ? 5 : 1;
+      if ( seen < watch ) {
+        const unsigned long long now = steadyNanoseconds();
+        if ( seen > 0 && ( now - last ) * 1e-9 * stream_.sampleRate > 1.5 * full && alsaHoldsThree( handle[0], full ) ) apiInfo->ahead = 2;
+        last = now;
+        if ( ++seen < watch ) continue;
+      }
+
+      // More can wait already, and would make the way from the input to the
+      // output longer for good. So leave it out, and begin with a full buffer
+      // that has just come. If the system gives several buffers at once, that
+      // is the last one of them.
+      if ( wanted < full ) wanted = full;
+      else {
+        frames = snd_pcm_avail( handle[1] );
+        if ( frames < ( full + 1 ) / 2 || ++tries > 8 ) break;
+        wanted = (int) std::min( frames, (snd_pcm_sframes_t) full );
+      }
+    }
+
+    if ( result < wanted ) {
+      if ( alsaDeviceIsLost( handle[1], result ) ) goto lost;
+      // Either an error or overrun occurred.
+      if ( result == -EPIPE ) {
+        snd_pcm_state_t state = snd_pcm_state( handle[1] );
+        if ( state == SND_PCM_STATE_XRUN ) {
+          apiInfo->xrun[1] = true;
+          if ( stream_.mode == DUPLEX ) apiInfo->xrun[0] = true; // its sound is interrupted as well
+          result = stream_.mode == DUPLEX ? alsaBeginAgain( apiInfo ) : snd_pcm_prepare( handle[1] );
+          if ( result < 0 ) {
+            errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after overrun, " << snd_strerror( result ) << ".";
+            errorText_ = errorStream_.str();
+          }
+        }
+        else {
+          errorStream_ << "RtApiAlsa::callbackEvent: error, current state is " << snd_pcm_state_name( state ) << ", " << snd_strerror( result ) << ".";
+          errorText_ = errorStream_.str();
+        }
+      }
+      else {
+        errorStream_ << "RtApiAlsa::callbackEvent: audio read error, " << snd_strerror( result ) << ".";
+        errorText_ = errorStream_.str();
+      }
+      error( RTAUDIO_WARNING );
+      goto unlock;
+    }
+
+    // Do byte swapping if necessary.
+    if ( stream_.doByteSwap[1] )
+      byteSwapBuffer( buffer, stream_.bufferSize * channels, format );
+
+    // Do buffer conversion if necessary.
+    if ( stream_.doConvertBuffer[1] )
+      convertBuffer( stream_.userBuffer[1], stream_.deviceBuffer, stream_.convertInfo[1] );
+
+    apiInfo->inputRead = true;
+    if ( inputOnly ) apiInfo->reserve = apiInfo->ahead;
+
+    // Check stream latency
+    result = snd_pcm_delay( handle[1], &frames );
+    if ( stream_.mode == INPUT && result == 0 && frames > 0 ) stream_.latency[1] = frames;
   }
 
  unlock:
   MUTEX_UNLOCK( &stream_.mutex );
 
-  RtApi::tickStreamTime();
+  if ( !inputOnly ) RtApi::tickStreamTime();
   if ( doStopStream == 1 ) this->stopStream();
   return;
 

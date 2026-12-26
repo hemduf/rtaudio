@@ -284,8 +284,13 @@ int main( int argc, char *argv[] )
       check( maybe ? test.times > 0 : test.times * 2 > test.callbacks, "enough times" );
       check( test.first >= 0 && ( maybe || test.absent < 0.3 + 1e-3 * test.stall ), "the output begins soon, also after a gap" );
       check( test.spread <= 3, "the way from the input to the output stays the same" );
-      // The device can have parts that the system does not report.
-      check( latency > 0 && test.more > -3 && test.more < ( argc > 8 ? atof( argv[8] ) : 10 ), "the latency fits the times" );
+      // The device can have parts that the system does not report. The time of
+      // the plug-ins of ALSA can be a period older than the place that it is for.
+      const double device = argc > 8 ? atof( argv[8] ) : 10, sooner = api == RtAudio::LINUX_ALSA ? std::max( 3., device ) : 3;
+      check( latency > 0 && test.more > -sooner && test.more < device, "the latency fits the times" );
+      // One more if the output was only just in time.
+      const double buffer = 1e3 * frames / test.rate;
+      if ( api == RtAudio::LINUX_ALSA && !test.stall ) check( latency > 1.9 * buffer && latency < 3.6 * buffer + 2, "ALSA has two buffers, or three" );
     }
     if ( !ok ) failures++;
   }
