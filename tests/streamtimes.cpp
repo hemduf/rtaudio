@@ -176,9 +176,10 @@ static int record( void *output, void *, unsigned int frames, double, RtAudioStr
 static void checkSeries( const Record &times, bool input, unsigned int rate, bool monitor = false )
 {
   const char *name = input ? "  input" : "  output";
-  int first = -1, missing = 0;
+  int first = -1, missing = 0, late = 0, from = 0;
   std::vector<double> x, y;
-  std::vector<int> places;
+  std::vector<int> places, parts; // and the parts between times that are absent
+  int part = 0;
   double frame = 0;
   Time begin = 0;
   bool ordered = true, plausible = true, zero = true;
@@ -188,13 +189,18 @@ static void checkSeries( const Record &times, bool input, unsigned int rate, boo
     const Time time = input ? stamp.inputTime : stamp.outputTime;
     if ( !has ) zero = zero && time == 0;
     if ( has && first < 0 ) first = i;
-    if ( !has && first >= 0 ) ++missing;
+    if ( !has && first >= 0 ) { ++missing; ++part; }
+    // A busy computer can miss a cycle of PipeWire. Its frames are lost, and the
+    // next callback comes a cycle later, as does the time. The one after it can
+    // come at once then, with the same time.
+    if ( api == RtAudio::LINUX_PIPE && i > COUNT / 3 && ( times.called[i] - times.called[i-1] ) * 1e-9 > 1.7 * times.frames[i-1] / rate ) { ++late; ++part; from = i + 3; }
     // The clock of a device needs some time after the start.
-    if ( has && i >= std::max( COUNT / 3, first + 50 ) ) {
+    if ( has && i >= std::max( from, std::max( COUNT / 3, first + 50 ) ) ) {
       if ( !begin ) begin = time;
       else ordered = ordered && (double) time - (double) begin > y.back();
       x.push_back( frame / rate * 1e9 );
       places.push_back( i );
+      parts.push_back( part );
       y.push_back( (double) ( (long long) ( time - begin ) ) );
       const double ahead = (double) (long long) ( time - times.called[i] );
       // A null sink of PipeWire plays the buffer in the cycle of the callback.
@@ -209,27 +215,38 @@ static void checkSeries( const Record &times, bool input, unsigned int rate, boo
   if ( !CHECK( x.size() > 100 ) ) return;
   CHECK( ordered );
   CHECK( plausible );
-  // The best line through all of them: its slope and the largest distance.
-  double mx = 0, my = 0, xx = 0, xy = 0;
-  for ( size_t i=0; i<x.size(); i++ ) { mx += x[i] / x.size(); my += y[i] / x.size(); }
-  for ( size_t i=0; i<x.size(); i++ ) { xx += ( x[i] - mx ) * ( x[i] - mx ); xy += ( x[i] - mx ) * ( y[i] - my ); }
+  // The best lines through them: their slope and the largest distance. The time
+  // is absent after a gap, and all that follows is later by an unknown time. So
+  // each part has a line of its own, but the slope is the same.
+  std::vector<double> mx( x.size() ), my( x.size() );
+  for ( size_t from=0, to; from<x.size(); from=to ) {
+    double sx = 0, sy = 0;
+    for ( to=from; to<x.size() && parts[to] == parts[from]; to++ ) { sx += x[to]; sy += y[to]; }
+    for ( size_t i=from; i<to; i++ ) { mx[i] = sx / ( to - from ); my[i] = sy / ( to - from ); }
+  }
+  double xx = 0, xy = 0;
+  for ( size_t i=0; i<x.size(); i++ ) { xx += ( x[i] - mx[i] ) * ( x[i] - mx[i] ); xy += ( x[i] - mx[i] ) * ( y[i] - my[i] ); }
+  if ( !CHECK( xx > 0 ) ) return;
   const double slope = xy / xx;
   double worst = 0;
-  for ( size_t i=0; i<x.size(); i++ ) worst = std::max( worst, std::fabs( y[i] - my - slope * ( x[i] - mx ) ) );
+  for ( size_t i=0; i<x.size(); i++ ) worst = std::max( worst, std::fabs( y[i] - my[i] - slope * ( x[i] - mx[i] ) ) );
   const RtAudio::StreamTimestamps &last = times.stamps[COUNT-1];
   std::cout << name << ": buffers " << slope * 1e9 * times.frames[COUNT-1] / rate / 1e6 << " ms apart, " << 1e3 * times.frames[COUNT-1] / rate
             << " expected, at most " << worst / 1e3 << " us off; the last one "
             << ( (double) (long long) ( ( input ? last.inputTime : last.outputTime ) - times.called[COUNT-1] ) ) / 1e6
-            << " ms from the callback; first time in callback " << first << ", " << missing << " missing after it" << std::endl;
+            << " ms from the callback; first time in callback " << first << ", " << missing << " missing after it";
+  if ( late ) std::cout << ", " << late << " callbacks came a cycle late";
+  std::cout << std::endl;
   if ( !CHECK( std::fabs( slope - 1 ) < 0.003 && worst < 2e6 ) ) {
     std::cout << "  callback, ms from the callback, ms from the line:";
     for ( size_t i=0; i<x.size(); i+=std::max( (size_t) 1, x.size() / 100 ) ) {
       const int k = places[i];
       const Time time = input ? times.stamps[k].inputTime : times.stamps[k].outputTime;
-      std::cout << " " << k << "," << (double) (long long) ( time - times.called[k] ) / 1e6 << "," << ( y[i] - my - slope * ( x[i] - mx ) ) / 1e6;
+      std::cout << " " << k << "," << (double) (long long) ( time - times.called[k] ) / 1e6 << "," << ( y[i] - my[i] - slope * ( x[i] - mx[i] ) ) / 1e6;
     }
     std::cout << std::endl;
   }
+  CHECK( late <= 2 );
   // After an underrun, which happens on a busy test machine, the output of
   // WASAPI has to start again.
   CHECK( missing <= ( api == RtAudio::WINDOWS_WASAPI && !input ? 30 : 3 ) );
