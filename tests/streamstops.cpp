@@ -202,7 +202,7 @@ static void testStopsInside()
 // Where the callback cannot close its stream, that stream goes on.
 static void testCloseInside()
 {
-  if ( api != RtAudio::UNIX_JACK && api != RtAudio::WINDOWS_WASAPI && api != RtAudio::LINUX_PIPE && api != RtAudio::MACOSX_CORE ) return;
+  if ( api == RtAudio::LINUX_OSS || api == RtAudio::WINDOWS_ASIO || api == RtAudio::WINDOWS_DS ) return;
   std::cout << "closeStream() inside of the callback" << std::endl;
   Events events;
   RtAudio audio( api, events.report() );
