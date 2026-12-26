@@ -11,7 +11,10 @@
   this. With PipeWire the duplex stream is the recorder
   as well.
 
-  usage: streamchain jack|pipe [frames]...
+  usage: streamchain jack|pipe [-frames] [frames]...
+    -frames = the buffer size that the server has before
+      the streams begin. Only for PipeWire. (default =
+      the size that the streams ask for, 256)
     frames = the buffer sizes that the server gets, one
       after the other (default = 128 1024 64 512 256).
       Needs a server that has nothing else to do, and
@@ -37,7 +40,7 @@ typedef std::chrono::steady_clock Clock;
 static const long KEPT = 4096; // blocks whose time is kept, enough for two seconds
 
 struct Test {
-  bool interleaved;
+  bool interleaved, pipe;
   unsigned int frames;                 // of the buffers of the streams
   std::atomic<long> played, last;      // frames given by the player, the last number that has arrived
   std::atomic<long> heard, wrong;      // frames that have arrived, and those that do not follow the one before
@@ -62,15 +65,16 @@ struct Test {
   std::vector<Block> times;            // of the blocks of the player
   std::atomic<long> blocks;
   RtAudio *player, *recorder;
-  Test( bool i ) : interleaved( i ), frames( 256 ), played( 0 ), last( 0 ), heard( 0 ), wrong( 0 ), most( 0 ), early( 1e9 ), late( -1e9 ), least( 1e9 ), longestWay( -1e9 ),
+  Test( bool i, bool p ) : interleaved( i ), pipe( p ), frames( 256 ), played( 0 ), last( 0 ), heard( 0 ), wrong( 0 ), most( 0 ), early( 1e9 ), late( -1e9 ), least( 1e9 ), longestWay( -1e9 ),
     stop( false ), server( 256 ), lateTime( -1 ), longest( 0 ), wrongTime( -1 ), sound( false ), known( true ), quiet( 0 ), everLate( false ), missed( 0 ), created( Clock::now() ), called{ 0, 0 }, times( KEPT ), blocks( 0 ), player( nullptr ), recorder( nullptr ) {}
   void begin( void ) { heard = wrong = most = missed = 0; longest = 0; wrongTime = -1; early = least = 1e9; late = longestWay = -1e9; }
   double seconds( void ) const { return std::chrono::duration<double>( Clock::now() - created ).count(); }
   void cycle( int side, unsigned int count )
   {
     const double now = seconds(), cycles = ( now - called[side] ) * 48000 / std::max( count, server.load() );
+    const bool first = called[side] == 0;
     called[side] = now;
-    if ( cycles < 1.7 ) return;
+    if ( first || cycles < 1.7 ) return;
     lateTime = now;
     everLate = true;
     if ( wrongTime >= 0 && now - wrongTime < 0.05 && !known ) excuse();
@@ -138,7 +142,7 @@ static int record( void *, void *input, unsigned int frames, double, RtAudioStre
     // After silence, frames can be missing as well. That is the same interruption.
     // The silence that fills the reserve again comes a little sooner than the
     // place of the lost frames, and belongs to the same interruption.
-    const bool one = number == expected + cycle, filled = one && !test->known && test->quiet > 0 && test->seconds() - test->wrongTime < 0.1;
+    const bool one = test->pipe && number == expected + cycle, filled = one && !test->known && test->quiet > 0 && test->seconds() - test->wrongTime < 0.1;
     if ( test->sound && jumps && !filled ) {
       test->interrupted();
       test->quiet = 0;
@@ -215,12 +219,17 @@ int main( int argc, char *argv[] )
 {
   const std::string name = argc > 1 ? argv[1] : "";
   if ( name != "jack" && name != "pipe" ) {
-    std::cout << "usage: streamchain jack|pipe [frames]..." << std::endl;
+    std::cout << "usage: streamchain jack|pipe [-frames] [frames]..." << std::endl;
     return 1;
   }
   const bool jack = name == "jack";
   const RtAudio::Api api = RtAudio::getCompiledApiByName( name );
   std::vector<std::string> sizes( argv + 2, argv + argc );
+  std::string before;
+  if ( !jack && !sizes.empty() && sizes[0][0] == '-' ) {
+    before = sizes[0].substr( 1 );
+    sizes.erase( sizes.begin() );
+  }
   if ( sizes.empty() ) sizes = { "128", "1024", "64", "512", "256" };
   int failures = 0, missed = 0;
   unsigned int largest = 0;
@@ -228,7 +237,8 @@ int main( int argc, char *argv[] )
 
   for ( int interleaved=0; interleaved<2; interleaved++ ) {
     std::cout << ( interleaved ? "interleaved" : "as the ports" ) << std::endl;
-    Test test( interleaved != 0 );
+    if ( !before.empty() && !setSize( jack, before ) ) return 1;
+    Test test( interleaved != 0, !jack );
     RtAudio player( api ), through( api ), recorder( api );
     test.player = &player;
     test.recorder = jack ? &recorder : &through;
@@ -238,10 +248,10 @@ int main( int argc, char *argv[] )
     if ( player.startStream() || through.startStream() || ( jack && recorder.startStream() ) ) return 1;
 
     for ( size_t i=0; i<=sizes.size(); i++ ) {
-      const unsigned int size = i ? (unsigned int) atoi( sizes[i-1].c_str() ) : test.frames;
+      const unsigned int size = i ? (unsigned int) atoi( sizes[i-1].c_str() ) : before.empty() ? test.frames : (unsigned int) atoi( before.c_str() );
       if ( i && !setSize( jack, sizes[i-1] ) ) { check( false, "the server gets another size" ); break; }
       test.server = size;
-      largest = i ? std::max( largest, size ) : size;
+      largest = std::max( i ? largest : test.frames, size );
       wait( i || jack ? 0.5 : 2 );
       const long played = test.played;
       test.begin();
@@ -269,7 +279,9 @@ int main( int argc, char *argv[] )
         // One of the longest cycles so far. Each cycle that the output has missed adds one.
         const double more = test.everLate || missed ? 2. * largest : 0;
         check( std::fabs( test.least * 48 - latency ) < 5 + more && std::fabs( test.longestWay * 48 - latency ) < 5 + more, "the latency fits the times" );
-        check( latency >= (long) size && latency <= largest + more, "not more than needed waits" );
+        check( latency <= largest + more, "not more than needed waits" );
+        // Then the server can go back to the size that the streams have asked for without a gap.
+        check( latency >= (long) std::max( size, test.frames ), "enough waits" );
       }
     }
 
