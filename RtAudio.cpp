@@ -6854,7 +6854,6 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
 
     stream_.nDeviceChannels[mode] = deviceFormat->nChannels;
-    captureAudioClient->GetStreamLatency( ( long long* ) &stream_.latency[mode] );
   }
 
   // If an output device and is configured for loopback (input mode)
@@ -6885,7 +6884,6 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
 
     stream_.nDeviceChannels[mode] = deviceFormat->nChannels;
-    captureAudioClient->GetStreamLatency( ( long long* ) &stream_.latency[mode] );
   }
 
   // If output device and is configured for output.
@@ -6911,7 +6909,6 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
 
     stream_.nDeviceChannels[mode] = deviceFormat->nChannels;
-    renderAudioClient->GetStreamLatency( ( long long* ) &stream_.latency[mode] );
   }
 
   // Fill stream data
@@ -7396,6 +7393,8 @@ void RtApiWasapi::wasapiThread()
   }
   captureFlags = 0;
 
+  stream_.latency[OUTPUT] = stream_.latency[INPUT] = 0; // until the output begins
+
   // stream process loop
   while ( stream_.state != STREAM_STOPPING ) {
     if ( !callbackPulled ) {
@@ -7672,6 +7671,15 @@ void RtApiWasapi::wasapiThread()
             outputBegun = true;
             firstTry = false;
             enoughTime = 0;
+
+            // The input that has just come is heard after all of this.
+            UINT32 pending = 0;
+            if ( packet ) captureAudioClient->GetCurrentPadding( &pending );
+            REFERENCE_TIME latency[2] = { 0, 0 };
+            renderAudioClient->GetStreamLatency( &latency[OUTPUT] );
+            captureAudioClient->GetStreamLatency( &latency[INPUT] );
+            stream_.latency[OUTPUT] = ( unsigned long ) ( waiting / renderSrRatio + rest + pending / captureSrRatio + latency[OUTPUT] * 1e-7 * stream_.sampleRate + 0.5 );
+            stream_.latency[INPUT] = ( unsigned long ) ( latency[INPUT] * 1e-7 * stream_.sampleRate + 0.5 );
           }
         }
 
