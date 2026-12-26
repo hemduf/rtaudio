@@ -72,6 +72,15 @@ pipe)
   done 3>&- &
   run fake.device fake.device 0.1
   formats fake.device fake.device
+  chain 128 1024 512 256 # shared computers often miss shorter cycles
+  chain -128 256
+  # The program calls the two directions of a stream on two threads then, in any
+  # order. Versions that cannot do this ignore it.
+  for d in client client-rt; do
+    mkdir -p "$work/pipewire/$d.conf.d"
+    echo "context.properties = { context.num-data-loops = 2 }" > "$work/pipewire/$d.conf.d/loops.conf"
+  done
+  chain 128 1024 512 256
   ;;
 esac
 
