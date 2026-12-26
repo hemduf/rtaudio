@@ -11,6 +11,7 @@ teststops = executable('teststops', 'teststops.cpp', dependencies: rtaudio_dep)
 devicelost = executable('devicelost', 'devicelost.cpp', dependencies: rtaudio_dep)
 streamstops = executable('streamstops', 'streamstops.cpp', dependencies: rtaudio_dep)
 streamtimes = executable('streamtimes', 'streamtimes.cpp', dependencies: [rtaudio_dep, compiler.find_library('dl', required: false)])
+duplexgaps = executable('duplexgaps', 'duplexgaps.cpp', dependencies: rtaudio_dep)
 
 if alsa_dep.found()
 	alsalost = executable('alsalost', 'alsalost.cpp', dependencies: [rtaudio_dep, alsa_dep, compiler.find_library('dl', required: false)])
