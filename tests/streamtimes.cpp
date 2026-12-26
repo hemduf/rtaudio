@@ -360,6 +360,43 @@ static int stall( void *output, void *, unsigned int frames, double, RtAudioStre
   return 0;
 }
 
+// The output of WASAPI has no time after a gap, until it can start again without
+// another one. While only silence is played, that is soon, and it does not
+// matter how long the callback took that made the gap.
+static std::atomic<int> every( 40 ); // callbacks from one long one to the next, 0.2 s
+
+static int silence( void *output, void *, unsigned int frames, double, RtAudioStreamStatus, void *data )
+{
+  Stalls *stalls = static_cast<Stalls *>( data );
+  memset( output, 0, frames * 2 * sizeof( float ) );
+  const bool has = stalls->audio->getStreamTimestamps().hasOutputTime;
+  const int call = stalls->calls++, stall = call / every - 1;
+  if ( stall < 0 ) return 0;
+  if ( call % every == every - 1 && !has ) stalls->wrong++;
+  // From 20 to 36 ms, around the time that the buffer of the device lasts.
+  if ( call % every == 0 ) std::this_thread::sleep_for( std::chrono::microseconds( 20000 + 1000 * ( stall % 17 ) ) );
+  return 0;
+}
+
+static void testSilence( const std::string &outputUid, const std::string &inputUid )
+{
+  // One that has whole periods of the device shows the least about a gap.
+  for ( unsigned int frames : { 256, 480, 960 } ) {
+    if ( inputUid != "-" && frames != 256 ) break;
+    RtAudio audio( api );
+    static Stalls stalls;
+    stalls.audio = &audio;
+    stalls.calls = stalls.wrong = 0;
+    every = 48000 / 5 / frames + 1;
+    unsigned int rate = 0;
+    if ( !openStream( audio, outputUid, inputUid, rate, silence, &stalls, frames ) || !CHECK( audio.startStream() == RTAUDIO_NO_ERROR ) ) return;
+    CHECK( waitFor( [&] { return stalls.calls >= 52 * every; }, 60000 ) );
+    audio.closeStream();
+    std::cout << ( inputUid == "-" ? "output" : "output and input" ) << ", 51 callbacks of " << frames << " frames that take too long: " << stalls.wrong << " times without a time long after it" << std::endl;
+    CHECK( stalls.wrong == 0 );
+  }
+}
+
 static void testStalls( const std::string &outputUid, const std::string &inputUid )
 {
   for ( int ms : { 19, 31, 105 } ) {
@@ -659,6 +696,8 @@ int main( int argc, char *argv[] )
     if ( output != "-" && api == RtAudio::LINUX_PULSE ) testRestart( output );
     if ( input != "-" ) testTimes( "-", input );
     if ( output != "-" && input != "-" ) testTimes( output, input );
+    if ( api == RtAudio::WINDOWS_WASAPI && output != "-" ) testSilence( output, "-" );
+    if ( api == RtAudio::WINDOWS_WASAPI && output != "-" && input != "-" ) testSilence( output, input );
     if ( api == RtAudio::LINUX_ALSA && output != "-" ) testStalls( output, "-" );
     if ( api == RtAudio::LINUX_ALSA && output != "-" && input != "-" ) testStalls( output, input );
   }

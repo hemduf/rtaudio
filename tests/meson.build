@@ -20,6 +20,12 @@ if alsa_dep.found()
 	test('ALSA device loss', alsalost)
 endif
 
+if wasapi_found
+	# Has the source of the library in it, for a class that is not in the interface.
+	wasapiclock = executable('wasapiclock', 'wasapiclock.cpp', cpp_args: '-D__WINDOWS_WASAPI__', include_directories: '../include', dependencies: deps)
+	test('WASAPI clock', wasapiclock)
+endif
+
 if core_dep.found()
 	coredevice = executable('coredevice', 'coredevice.cpp', dependencies: [rtaudio_dep, core_dep])
 	test('CoreAudio device', coredevice, is_parallel: false, timeout: 90)

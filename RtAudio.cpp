@@ -5681,6 +5681,22 @@ __CRT_UUID_DECL( IAudioClient3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )
 
 //-----------------------------------------------------------------------------
 
+// True if all of these samples are silence. With floating point numbers, that
+// can be a negative zero, too.
+static bool onlySilence( const char *samples, size_t count, RtAudioFormat format )
+{
+  if ( format == RTAUDIO_FLOAT32 ) {
+    const float *begin = ( const float * ) samples;
+    return std::all_of( begin, begin + count, []( float sample ) { return sample == 0; } );
+  }
+  if ( format == RTAUDIO_FLOAT64 ) {
+    const double *begin = ( const double * ) samples;
+    return std::all_of( begin, begin + count, []( double sample ) { return sample == 0; } );
+  }
+  const size_t bytes = count * ( format == RTAUDIO_SINT8 ? 1 : format == RTAUDIO_SINT16 ? 2 : 4 );
+  return std::all_of( samples, samples + bytes, []( char byte ) { return byte == 0; } );
+}
+
 // WASAPI dictates stream sample rate, format, channel count, and in some cases, buffer size.
 // Therefore we must perform all necessary conversions to user buffers in order to satisfy these
 // requirements. WasapiBuffer ring buffers are used between HwIn->UserIn and UserOut->HwOut to
@@ -5715,6 +5731,13 @@ public:
   unsigned int level() const
   {
     return inIndex_ >= outIndex_ ? inIndex_ - outIndex_ : inIndex_ + bufferSize_ - outIndex_;
+  }
+
+  // true if all samples that can be pulled are silence
+  bool silent( RtAudioFormat format ) const
+  {
+    const unsigned int count = level(), first = std::min( count, bufferSize_ - outIndex_ );
+    return onlySilence( buffer_ + ( size_t ) outIndex_ * formatBytes_, first, format ) && onlySilence( buffer_, count - first, format );
   }
 
   // forgets the oldest samples that can be pulled
@@ -6129,6 +6152,7 @@ public:
     if ( wait ) WaitForSingleObject( event, 100 );
     released_ = 0;
     padding_ = phase_ = 0;
+    zeros_ = 0;
     checkTime_ = now();
     emptyTime_ = silenceTime_ = 0;
     gap_ = silent_ = ranEmpty_ = false;
@@ -6160,9 +6184,11 @@ public:
     return hr;
   }
 
-  // Call this after check(), when more frames are released.
-  void release( unsigned int frames )
+  // Call this after check(), when more frames are released. It must be known if
+  // they are only silence while silenceHelps() is true.
+  void release( unsigned int frames, bool silence )
   {
+    zeros_ = silence ? zeros_ + frames : 0;
     const double time = now();
     // The buffer may have run empty since check(). Then the next one sees a
     // silence that is over.
@@ -6176,7 +6202,16 @@ public:
 
   // True if there is no time until the client starts again, somebody wants one,
   // and silence is surely being played now, so that a start makes no new gap.
-  bool lost( bool wanted ) const { return clock_ && ( used_ || wanted ) && gap_ && silent_; }
+  // It does not matter whether this is because there are no frames, or because
+  // all that wait and the last two periods are silence. Then the frames that
+  // wait outside of WASAPI must stay, or be silence as well.
+  bool lost( bool wanted, bool restIsSafe ) const
+  {
+    return clock_ && ( used_ || wanted ) && gap_ && ( silent_ || ( restIsSafe && zeros_ >= padding_ + 2 * period_ ) );
+  }
+
+  // True if the client can start again when only silence is played.
+  bool silenceHelps() const { return clock_ && used_ && gap_; }
 
   // True if silence is surely being played now. If that is only possible, it
   // must go on: to begin again would make a gap where maybe none was.
@@ -6236,6 +6271,7 @@ private:
   unsigned long long released_ = 0; // frames given to WASAPI
   unsigned int padding_ = 0;        // those that it had not yet taken
   unsigned int phase_ = 0;          // of the frames that are taken, in a period
+  unsigned long long zeros_ = 0;    // the last frames that were released and are only silence
   double checkTime_ = 0;            // when these were read, in seconds
   double emptyTime_ = 0;            // the soonest time of a whole period of silence
   double silenceTime_ = 0;          // the latest one
@@ -7763,13 +7799,22 @@ void RtApiWasapi::wasapiThread()
       // The output of a duplex stream has run empty, so begin as after a start.
       if ( outputBegun && captureAudioClient && renderEnd == 0 && handle->outputClock.ranEmpty() ) outputBegun = inputCame = false;
 
-      if ( handle->outputClock.lost( captureAudioClient && !outputBegun ) ) {
-        // The sound has a gap already, and there would be no time stamps later.
+      // A duplex stream can leave out what waits in renderBuffer when it begins
+      // again, so all of that must be silence then. An output alone keeps it.
+      const bool restIsSafe = !captureAudioClient || !handle->outputClock.silenceHelps() ||
+                              ( callbackPushed && renderBuffer.silent( stream_.deviceFormat[OUTPUT] ) );
+
+      if ( handle->outputClock.lost( captureAudioClient && !outputBegun, restIsSafe ) ) {
+        // The sound has a gap already, or only silence is played, and there
+        // would be no time stamps later.
         hr = handle->outputClock.restart( renderEvent, !captureAudioClient );
         if ( FAILED( hr ) ) {
           errorText = "RtApiWasapi::wasapiThread: Unable to restart render stream.";
           goto Exit;
         }
+        bufferFrameCount += numFramesPadding; // only silence was left
+        numFramesPadding = 0;
+        if ( captureAudioClient && renderEnd == 0 ) outputBegun = inputCame = false; // that silence was the reserve
       }
 
       if ( captureAudioClient ) {
@@ -7862,6 +7907,9 @@ void RtApiWasapi::wasapiThread()
                                       bufferFrameCount * stream_.nDeviceChannels[OUTPUT],
                                       stream_.deviceFormat[OUTPUT] ) )
         {
+          const bool silence = handle->outputClock.silenceHelps() &&
+                               onlySilence( ( const char* ) streamBuffer, bufferFrameCount * stream_.nDeviceChannels[OUTPUT], stream_.deviceFormat[OUTPUT] );
+
           // Release render buffer
           hr = renderClient->ReleaseBuffer( bufferFrameCount, 0 );
           if ( FAILED( hr ) ) {
@@ -7869,7 +7917,7 @@ void RtApiWasapi::wasapiThread()
             goto Exit;
           }
           renderReleased += bufferFrameCount;
-          handle->outputClock.release( bufferFrameCount );
+          handle->outputClock.release( bufferFrameCount, silence );
         }
         else
         {
