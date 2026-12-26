@@ -1004,7 +1004,7 @@ protected:
     unsigned int nUserChannels[2];    // Playback and record, respectively.
     unsigned int nDeviceChannels[2];  // Playback and record channels, respectively.
     unsigned int channelOffset[2];    // Playback and record, respectively.
-    unsigned long latency[2];         // Playback and record, respectively.
+    std::atomic<unsigned long> latency[2]; // Playback and record, respectively (written by the audio thread, read by any).
     RtAudioFormat userFormat;
     RtAudioFormat deviceFormat[2];    // Playback and record, respectively.
     StreamMutex mutex;
