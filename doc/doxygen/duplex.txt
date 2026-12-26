@@ -68,6 +68,6 @@ int main()
 
 In this example, audio recorded by the stream input will be played out during the next round of audio processing.
 
-Note that a duplex stream can (and often must) make use of two different devices (except when using the Linux Jack and Windows ASIO APIs).  However, if the two devices do not share a common internal or external "sync", there may be timing problems due to possible device clock variations.
+Note that a duplex stream can (and often must) make use of two different devices (except when using the Linux Jack and Windows ASIO APIs).  However, if the two devices do not share a common internal or external "sync", there may be timing problems due to possible device clock variations. RtAudio::openStream() says what happens then.
 
 */

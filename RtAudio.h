@@ -658,6 +658,38 @@ class RTAUDIO_DLL_PUBLIC RtAudio
            chosen.  If the RTAUDIO_MINIMIZE_LATENCY flag bit is set, the
            lowest allowable value is used.  The actual value used is
            returned via the structure argument.  The parameter is API dependent.
+
+    If the input and the output are two devices with clocks of their own,
+    one of them is always a little faster.  RtAudio does not correct that,
+    so the sound of a duplex stream breaks after a while.  At 48000 Hz and
+    50 ppm of difference, one buffer of 256 frames is too much or missing
+    every 107 seconds.  To avoid it, use one device for both directions,
+    devices that share a clock, or two streams and a conversion of the
+    sample rate between them.  What happens otherwise, with examples
+    measured at 48000 Hz with 256 frames:
+
+    - ALSA: the stream does not recover until it is started again, and no
+      status reports it.  If the input is slower, the output is too late as
+      soon as less than one buffer has got lost, and from then on it has a
+      break in nearly every buffer.  That was after about 4 seconds with
+      1000 ppm, so expect it after 70 to 90 seconds with 50 ppm.  If the input is faster, it is
+      heard later and later, by 48 frames in each second with 1000 ppm.
+      When the buffer of the device was full, after 30 seconds, all of the
+      input was damaged.
+    - PulseAudio: if the input is slower, the output runs empty at times. It
+      had one gap of 105 ms in 40 seconds with 1000 ppm.  If the input is
+      faster, it is heard later until the buffer of RtAudio is full, and then
+      some of it is left out: about 100 frames every 2 seconds with 1000 ppm.
+    - WASAPI, from the code and not measured: if the input is slower, the
+      output runs empty at times and begins again.  If it is faster, some of
+      the input is lost when the buffer of RtAudio is full.
+    - CoreAudio: some input is lost or missing from time to time.
+    - PipeWire: the server converts the sample rate of one device to the clock
+      of the other.  With 100 ppm in either direction nothing was lost in 37
+      seconds.  With 500 ppm and more, which real devices do not have, some
+      input was lost.
+    - JACK: all ports have the clock of the server.
+    - DirectSound and OSS were not measured, and do not correct it either.
   */
   RtAudioErrorType openStream( RtAudio::StreamParameters *outputParameters,
                                RtAudio::StreamParameters *inputParameters,
