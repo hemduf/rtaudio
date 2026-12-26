@@ -5,12 +5,13 @@
 # PipeWire needs pipewire, wireplumber, cc and pkg-config, and must run in
 # "dbus-run-session --".
 #
-# usage: streamtimes.sh jack|pulse|pipe <path of the streamtimes program> [path of streamchain] [path of formats]
+# usage: streamtimes.sh jack|pulse|pipe <path of the streamtimes program> [path of streamchain] [path of formats] [path of pipecycles]
 
 api=$1
 program=$2
 chain=${3:-}
 formats=${4:-}
+cycles=${5:-}
 here=$(cd "$(dirname "$0")" && pwd)
 export XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -65,15 +66,32 @@ pipe)
   # The source gives it in the same cycle. The monitor of the sink would be one
   # cycle later, and does not say so.
   # pw-link can wait for good if the stream closes at that moment.
+  # Version 1.0 can lose the buffers of an output that gets a second connection
+  # while it makes the first one, and the stream is silent. So the one to the
+  # sink must have been there for a while.
+  links=""
   while sleep 0.05; do
+    before=$links
+    links=$(timeout 0.5 pw-link -l)
     for c in FL FR; do
-      for name in streamtimes formats chain-player; do timeout 0.5 pw-link $name:output_$c test.loop:input_$c; done
+      for name in streamtimes formats chain-player pipecycles; do
+        case $before in *"|<- $name:output_$c"*) timeout 0.5 pw-link $name:output_$c test.loop:input_$c ;; esac
+      done
     done 2> /dev/null
   done 3>&- &
-  run fake.device fake.device 0.1
+  # Before 1.4, PipeWire does not say exactly what its converter of the sample
+  # rate holds back: 15 frames are missing with 32000 Hz.
+  converted=0.1
+  pkg-config --atleast-version=1.4 libpipewire-0.3 || converted=0.6
+  run fake.device fake.device 0.1 0.1 $converted
   formats fake.device fake.device
   chain 128 1024 512 256 # shared computers often miss shorter cycles
   chain -128 256
+  # Its server has 48000 Hz, and makes 512 of these 480 frames.
+  if [ -n "$cycles" ]; then
+    timeout 100 "$cycles" 44100 480 || failures=$((failures + 1))
+    timeout 100 "$cycles" 48000 480 || failures=$((failures + 1))
+  fi
   # The program calls the two directions of a stream on two threads then, in any
   # order. Versions that cannot do this ignore it.
   for d in client client-rt; do

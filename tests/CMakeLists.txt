@@ -114,6 +114,11 @@ target_link_libraries(duplexgaps ${LIBRTAUDIO} ${LINKLIBS})
 add_executable(streamchain streamchain.cpp)
 target_link_libraries(streamchain ${LIBRTAUDIO} ${LINKLIBS})
 
+if (RTAUDIO_API_PIPE)
+  add_executable(pipecycles pipecycles.cpp)
+  target_link_libraries(pipecycles ${LIBRTAUDIO} ${LINKLIBS})
+endif()
+
 add_executable(formats formats.cpp)
 target_link_libraries(formats ${LIBRTAUDIO} ${LINKLIBS})
 

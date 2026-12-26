@@ -342,6 +342,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
       is converted. The values jump if the time of day is set, until the
       server is asked again.
     - PipeWire: pw_stream_get_time_n(), with the clock of the graph.
+      Versions before 1.4 are up to 0.5 ms off if they convert the sample
+      rate, because they do not say exactly how long that takes.
     - DirectSound, ASIO, OSS and Web Audio give no values.
 
     Frame i of a buffer has the time of the buffer plus i / rate. One value
@@ -770,7 +772,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     directions and what waits between them.  That is one cycle of the server,
     because PipeWire can call the two directions in any order, and not less
     than the largest power of two in the buffer size that the stream has asked
-    for.  When the server makes longer cycles than before, the input has a gap,
+    for, which the server counts in its own sample rate.  When the server makes longer cycles than before, the input has a gap,
     and more waits from then on until the next start.  Up to twice as much is
     added when the output misses cycles.  The part of the input is zero
     until the first input comes.

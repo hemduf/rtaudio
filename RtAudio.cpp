@@ -689,7 +689,8 @@ private:
     Mark marks[256];
     std::atomic<size_t> marked { 0 };
     unsigned int rate = 0;
-    size_t asked = 0;       // the length of a cycle that the stream has asked for
+    size_t asked = 0;       // the frames that the stream has asked for
+    size_t usual = 0;       // the cycle that the server makes of them, only for the thread that takes them
 
     // only for the thread that takes them.
     bool begun = false;     // some were taken
@@ -697,10 +698,10 @@ private:
     size_t silent = 0;      // frames of silence that come before those that wait
     double latency = 0;     // frames from the connector to the output callback
 
-    void setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t cycle );
+    void setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t wanted );
     void clear();
     void push( const spa_buffer &source, size_t frames, const pw_time &time, double offset );
-    Mark pull( size_t frames, long long now );
+    Mark pull( size_t frames, const pw_time &time );
 
   private:
     void copy( char *to, size_t toFrames, size_t toPlace, const char *from, size_t fromFrames, size_t fromPlace, size_t frames );
@@ -14620,10 +14621,10 @@ RtAudio::StreamTimestamps RtApiPipe :: getStreamTimestamps( void ) const
 }
 
 // not while the callbacks run.
-void RtApiPipe :: Fifo :: setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t cycle )
+void RtApiPipe :: Fifo :: setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t wanted )
 {
   rate = sampleRate;
-  asked = cycle;
+  asked = wanted;
   capacity = frames;
   size = sampleSize;
   channels = count;
@@ -14636,6 +14637,7 @@ void RtApiPipe :: Fifo :: setup( size_t frames, size_t sampleSize, size_t count,
 void RtApiPipe :: Fifo :: clear()
 {
   written = read = last = marked = 0;
+  usual = 0;
   full = resampled = begun = false;
   reserve = silent = 0;
   latency = 0;
@@ -14702,8 +14704,26 @@ void RtApiPipe :: Fifo :: push( const spa_buffer &source, size_t frames, const p
   written = begin + frames;
 }
 
+// the server makes cycles of the next lower power of two for the size asked for,
+// as long as its settings do not say something else. it counts the frames in its
+// own rate: 480 frames at 44100 Hz are 522 at 48000 Hz, so the cycle has 512, or
+// 471 of the stream.
+static size_t pipeCycle( size_t asked, unsigned int rate, const pw_time &time )
+{
+  const double server = time.rate.num && time.rate.denom ? (double) time.rate.denom / time.rate.num : rate;
+
+  double cycle = 1;
+
+  while ( 2 * cycle <= asked * server / rate )
+  {
+    cycle *= 2;
+  }
+
+  return (size_t) std::ceil( cycle * rate / server );
+}
+
 // puts the next frames into the block, and returns the time of the first one.
-// "now" is the time of the cycle.
+// "time" is that of the output in this cycle.
 //
 // what waits after both directions have run must be enough for the next cycle,
 // because its output can come before its input. silence goes ahead for that at
@@ -14712,8 +14732,15 @@ void RtApiPipe :: Fifo :: push( const spa_buffer &source, size_t frames, const p
 // shorter than the stream has asked for, and they get longer when it ends, so
 // the reserve is never less than that. when the cycles get shorter, it stays as
 // it is: leaving something out would be a gap.
-RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, long long now )
+RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &time )
 {
+  const long long now = time.now;
+
+  if ( time.rate.denom || !usual )
+  {
+    usual = pipeCycle( asked, rate, time );
+  }
+
   size_t begin = read;
 
   // the output stood still, and all that waits is old.
@@ -14737,7 +14764,7 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, long long now )
 
   const bool any = begin != end;
   const bool came = any && ( now == 0 || marks[( newest - 1 ) % 256].time == now );
-  const size_t cycle = std::max( asked, std::max<size_t>( frames, last ) );
+  const size_t cycle = std::max( usual, std::max<size_t>( frames, last ) );
 
   if ( begun || any )
   {
@@ -14941,7 +14968,7 @@ void RtApiPipe :: processOutput( void *data )
 
     frames = std::min( frames, api->fifo.capacity / 4 );
 
-    api->inputMark = api->fifo.pull( frames, time.now );
+    api->inputMark = api->fifo.pull( frames, time );
     api->stream_.latency[0] = (unsigned long)std::max( 0.0, pipeDelay( time, api->stream_.sampleRate ) * api->stream_.sampleRate / 1e9 + 0.5 );
     api->stream_.latency[1] = (unsigned long)std::max( 0.0, api->fifo.latency + 0.5 );
   }
@@ -15423,16 +15450,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       // eight times the longest cycle of the server, or of the stream.
       const size_t longest = 8192 * ( ( std::max( sampleRate, 48000u ) + 47999 ) / 48000 );
 
-      // the server makes cycles of the next lower power of two for the size asked for,
-      // as long as its settings do not say something else.
-      size_t cycle = 1;
-
-      while ( 2 * cycle <= stream_.bufferSize )
-      {
-        cycle *= 2;
-      }
-
-      fifo.setup( 8 * std::max( longest, cycle ), formatBytes( format ), stream_.nDeviceChannels[1], !interleaved, sampleRate, cycle );
+      fifo.setup( 8 * std::max<size_t>( longest, stream_.bufferSize ), formatBytes( format ), stream_.nDeviceChannels[1], !interleaved, sampleRate, stream_.bufferSize );
     }
 
     catch ( std::bad_alloc & )

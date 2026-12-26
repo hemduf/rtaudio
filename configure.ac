@@ -260,7 +260,7 @@ AS_CASE(["$systems"], [*" pipe "*], [
      CPPFLAGS="-I/usr/include/pipewire-0.3 -I/usr/include/spa-0.2 $CPPFLAGS"
      LIBS="-lpipewire-0.3 $LIBS"],
     AS_CASE(["$required"], [*" pipe "*],
-      AC_MSG_ERROR([PipeWire support requires the pipewire-0.3 library, version 0.3.50 or newer])))
+      AC_MSG_ERROR([PipeWire support requires the pipewire-0.3 library 0.3.50 or newer])))
 ])
 
 AS_CASE(["$systems"], [*" jack "*], [

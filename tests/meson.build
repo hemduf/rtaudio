@@ -13,6 +13,9 @@ streamstops = executable('streamstops', 'streamstops.cpp', dependencies: rtaudio
 streamtimes = executable('streamtimes', 'streamtimes.cpp', dependencies: [rtaudio_dep, compiler.find_library('dl', required: false)])
 duplexgaps = executable('duplexgaps', 'duplexgaps.cpp', dependencies: rtaudio_dep)
 streamchain = executable('streamchain', 'streamchain.cpp', dependencies: rtaudio_dep)
+if pipe_dep.found()
+	pipecycles = executable('pipecycles', 'pipecycles.cpp', dependencies: rtaudio_dep)
+endif
 formats = executable('formats', 'formats.cpp', dependencies: rtaudio_dep)
 
 if alsa_dep.found()
