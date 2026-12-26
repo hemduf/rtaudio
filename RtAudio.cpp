@@ -3854,7 +3854,9 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pthread_condattr_t conditionAttr;
     pthread_condattr_init( &conditionAttr );
+#if !defined( __APPLE__ ) // which waits for a time from now instead
     pthread_condattr_setclock( &conditionAttr, CLOCK_MONOTONIC ); // stopStream() waits with a timeout
+#endif
     int conditionError = pthread_cond_init( &handle->condition, &conditionAttr );
     pthread_condattr_destroy( &conditionAttr );
     if ( conditionError ) {
@@ -4208,7 +4210,16 @@ RtAudioErrorType  RtApiJack :: stopStream( void )
       deadline.tv_nsec += (long) ( ( seconds - (time_t) seconds ) * 1e9 );
       if ( deadline.tv_nsec >= 1000000000L ) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
       while ( !handle->drained && !handle->lost ) {
+#if defined( __APPLE__ )
+        struct timespec now;
+        clock_gettime( CLOCK_MONOTONIC, &now );
+        now.tv_sec = deadline.tv_sec - now.tv_sec;
+        now.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+        if ( now.tv_nsec < 0 ) { now.tv_sec--; now.tv_nsec += 1000000000L; }
+        if ( now.tv_sec < 0 || pthread_cond_timedwait_relative_np( &handle->condition, &stream_.mutex, &now ) != 0 )
+#else
         if ( pthread_cond_timedwait( &handle->condition, &stream_.mutex, &deadline ) != 0 )
+#endif
           break; // timed out (or failed): deactivate anyway
       }
     }
