@@ -5961,6 +5961,13 @@ static unsigned int wasapiPeriod( IAudioClient *client, unsigned int rate )
 // long as its buffer never ran empty. When WASAPI had not enough frames, it has
 // played silence, and nobody knows how much of that its clock counts. Then
 // there is no time until the client starts again.
+struct Ev { double t; char k; long a, b, c, d; };
+static Ev evs[256]; static unsigned long evn = 0;
+static double evNow() { LARGE_INTEGER c, f; QueryPerformanceCounter( &c ); QueryPerformanceFrequency( &f ); return 1e3 * c.QuadPart / f.QuadPart; }
+static void ev( char k, long a, long b = 0, long c = 0, long d = 0 ) { evs[evn++ % 256] = { evNow(), k, a, b, c, d }; }
+static void evDump( const char *why ) { const double now = evNow(); std::string o = std::string( "EVG " ) + why; char t[90];
+  for ( unsigned long i = evn > 150 ? evn - 150 : 0; i < evn; i++ ) { const Ev &e = evs[i % 256]; snprintf( t, 90, " %.1f%c%ld,%ld,%ld,%ld", e.t - now, e.k, e.a, e.b, e.c, e.d ); o += t; }
+  fprintf( stderr, "%s\n", o.c_str() ); }
 class WasapiOutputClock
 {
 public:
@@ -6055,6 +6062,7 @@ public:
 
   // True if WASAPI surely plays silence now, because it got no more frames.
   bool silent() const { return silent_; }
+  bool gapped() const { return gap_; }
 
   // False while the buffer is empty, but maybe not all of it has been played.
   // What is written then can come too late for the next period, and nobody
@@ -7060,6 +7068,7 @@ void RtApiWasapi::wasapiThread()
   unsigned long long capturePushed = 0;  // frames of WASAPI given to captureBuffer
   unsigned long long callbackFrames = 0; // frames that the callback has given or got
   WasapiHandle* handle = ( WasapiHandle* ) stream_.apiHandle;
+  bool evGap = false; int evAfter = 0; unsigned int evPad = 99999;
 
   // for the output of a duplex stream
   bool outputBegun = false;              // there is enough of it to go on without a gap
@@ -7477,6 +7486,7 @@ void RtApiWasapi::wasapiThread()
                                      stream_.callbackInfo.userData );
         }
 
+        ev( 'C', 0 );
         // tick stream time
         RtApi::tickStreamTime();
 
@@ -7533,7 +7543,7 @@ void RtApiWasapi::wasapiThread()
       // it begins, the oldest is late, and would stay so.
       const unsigned int samples = convBufferSize * stream_.nDeviceChannels[OUTPUT];
       if ( enoughTime && !outputBegun && renderEnd == 0 && convBufferSize <= renderPushed && samples <= renderBuffer.level() ) {
-        renderBuffer.drop( samples );
+        renderBuffer.drop( samples ); ev( 'D', samples );
         renderSilence -= convBufferSize;
         renderPushed -= convBufferSize;
       }
@@ -7575,6 +7585,11 @@ void RtApiWasapi::wasapiThread()
       }
 
       hr = handle->outputClock.check( numFramesPadding );
+      if ( numFramesPadding != evPad ) ev( 'P', numFramesPadding, renderBuffer.level() / stream_.nDeviceChannels[OUTPUT], outputBegun, handle->outputClock.gapped() );
+      evPad = numFramesPadding;
+      if ( !evGap && handle->outputClock.gapped() && outputBegun ) evAfter = 40;
+      evGap = handle->outputClock.gapped();
+      if ( evAfter > 0 && --evAfter == 0 ) evDump( "gap" );
       if ( FAILED( hr ) ) {
         errorText = "RtApiWasapi::wasapiThread: Unable to retrieve render buffer padding.";
         goto Exit;
@@ -7638,6 +7653,7 @@ void RtApiWasapi::wasapiThread()
               waiting = need;
             }
             outputBegun = true;
+            ev( 'B', ahead, need, rest, packet );
             firstTry = false;
             enoughTime = 0;
 
@@ -7676,6 +7692,7 @@ void RtApiWasapi::wasapiThread()
             goto Exit;
           }
           renderReleased += bufferFrameCount;
+          ev( 'R', bufferFrameCount );
           handle->outputClock.release( bufferFrameCount );
         }
         else
@@ -7755,6 +7772,7 @@ void RtApiWasapi::wasapiThread()
           handle->anchor.frame = ( double ) capturePushed;
           handle->anchor.time = captureFlags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR ? 0 : captureTime * 100;
           capturePushed += bufferFrameCount;
+          ev( 'I', bufferFrameCount, captureFlags, (long) ( evNow() * 10 - captureTime * 1e-3 ) );
           inputCame = waitEnd != 0;
 
           // Release capture buffer
