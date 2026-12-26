@@ -6,11 +6,12 @@
   closed, and RTAUDIO_DEVICE_DISCONNECT reported once, on a thread that is
   not the one of the audio callback. The program plays only silence.
 
-  usage: devicelost <uid> [output|input] [running|stopped|restart|start|stop] [seconds]
+  usage: devicelost <uid> [output|input|duplex] [running|stopped|restart|start|open|stop] [seconds]
 
   "stopped" does not start the stream. "restart" starts it again after the
   program has read a line, for the APIs that find the loss only then.
   "start" does the same with a stream that has never run.
+  "open" opens the stream only then, with the list of devices from before.
   "stop" stops it then, for a device that is lost at this moment.
   Unplug the device when the program prints "ready".
 
@@ -73,11 +74,12 @@ static int failures = 0;
 int main( int argc, char *argv[] )
 {
   if ( argc < 2 ) {
-    std::cout << "usage: devicelost <uid> [output|input] [running|stopped|restart|start|stop] [seconds]\n";
+    std::cout << "usage: devicelost <uid> [output|input|duplex] [running|stopped|restart|start|open|stop] [seconds]\n";
     return 2;
   }
   const std::string uid = argv[1];
-  const bool input = argc > 2 && std::string( argv[2] ) == "input";
+  const std::string direction = argc > 2 ? argv[2] : "output";
+  const bool input = direction != "output", output = direction != "input";
   const std::string mode = argc > 3 ? argv[3] : "running";
   const double seconds = argc > 4 ? atof( argv[4] ) : 30.0;
 
@@ -95,7 +97,7 @@ int main( int argc, char *argv[] )
   for ( unsigned int id : audio.getDeviceIds() ) {
     const RtAudio::DeviceInfo info = audio.getDeviceInfo( id );
     std::cout << "device " << info.uid << " = " << info.name << std::endl;
-    if ( info.uid != uid || ( input ? info.inputChannels : info.outputChannels ) == 0 ) continue;
+    if ( info.uid != uid || ( input && info.inputChannels == 0 ) || ( output && info.outputChannels == 0 ) ) continue;
     parameters.deviceId = id;
     parameters.nChannels = 2;
     found = true;
@@ -108,10 +110,20 @@ int main( int argc, char *argv[] )
 
   events.audio = &audio;
   unsigned int frames = 256;
-  CHECK( audio.openStream( input ? NULL : &parameters, input ? &parameters : NULL, RTAUDIO_FLOAT32,
-                           48000, &frames, silence, &events ) == RTAUDIO_NO_ERROR );
+  if ( mode == "open" ) {
+    std::cout << "ready" << std::endl;
+    std::string line;
+    std::getline( std::cin, line );
+  }
+  const RtAudioErrorType opened = audio.openStream( output ? &parameters : NULL, input ? &parameters : NULL, RTAUDIO_FLOAT32,
+                                                    48000, &frames, silence, &events );
+  if ( mode == "open" && opened != RTAUDIO_NO_ERROR ) {
+    std::cout << "openStream() has told it" << std::endl << ( audio.isStreamOpen() ? "failed" : "passed" ) << std::endl;
+    return audio.isStreamOpen() ? 1 : 0;
+  }
+  CHECK( opened == RTAUDIO_NO_ERROR );
   if ( failures ) return 1;
-  if ( mode != "stopped" && mode != "start" ) {
+  if ( mode != "stopped" && mode != "start" && mode != "open" ) {
     CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
     CHECK( waitFor( [&] { return events.callbacks > 10; }, 5 ) );
     CHECK( audio.isStreamRunning() );
@@ -119,13 +131,14 @@ int main( int argc, char *argv[] )
   if ( mode == "restart" ) {
     CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
   }
-  std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) );
-  CHECK( events.lost == 0 );
-
-  std::cout << "ready" << std::endl;
-  if ( mode == "restart" || mode == "start" ) {
+  if ( mode != "open" ) {
+    std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) );
+    CHECK( events.lost == 0 );
+    std::cout << "ready" << std::endl;
+  }
+  if ( mode == "restart" || mode == "start" || mode == "open" ) {
     std::string line;
-    std::getline( std::cin, line );
+    if ( mode != "open" ) std::getline( std::cin, line );
     if ( audio.isStreamOpen() ) {
       const RtAudioErrorType result = audio.startStream();
       CHECK( result == RTAUDIO_NO_ERROR || result == RTAUDIO_DEVICE_DISCONNECT );

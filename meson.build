@@ -84,7 +84,8 @@ if pulse_dep.found()
 	deps += pulse_dep
 endif
 
-pipe_dep = dependency('libpipewire-0.3', required: get_option('pipe'))
+# 0.3.50 is the first version with pw_stream_get_time_n().
+pipe_dep = dependency('libpipewire-0.3', version: '>=0.3.50', required: get_option('pipe'))
 if pipe_dep.found()
 	defines += '-D__LINUX_PIPE__'
 	deps += pipe_dep

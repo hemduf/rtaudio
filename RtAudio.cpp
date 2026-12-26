@@ -570,6 +570,7 @@ public:
 #if defined(__LINUX_PIPE__)
 
 #include <map>
+#include <set>
 #include <unordered_map>
 
 #include <pipewire/extensions/metadata.h>
@@ -688,7 +689,8 @@ private:
     Mark marks[256];
     std::atomic<size_t> marked { 0 };
     unsigned int rate = 0;
-    size_t asked = 0;       // the length of a cycle that the stream has asked for
+    size_t asked = 0;       // the frames that the stream has asked for
+    size_t usual = 0;       // the cycle that the server makes of them, only for the thread that takes them
 
     // only for the thread that takes them.
     bool begun = false;     // some were taken
@@ -696,10 +698,10 @@ private:
     size_t silent = 0;      // frames of silence that come before those that wait
     double latency = 0;     // frames from the connector to the output callback
 
-    void setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t cycle );
+    void setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t wanted );
     void clear();
     void push( const spa_buffer &source, size_t frames, const pw_time &time, double offset );
-    Mark pull( size_t frames, long long now );
+    Mark pull( size_t frames, const pw_time &time );
 
   private:
     void copy( char *to, size_t toFrames, size_t toPlace, const char *from, size_t fromFrames, size_t fromPlace, size_t frames );
@@ -724,6 +726,7 @@ private:
   static void registryDone( void *data, uint32_t id, int seq );
   static void globalRemoved( void *data, uint32_t id );
   static void coreError( void *data, uint32_t id, int seq, int result, const char *message );
+  static void stateChanged( void *data, pw_stream_state old, pw_stream_state state, const char *error );
 
   pw_registry *registry = nullptr;
 
@@ -733,10 +736,39 @@ private:
   pw_registry_events registryEvents = { 0 };
   pw_core_events coreEvents = { 0 };
 
-  // the devices of the stream that the registry has listed, and the number of
-  // the request whose answer comes after the whole list.
+  // the devices of the stream that the registry has listed, their sink and
+  // source that the stream is connected to, and the number of the request
+  // whose answer comes after the whole list.
   bool found[2] = { false, false };
   std::string openedUid[2];
+  std::string openedNode[2];
+  uint32_t nodeId[2] = { SPA_ID_INVALID, SPA_ID_INVALID };
+
+  // a connection of a stream. PipeWire 1.0 also lists one that has failed.
+  struct Link
+  {
+    RtApiPipe *api;
+    int direction;
+    uint32_t node; // the other one
+    bool broken;
+    pw_proxy *proxy;
+    spa_hook listener;
+  };
+
+  // only for the main loop, or while it stands still.
+  std::map<uint32_t, Link> links;
+  std::set<uint32_t> devices[2]; // the sinks and the sources of the server, also those of filters
+  pw_link_events linkEvents = { 0 };
+  uint32_t home[2] = { SPA_ID_INVALID, SPA_ID_INVALID }; // the node that the stream must stay connected to
+  bool failed = false;                                   // the server has reported an error of a stream
+  bool waiting = false;                                  // the timer runs
+  spa_source *timer = nullptr;
+
+  bool isAway() const;
+  void checkLinks( bool again = false );
+  void removeLink( std::map<uint32_t, Link>::iterator link );
+  static void linkInfo( void *data, const pw_link_info *info );
+  static void awayTooLong( void *data, uint64_t expirations );
   int registrySync = 0;
 
   // the names of the sink and of the source of each device, by its number.
@@ -13657,30 +13689,39 @@ void registryEvent( void *data, uint32_t id, uint32_t permissions,
 }
 
 // helper for extracting the default input/output node names, which are
-// reported as JSON by PipeWire.
+// reported as JSON by PipeWire. only uses what PipeWire 1.0 has as well.
 std::string jsonGetName( const char *json )
 {
-  spa_json iter;
-
-  const char *val;
-
-  int length = spa_json_begin( &iter, json, 256, &val );
-
-  spa_json sub;
-
-  spa_json_enter( &iter, &sub );
-
-  char key[5];
-
-  while ( ( length = spa_json_object_next( &sub, key, 5, &val ) ) > 0 )
+  if ( !json )
   {
-    if ( !strncmp( key, "name", 5 ) )
+    return "";
+  }
+
+  spa_json iter, sub;
+
+  spa_json_init( &iter, json, strlen( json ) );
+
+  if ( spa_json_enter_object( &iter, &sub ) <= 0 )
+  {
+    return "";
+  }
+
+  char key[256];
+
+  while ( spa_json_get_string( &sub, key, sizeof( key ) ) > 0 )
+  {
+    if ( !strcmp( key, "name" ) )
     {
-      char name[256];
+      char name[1024];
 
-      spa_json_parse_string( val, length, name );
+      return spa_json_get_string( &sub, name, sizeof( name ) ) > 0 ? name : "";
+    }
 
-      return name;
+    const char *value;
+
+    if ( spa_json_next( &sub, &value ) <= 0 )
+    {
+      break;
     }
   }
 
@@ -13938,14 +13979,19 @@ RtApiPipe :: RtApiPipe()
   inputEvents.version = PW_VERSION_STREAM_EVENTS;
   inputEvents.process = processInput;
   inputEvents.add_buffer = inputAddBuffer;
+  inputEvents.state_changed = stateChanged;
   
   outputEvents.version = PW_VERSION_STREAM_EVENTS;
   outputEvents.process = processOutput;
   outputEvents.add_buffer = outputAddBuffer;
+  outputEvents.state_changed = stateChanged;
 
   registryEvents.version = PW_VERSION_REGISTRY_EVENTS;
   registryEvents.global = globalFound;
   registryEvents.global_remove = globalRemoved;
+
+  linkEvents.version = PW_VERSION_LINK_EVENTS;
+  linkEvents.info = linkInfo;
 
   coreEvents.version = PW_VERSION_CORE_EVENTS;
   coreEvents.done = registryDone;
@@ -13971,40 +14017,106 @@ RtApiPipe :: ~RtApiPipe()
   pw_deinit();
 }
 
-// these two run on the thread of the main loop, which closeStream() stops. the
-// streams of a removed device are not of use any more, even if the session
-// manager links them to another device.
+// these run on the thread of the main loop, which closeStream() stops. the
+// streams of a removed device are not of use any more, and the session manager
+// was asked not to link them to another one. a device can also lose only its
+// sink or its source, for example when it gets another profile.
 void RtApiPipe :: globalFound( void *data, uint32_t id, uint32_t /*permissions*/,
                                const char *type, uint32_t /*version*/, const spa_dict *props )
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
-  // the server gives the number of a removed object to the next new one.
-  const char *name = props ? spa_dict_lookup( props, PW_KEY_DEVICE_NAME ) : nullptr;
+  if ( !strcmp( type, PW_TYPE_INTERFACE_Link ) )
+  {
+    const char *from = props ? spa_dict_lookup( props, PW_KEY_LINK_OUTPUT_NODE ) : nullptr;
+    const char *to = props ? spa_dict_lookup( props, PW_KEY_LINK_INPUT_NODE ) : nullptr;
 
-  if ( strcmp( type, PW_TYPE_INTERFACE_Device ) )
+    for ( int i = 0; from && to && i < 2; i++ )
+    {
+      const uint32_t own = strtoul( i ? to : from, nullptr, 10 ), other = strtoul( i ? from : to, nullptr, 10 );
+      pw_stream *stream = i ? api->input : api->output;
+
+      if ( !stream || own != pw_stream_get_node_id( stream ) )
+      {
+        continue;
+      }
+
+      if ( pw_proxy *proxy = (pw_proxy *)pw_registry_bind( api->registry, id, type, PW_VERSION_LINK, 0 ) )
+      {
+        Link &link = api->links[id];
+
+        link = { api, i, other, false, proxy, {} };
+        pw_link_add_listener( (pw_link *)proxy, &link.listener, &api->linkEvents, &link );
+      }
+
+      // the session manager can put a filter in front of the device, which is a
+      // sink or a source itself. a program that only listens is none.
+      if ( other == api->nodeId[i] || ( api->home[i] == SPA_ID_INVALID && api->devices[i].count( other ) ) )
+      {
+        api->home[i] = other;
+      }
+
+      break;
+    }
+
+    api->checkLinks();
+
+    return;
+  }
+
+  const bool device = !strcmp( type, PW_TYPE_INTERFACE_Device );
+
+  if ( !device && strcmp( type, PW_TYPE_INTERFACE_Node ) )
   {
     return;
   }
 
+  // the server gives the number of a removed object to the next new one.
+  const char *name = props ? spa_dict_lookup( props, device ? PW_KEY_DEVICE_NAME : PW_KEY_NODE_NAME ) : nullptr;
+  const char *owner = props ? spa_dict_lookup( props, PW_KEY_DEVICE_ID ) : nullptr;
+  const char *media = props ? spa_dict_lookup( props, PW_KEY_MEDIA_CLASS ) : nullptr;
+  const std::string kind = !device && media ? media : "";
+
+  if ( kind.find( "Audio/Sink" ) == 0 || kind == "Audio/Duplex" )
+  {
+    api->devices[0].insert( id );
+  }
+
+  if ( kind.find( "Audio/Source" ) == 0 || kind == "Audio/Duplex" )
+  {
+    api->devices[1].insert( id );
+  }
+
   for ( int i = 0; i < 2; i++ )
   {
-    if ( id == api->stream_.deviceId[i] && api->openedUid[i] == ( name ? name : "" ) )
+    if ( !( i ? api->input : api->output ) )
+    {
+      continue;
+    }
+
+    if ( device && id == api->stream_.deviceId[i] && api->openedUid[i] == ( name ? name : "" ) )
     {
       api->found[i] = true;
+    }
+
+    if ( !device && api->nodeId[i] == SPA_ID_INVALID && api->openedNode[i] == ( name ? name : "" ) &&
+         owner && strtoul( owner, nullptr, 10 ) == api->stream_.deviceId[i] )
+    {
+      api->nodeId[i] = id;
     }
   }
 }
 
 // the server answers only when the main loop runs. a device that was removed
-// between openStream() and the first startStream() is not in its list, and
-// there is no notice for it.
+// between the last list of the devices and the first startStream() is not in
+// its list, and there is no notice for it.
 void RtApiPipe :: registryDone( void *data, uint32_t id, int seq )
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
   if ( id == PW_ID_CORE && seq == api->registrySync &&
-       ( ( api->output && !api->found[0] ) || ( api->input && !api->found[1] ) ) )
+       ( ( api->output && ( !api->found[0] || api->nodeId[0] == SPA_ID_INVALID ) ) ||
+         ( api->input && ( !api->found[1] || api->nodeId[1] == SPA_ID_INVALID ) ) ) )
   {
     reportLostDevice( api->guard_, api->guard_->stream );
   }
@@ -14014,10 +14126,21 @@ void RtApiPipe :: globalRemoved( void *data, uint32_t id )
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
-  if ( ( api->output && id == api->stream_.deviceId[0] ) ||
-       ( api->input && id == api->stream_.deviceId[1] ) )
+  api->devices[0].erase( id );
+  api->devices[1].erase( id );
+
+  const auto link = api->links.find( id );
+
+  if ( ( api->output && ( id == api->stream_.deviceId[0] || id == api->nodeId[0] ) ) ||
+       ( api->input && ( id == api->stream_.deviceId[1] || id == api->nodeId[1] ) ) )
   {
     reportLostDevice( api->guard_, api->guard_->stream );
+  }
+
+  else if ( link != api->links.end() )
+  {
+    api->removeLink( link );
+    api->checkLinks();
   }
 }
 
@@ -14029,6 +14152,96 @@ void RtApiPipe :: coreError( void *data, uint32_t id, int /*seq*/, int result, c
   if ( id == PW_ID_CORE && result == -EPIPE )
   {
     reportLostDevice( api->guard_, api->guard_->stream );
+  }
+}
+
+void RtApiPipe :: removeLink( std::map<uint32_t, Link>::iterator link )
+{
+  spa_hook_remove( &link->second.listener );
+  pw_proxy_destroy( link->second.proxy );
+  links.erase( link );
+}
+
+void RtApiPipe :: linkInfo( void *data, const pw_link_info *info )
+{
+  Link *link = (Link *)data;
+
+  link->broken = info->state == PW_LINK_STATE_ERROR;
+  link->api->checkLinks();
+}
+
+// true if a direction was connected and is not any more, or could not be. one
+// channel is enough, because another program may take away the others.
+bool RtApiPipe :: isAway() const
+{
+  for ( int i = 0; i < 2; i++ )
+  {
+    bool there = !( i ? input : output ) || ( home[i] == SPA_ID_INVALID && !failed );
+
+    for ( const auto &link : links )
+    {
+      there = there || ( link.second.direction == i && link.second.node == home[i] && !link.second.broken );
+    }
+
+    if ( !there )
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// a stream without its connection is silent, or plays somewhere else, and the
+// session manager does not always connect it again. when the session manager
+// itself starts again, that takes a moment, which is no loss as long as the
+// sink or source stays. those of a sound card go with it, and that is one.
+void RtApiPipe :: checkLinks( bool again )
+{
+  const bool away = isAway();
+
+  if ( away == waiting && !again )
+  {
+    return;
+  }
+
+  if ( !away )
+  {
+    failed = false;
+  }
+
+  timespec time = {}; // zero stops it
+  time.tv_sec = away ? 3 : 0;
+  waiting = away;
+
+  pw_loop_update_timer( pw_thread_loop_get_loop( loop ), timer, &time, nullptr, false );
+}
+
+void RtApiPipe :: awayTooLong( void *data, uint64_t /*expirations*/ )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  if ( api->isAway() )
+  {
+    reportLostDevice( api->guard_, api->guard_->stream );
+  }
+}
+
+// the session manager removes a stream that it cannot connect to the device
+// that the stream has asked for. an error can pass.
+void RtApiPipe :: stateChanged( void *data, pw_stream_state /*old*/, pw_stream_state state, const char * /*error*/ )
+{
+  RtApiPipe *api = (RtApiPipe *)data;
+
+  if ( state == PW_STREAM_STATE_UNCONNECTED )
+  {
+    reportLostDevice( api->guard_, api->guard_->stream );
+  }
+
+  else if ( state == PW_STREAM_STATE_ERROR )
+  {
+    api->failed = true;
+    api->checkLinks();
   }
 }
 
@@ -14058,14 +14271,27 @@ void RtApiPipe :: closeStream( void )
   // it is stopped. a stream that failed to open has only some of these.
   pw_thread_loop_stop( loop );
 
+  // this changes the state of the streams, which is no loss.
   if ( input )
   {
+    spa_hook_remove( &inputListener );
     pw_stream_destroy( input );
   }
 
   if ( output )
   {
+    spa_hook_remove( &outputListener );
     pw_stream_destroy( output );
+  }
+
+  while ( !links.empty() )
+  {
+    removeLink( links.begin() );
+  }
+
+  if ( timer )
+  {
+    pw_loop_destroy_source( pw_thread_loop_get_loop( loop ), timer );
   }
 
   if ( registry )
@@ -14093,6 +14319,7 @@ void RtApiPipe :: closeStream( void )
 
   input = nullptr;
   output = nullptr;
+  timer = nullptr;
   registry = nullptr;
   core = nullptr;
   context = nullptr;
@@ -14129,6 +14356,8 @@ RtAudioErrorType RtApiPipe :: startStream( void )
 
   fifo.clear(); // before a callback can run
   stream_.latency[0] = stream_.latency[1] = 0;
+
+  checkLinks( true ); // what has changed since the stop comes only now
 
   if ( input && ( result = pw_stream_set_active( input, true ) ) )
   {
@@ -14392,10 +14621,10 @@ RtAudio::StreamTimestamps RtApiPipe :: getStreamTimestamps( void ) const
 }
 
 // not while the callbacks run.
-void RtApiPipe :: Fifo :: setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t cycle )
+void RtApiPipe :: Fifo :: setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t wanted )
 {
   rate = sampleRate;
-  asked = cycle;
+  asked = wanted;
   capacity = frames;
   size = sampleSize;
   channels = count;
@@ -14408,6 +14637,7 @@ void RtApiPipe :: Fifo :: setup( size_t frames, size_t sampleSize, size_t count,
 void RtApiPipe :: Fifo :: clear()
 {
   written = read = last = marked = 0;
+  usual = 0;
   full = resampled = begun = false;
   reserve = silent = 0;
   latency = 0;
@@ -14474,8 +14704,26 @@ void RtApiPipe :: Fifo :: push( const spa_buffer &source, size_t frames, const p
   written = begin + frames;
 }
 
+// the server makes cycles of the next lower power of two for the size asked for,
+// as long as its settings do not say something else. it counts the frames in its
+// own rate: 480 frames at 44100 Hz are 522 at 48000 Hz, so the cycle has 512, or
+// 471 of the stream.
+static size_t pipeCycle( size_t asked, unsigned int rate, const pw_time &time )
+{
+  const double server = time.rate.num && time.rate.denom ? (double) time.rate.denom / time.rate.num : rate;
+
+  double cycle = 1;
+
+  while ( 2 * cycle <= asked * server / rate )
+  {
+    cycle *= 2;
+  }
+
+  return (size_t) std::ceil( cycle * rate / server );
+}
+
 // puts the next frames into the block, and returns the time of the first one.
-// "now" is the time of the cycle.
+// "time" is that of the output in this cycle.
 //
 // what waits after both directions have run must be enough for the next cycle,
 // because its output can come before its input. silence goes ahead for that at
@@ -14484,8 +14732,15 @@ void RtApiPipe :: Fifo :: push( const spa_buffer &source, size_t frames, const p
 // shorter than the stream has asked for, and they get longer when it ends, so
 // the reserve is never less than that. when the cycles get shorter, it stays as
 // it is: leaving something out would be a gap.
-RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, long long now )
+RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &time )
 {
+  const long long now = time.now;
+
+  if ( time.rate.denom || !usual )
+  {
+    usual = pipeCycle( asked, rate, time );
+  }
+
   size_t begin = read;
 
   // the output stood still, and all that waits is old.
@@ -14509,7 +14764,7 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, long long now )
 
   const bool any = begin != end;
   const bool came = any && ( now == 0 || marks[( newest - 1 ) % 256].time == now );
-  const size_t cycle = std::max( asked, std::max<size_t>( frames, last ) );
+  const size_t cycle = std::max( usual, std::max<size_t>( frames, last ) );
 
   if ( begun || any )
   {
@@ -14713,7 +14968,7 @@ void RtApiPipe :: processOutput( void *data )
 
     frames = std::min( frames, api->fifo.capacity / 4 );
 
-    api->inputMark = api->fifo.pull( frames, time.now );
+    api->inputMark = api->fifo.pull( frames, time );
     api->stream_.latency[0] = (unsigned long)std::max( 0.0, pipeDelay( time, api->stream_.sampleRate ) * api->stream_.sampleRate / 1e9 + 0.5 );
     api->stream_.latency[1] = (unsigned long)std::max( 0.0, api->fifo.latency + 0.5 );
   }
@@ -14857,7 +15112,8 @@ void RtApiPipe :: probeDevices( void )
 
   eventData.sync();
 
-  if ( const int result = pw_main_loop_run( loop ) )
+  // PipeWire 1.0 gives the number of events, and later versions 0.
+  if ( pw_main_loop_run( loop ) < 0 )
   {
     errorText_ = "RtApiPipe::probeDevices: failed to run main loop.";
 
@@ -14954,6 +15210,15 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pw_core_add_listener( core, &coreListener, &coreEvents, this );
 
+    timer = pw_loop_add_timer( pw_thread_loop_get_loop( loop ), awayTooLong, this );
+
+    if ( !timer )
+    {
+      errorText_ = "RtApiPipe::probeDeviceOpen: failed to create timer.";
+
+      return FAILURE;
+    }
+
     registry = pw_core_get_registry( core, PW_VERSION_REGISTRY, 0 );
 
     if ( !registry )
@@ -14966,6 +15231,10 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     pw_registry_add_listener( registry, &registryListener, &registryEvents, this );
 
     found[0] = found[1] = false;
+    nodeId[0] = nodeId[1] = home[0] = home[1] = SPA_ID_INVALID;
+    devices[0].clear();
+    devices[1].clear();
+    failed = waiting = false;
     registrySync = pw_core_sync( core, PW_ID_CORE, 0 );
   }
 
@@ -14989,8 +15258,10 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   const bool interleaved = !options || ( options->flags & RTAUDIO_NONINTERLEAVED ) != RTAUDIO_NONINTERLEAVED;
 
+  // the session manager must not connect the stream to another device than the
+  // one that the application has chosen, now or later.
   unsigned int flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
-                       PW_STREAM_FLAG_RT_PROCESS;
+                       PW_STREAM_FLAG_RT_PROCESS | PW_STREAM_FLAG_DONT_RECONNECT;
 
   if ( options && ( options->flags & RTAUDIO_HOG_DEVICE ) == RTAUDIO_HOG_DEVICE )
   {
@@ -15001,7 +15272,8 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   spa_pod_builder builder = SPA_POD_BUILDER_INIT( buffer, sizeof(buffer) );
 
-  const spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT
+  // not const, for PipeWire 1.0.
+  spa_audio_info_raw info = SPA_AUDIO_INFO_RAW_INIT
   (
     .format = interleaved ? iFormats.at(format) : pFormats.at(format),
     .rate = sampleRate,
@@ -15025,7 +15297,20 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     return FAILURE;
   }
 
-  const std::string &target = node->second;
+  const std::string &target = openedNode[mode] = node->second;
+
+  // PW_STREAM_FLAG_DONT_RECONNECT keeps a stream where it is. WirePlumber 0.5
+  // needs more to not take the default device when it finds no other one: with
+  // "linger" it waits, and the registry tells if the device is gone. version
+  // 0.4 does not know that. it removes the stream then, also if another program
+  // uses the device alone, or this stream wants to and cannot.
+  const auto pin = [&]( pw_properties *props )
+  {
+    pw_properties_set( props, PW_KEY_TARGET_OBJECT, target.c_str() );
+    pw_properties_set( props, "node.dont-fallback", "true" );
+    pw_properties_set( props, "node.dont-move", "true" );
+    pw_properties_set( props, "node.linger", "true" );
+  };
 
   // both directions of a duplex stream must run in the same cycles.
   const std::string group = "rtaudio-" + std::to_string( getpid() ) + "-" + std::to_string( (uintptr_t)this );
@@ -15049,17 +15334,17 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
       spa_dict_item items[1] =
       {
-        SPA_DICT_ITEM(PW_KEY_PRIORITY_DRIVER, priority)
+        SPA_DICT_ITEM_INIT(PW_KEY_PRIORITY_DRIVER, priority)
       };
 
-      const spa_dict dict = SPA_DICT(items, 1);
+      const spa_dict dict = SPA_DICT_INIT(items, 1);
 
       pw_properties_add(inputProps, &dict);
     }
 
     pw_properties_set( inputProps, PW_KEY_NODE_GROUP, group.c_str() );
 
-    pw_properties_set( inputProps, PW_KEY_TARGET_OBJECT, target.c_str() );
+    pin( inputProps );
 
     input = pw_stream_new( core, "rtaudio-input", inputProps );
 
@@ -15108,17 +15393,17 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
       spa_dict_item items[1] =
       {
-        SPA_DICT_ITEM(PW_KEY_PRIORITY_DRIVER, priority)
+        SPA_DICT_ITEM_INIT(PW_KEY_PRIORITY_DRIVER, priority)
       };
 
-      const spa_dict dict = SPA_DICT(items, 1);
+      const spa_dict dict = SPA_DICT_INIT(items, 1);
 
       pw_properties_add(outputProps, &dict);
     }
 
     pw_properties_set( outputProps, PW_KEY_NODE_GROUP, group.c_str() );
 
-    pw_properties_set( outputProps, PW_KEY_TARGET_OBJECT, target.c_str() );
+    pin( outputProps );
 
     output = pw_stream_new( core, "rtaudio-output", outputProps );
 
@@ -15165,16 +15450,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       // eight times the longest cycle of the server, or of the stream.
       const size_t longest = 8192 * ( ( std::max( sampleRate, 48000u ) + 47999 ) / 48000 );
 
-      // the server makes cycles of the next lower power of two for the size asked for,
-      // as long as its settings do not say something else.
-      size_t cycle = 1;
-
-      while ( 2 * cycle <= stream_.bufferSize )
-      {
-        cycle *= 2;
-      }
-
-      fifo.setup( 8 * std::max( longest, cycle ), formatBytes( format ), stream_.nDeviceChannels[1], !interleaved, sampleRate, cycle );
+      fifo.setup( 8 * std::max<size_t>( longest, stream_.bufferSize ), formatBytes( format ), stream_.nDeviceChannels[1], !interleaved, sampleRate, stream_.bufferSize );
     }
 
     catch ( std::bad_alloc & )

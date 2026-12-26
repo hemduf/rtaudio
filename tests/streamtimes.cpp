@@ -8,7 +8,7 @@
   new start there is none from before the stop.
   Only silence is played, except for the last part.
 
-  usage: streamtimes <api> [output uid] [input uid] [loop ms] [spread ms]
+  usage: streamtimes <api> [output uid] [input uid] [loop ms] [spread ms] [converted ms]
     api = the name of an API, as from audioprobe
     output uid, input uid = the devices, "" is the
       default one, - is none (default = "" and -)
@@ -21,6 +21,9 @@
     spread ms = the differences must not be further
       from each other, for a cable that has a delay
       of its own (default = loop ms)
+    converted ms = the same as loop ms, for the sample
+      rates that are not the one of the device
+      (default = loop ms)
 */
 /******************************************/
 
@@ -683,7 +686,7 @@ int main( int argc, char *argv[] )
     }
 #endif
     if ( api != RtAudio::UNIX_JACK && api != RtAudio::LINUX_ALSA )
-      for ( unsigned int rate : { 44100, 32000 } ) testLoop( output, input, rate, limit, spread, false );
+      for ( unsigned int rate : { 44100, 32000 } ) testLoop( output, input, rate, argc > 6 ? atof( argv[6] ) : limit, spread, false );
     // Here the packets of WASAPI often end in the middle of a buffer.
     if ( api == RtAudio::WINDOWS_WASAPI ) {
       testLoop( output, input, 96000, limit, spread, false, 0, 100 );

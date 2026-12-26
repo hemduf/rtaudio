@@ -252,15 +252,15 @@ AS_CASE(["$systems"], [*" oss "*], [
 ])
 
 AS_CASE(["$systems"], [*" pipe "*], [
-  AC_CHECK_LIB(pipewire-0.3, pw_init,
+  AC_CHECK_LIB(pipewire-0.3, pw_stream_get_time_n,
     [api="$api -D__LINUX_PIPE__"
-     req="$req pipewire-0.3"
+     req="$req libpipewire-0.3"
      need_pthread=yes
      found="$found PipeWire"
      CPPFLAGS="-I/usr/include/pipewire-0.3 -I/usr/include/spa-0.2 $CPPFLAGS"
      LIBS="-lpipewire-0.3 $LIBS"],
     AS_CASE(["$required"], [*" pipe "*],
-      AC_MSG_ERROR([PipeWire support requires the pipewire-0.3 library])))
+      AC_MSG_ERROR([PipeWire support requires the pipewire-0.3 library 0.3.50 or newer])))
 ])
 
 AS_CASE(["$systems"], [*" jack "*], [

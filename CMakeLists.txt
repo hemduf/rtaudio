@@ -22,7 +22,8 @@ if(NOT EMSCRIPTEN)
   pkg_check_modules(pulse libpulse)
 
   # Check for PipeWire (Linux)
-  pkg_check_modules(pipewire libpipewire-0.3)
+  # 0.3.50 is the first version with pw_stream_get_time_n().
+  pkg_check_modules(pipewire libpipewire-0.3>=0.3.50)
 endif()
 
 # Check for known non-Linux unix-likes
@@ -188,6 +189,9 @@ endif()
 
 # PipeWire
 if (RTAUDIO_API_PIPE)
+  if (NOT pipewire_FOUND)
+    message(FATAL_ERROR "The PipeWire API needs libpipewire-0.3 0.3.50 or newer. Install it, or set RTAUDIO_API_PIPE to OFF.")
+  endif()
   set(NEED_PTHREAD ON)
   list(APPEND INCDIRS ${pipewire_INCLUDE_DIRS})
   list(APPEND LINKLIBS ${pipewire_LIBRARIES})

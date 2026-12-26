@@ -1,6 +1,8 @@
 #!/bin/bash
 # Checks what RtAudio does when a PipeWire device is gone, without a sound
-# card: a server of its own gets a device from pipedevice.c, and loses it.
+# card: a server of its own gets a device from pipedevice.c, and loses it, or
+# only its sink or its source. The stream must then be closed, and must never
+# have been connected to another device.
 # Needs pipewire, wireplumber, cc, pkg-config and python3, and must run in
 # "dbus-run-session --".
 #
@@ -19,22 +21,125 @@ pipewire > "$work/pipewire.log" 2>&1 & server=$!
 sleep 1
 wireplumber > "$work/wireplumber.log" 2>&1 & manager=$!
 sleep 3
-trap 'kill $server $manager $device 2> /dev/null; rm -rf "$work"' EXIT
+trap 'kill $server $manager $device $source $other 2> /dev/null; rm -rf "$work"' EXIT
 
 plug() {
   mkfifo "$work/plug"
   "$work/device" < "$work/plug" > "$work/id" & device=$!
   exec 3> "$work/plug"
   for i in $(seq 50); do [ -s "$work/id" ] && break; sleep 0.1; done
-  pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=lost.sink media.class=Audio/Sink object.linger=true audio.position=[FL FR] device.id=$(cat "$work/id") }" > /dev/null
+  create lost.sink Audio/Sink "device.id=$(cat "$work/id")"
+  source=$(create_source lost.source "device.id=$(cat "$work/id")")
   sleep 1
 }
 
-unplug() {
-  node=$(pw-dump | python3 -c 'import json, sys
+# create <name> <class> [more properties]
+create() {
+  pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$1 media.class=$2 object.linger=true audio.position=[FL FR] ${3:-} }" > /dev/null
+}
+
+# create_source <name> [more properties]: prints the process that has it
+create_source() {
+  pw-loopback --capture-props="{ node.name=$1.in stream.capture.sink=true target.object=other.sink }" \
+    --playback-props="{ node.name=$1 media.class=Audio/Source audio.position=[FL FR] ${2:-} }" > /dev/null 2>&1 3>&- 4>&- &
+  echo $!
+}
+
+# value <name of a node> <key>: "id", or one of its properties
+value() {
+  pw-dump | python3 -c 'import json, sys
 for o in json.load(sys.stdin):
-  if ((o.get("info") or {}).get("props") or {}).get("node.name") == "lost.sink": print(o["id"])')
+  p = (o.get("info") or {}).get("props") or {}
+  if p.get("node.name") == sys.argv[1]: print(o["id"] if sys.argv[2] == "id" else p[sys.argv[2]])' "$1" "$2" | head -1
+}
+
+remove() {
+  node=$(value $1 id)
   [ -n "$node" ] && pw-cli destroy $node
+}
+remove_sink() { remove lost.sink; }
+remove_source() { kill $source 2> /dev/null; }
+
+# another program asks for another device for the stream.
+move() {
+  stream=$(value devicelost id)
+  serial=$(value other.sink object.serial)
+  [ -n "$stream" ] && [ -n "$serial" ] || fail "the stream or the other device was not found"
+  pw-metadata "$stream" target.object "$serial" Spa:Id | grep -q "target.object" || fail "the wish was not taken"
+  sleep 1.5
+  remove_sink
+}
+
+fail() { failures=$((failures + 1)); echo "FAILED: $1"; }
+healthy() { ! grep -q "error callback" "$work/log" || fail "a loss was reported, but the stream was fine"; }
+
+# link [-d] <sink>: connects the stream to the sink, or takes that away
+link() {
+  undo=; [ "$1" = -d ] && { undo=-d; shift; }
+  for c in FL FR; do timeout 2 pw-link $undo devicelost:output_$c $1:playback_$c || fail "pw-link $undo $1"; done
+}
+
+# a patchbay takes away the connection, or makes another one instead.
+unlink() { link -d lost.sink; }
+patch() { link -d lost.sink; link other.sink; }
+
+# another connection that comes and goes is no loss. The stream stays.
+extra() { link other.sink; sleep 3.5; link -d other.sink; sleep 3.5; healthy; remove_sink; }
+
+# the session manager puts a filter between the stream and the sink. The sink
+# stays when the filter ends, but the stream has no connection any more.
+add_filter() {
+  pw-loopback --capture-props='{ node.name=smart.sink media.class=Audio/Sink audio.position=[FL FR] filter.smart=true filter.smart.name=test filter.smart.target={ node.name=lost.sink } }' \
+    --playback-props='{ node.name=smart.out node.passive=true audio.position=[FL FR] }' > /dev/null 2>&1 3>&- & filter=$!
+  # a program that listens to the stream from its beginning is not its device.
+  pw-cat -r --target 0 -P '{ node.name=listener }' /dev/null --raw > /dev/null 2>&1 3>&- & listener=$!
+  sleep 1.5
+}
+remove_filter() {
+  for c in FL FR; do timeout 2 pw-link devicelost:output_$c listener:input_$c; done
+  sleep 1
+  kill $filter; wait $filter 2> /dev/null
+  sleep 5
+  grep -q "error callback, type 5" "$work/log" || fail "the loss was not reported"
+  kill $listener; wait $listener 2> /dev/null
+}
+
+# a new session manager connects the stream again.
+restart_manager() {
+  kill $manager; wait $manager 2> /dev/null
+  wireplumber >> "$work/wireplumber.log" 2>&1 3>&- 4>&- & manager=$!
+  sleep 6
+  healthy
+  timeout 2 pw-link -l | grep -q -- "|<- devicelost:output_FL" || fail "the stream was not connected again"
+  remove_sink
+}
+
+# prints what the streams of the program were connected to, from pw-dump -m.
+cat > "$work/peers.py" <<'END'
+import json, sys
+text, place, names, peers = open(sys.argv[1]).read(), 0, {}, set()
+links = {}
+while True:
+  while place < len(text) and text[place].isspace(): place += 1
+  try: objects, place = json.JSONDecoder().raw_decode(text, place)
+  except ValueError: break
+  for o in objects:
+    info = o.get("info") or {}
+    if (info.get("props") or {}).get("node.name"): names[o["id"]] = info["props"]["node.name"]
+  for o in objects:
+    info = o.get("info") or {}
+    if "output-node-id" in info: links[o["id"]] = (info["output-node-id"], info["input-node-id"])
+  for a, b in links.values():
+    a, b = names.get(a, "?"), names.get(b, "?")
+    if a == "devicelost": peers.add(b)
+    if b == "devicelost": peers.add(a)
+  links = {}
+print(" ".join(sorted(peers)))
+END
+
+unplug() {
+  remove_sink
+  remove_source
   echo >&3
   exec 3>&-
   wait $device 2> /dev/null
@@ -45,9 +150,7 @@ for o in json.load(sys.stdin):
 unplug_reuse() {
   id=$(cat "$work/id")
   unplug
-  for i in $(seq 8); do
-    pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=other.$i media.class=Audio/Sink object.linger=true audio.position=[FL FR] }" > /dev/null
-  done
+  for i in $(seq 12); do create other.$i Audio/Sink; done
   sleep 0.5
   type=$(pw-dump | python3 -c 'import json, sys
 for o in json.load(sys.stdin):
@@ -56,37 +159,76 @@ for o in json.load(sys.stdin):
   [ -n "$type" ] || { failures=$((failures + 1)); echo "FAILED: the number was not used again"; }
 }
 
-# run_case <mode> <function that removes the device>
+# run_case <direction> <mode> <function that removes the device>
 run_case() {
-  echo "== output, $1, $2"
+  echo "== $1, $2, $3"
   plug
+  [ $3 = remove_filter ] && add_filter
+  pw-dump -m > "$work/dump" 2> /dev/null 3>&- & monitor=$!
   mkfifo "$work/line"
-  timeout 20 "$program" fake.device output $1 8 < "$work/line" > "$work/log" 2>&1 3>&- & pid=$!
+  timeout 25 "$program" fake.device $1 $2 12 < "$work/line" > "$work/log" 2>&1 3>&- & pid=$!
   exec 4> "$work/line"
   for i in $(seq 80); do grep -q '^ready' "$work/log" && break; kill -0 $pid 2> /dev/null || break; sleep 0.1; done
-  $2
+  $3
   sleep 0.5
   echo >&4 2> /dev/null
   exec 4>&-
   if ! wait $pid; then failures=$((failures + 1)); echo "FAILED"; fi
   sed 's/^/   /' "$work/log"
+  kill $monitor 2> /dev/null
+  wait $monitor 2> /dev/null
+  peers=$(python3 "$work/peers.py" "$work/dump")
+  echo "   was connected to: ${peers:-nothing}"
+  for peer in $peers; do
+    case $3:$peer in *:lost.*|patch:other.sink|extra:other.sink|remove_filter:smart.sink|remove_filter:listener) ;; *) failures=$((failures + 1)); echo "FAILED: connected to another device" ;; esac
+  done
+  # a stream that ran must have been seen, or this proves nothing.
+  case "$2:$peers" in running:*lost*|running:*smart.sink*|restart:*lost*|start:*|open:*) ;; *) failures=$((failures + 1)); echo "FAILED: no connection was seen" ;; esac
+  case "$1:$2:$peers" in duplex:open:*|duplex:*lost.sink*lost.source*) ;; duplex:*) fail "a direction was not connected" ;; esac
   rm -f "$work/line"
+  # the parts that are still there
+  case $3 in unplug*|stop_server) ;; *) unplug ;; esac
 }
 
 stop_server() { kill $server; }
 
 trap '' PIPE
-run_case running unplug
-run_case restart unplug
-run_case start unplug
-run_case start unplug_reuse
+# where a stream would go that has lost its device.
+create other.sink Audio/Sink
+other=$(create_source other.source)
+run_case output running unplug
+run_case output restart unplug
+run_case output start unplug
+run_case output open unplug
+run_case output running remove_sink
+run_case output restart remove_sink
+run_case output start remove_sink
+run_case output open remove_sink
+run_case input running remove_source
+run_case input open remove_source
+run_case duplex running remove_sink
+run_case duplex running remove_source
+run_case duplex restart remove_source
+run_case duplex open remove_source
+run_case output running move
+run_case output running unlink
+run_case output running patch
+run_case output running extra
+# WirePlumber 0.4 connects nothing any more after that, also no other program,
+# and has no such filters.
+case $(wireplumber --version) in
+  *libwireplumber\ 0.4.*) echo "SKIPPED: output, running, restart_manager and remove_filter" ;;
+  *) run_case output running restart_manager
+     run_case output running remove_filter ;;
+esac
+run_case output start unplug_reuse
 if [ -n "$stops" ]; then
   echo "== stops"
   plug
   "$stops" pipe 10 fake.device 3>&- || failures=$((failures + 1))
   unplug
 fi
-run_case running stop_server
+run_case output running stop_server
 
 [ $failures -eq 0 ] && echo passed || echo "$failures failed"
 [ $failures -eq 0 ]
