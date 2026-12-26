@@ -45,6 +45,6 @@ streamchain_LDADD = $(top_builddir)/librtaudio.la
 formats_SOURCES = formats.cpp
 formats_LDADD = $(top_builddir)/librtaudio.la
 
-EXTRA_DIST = Windows CMakeLists.txt alsalost.cpp coredevice.cpp coreblocks.cpp jacklost.sh pulselost.sh pipelost.sh streamtimes.sh pipedevice.c jackkill.c
+EXTRA_DIST = Windows CMakeLists.txt alsalost.cpp coredevice.cpp coreblocks.cpp wasapiclock.cpp jacklost.sh pulselost.sh pipelost.sh streamtimes.sh pipedevice.c jackkill.c
 
 TESTS = apinames

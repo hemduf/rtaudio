@@ -324,9 +324,13 @@ class RTAUDIO_DLL_PUBLIC RtAudio
       it from the first callback on. The silence gets longer by about a
       period of the device. If the silence is over too soon, or RtAudio
       cannot tell if there was any, the time is absent until the next
-      underrun or start. It is always absent if the buffer of the device is
-      not longer than two periods. A virtual cable can have a delay that it
-      does not report.
+      underrun or start, or until the output has been only zeros for longer
+      than the buffer of the device and two periods. With a duplex stream,
+      what waits in RtAudio must be only zeros as well. RtAudio then starts
+      the output again. No sound is cut, but this silence gets some
+      milliseconds shorter or longer. The time is always absent if the
+      buffer of the device is not longer than two periods. A virtual cable
+      can have a delay that it does not report.
     - ALSA: snd_pcm_status(), with the time at which the pointer of the
       device was read last, and the frames between it and the application.
     - JACK: jack_get_cycle_times() and the latency of the ports, which
