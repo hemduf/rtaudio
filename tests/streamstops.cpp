@@ -202,7 +202,7 @@ static void testStopsInside()
 // Where the callback cannot close its stream, that stream goes on.
 static void testCloseInside()
 {
-  if ( api != RtAudio::UNIX_JACK && api != RtAudio::WINDOWS_WASAPI && api != RtAudio::LINUX_PIPE && api != RtAudio::MACOSX_CORE ) return;
+  if ( api == RtAudio::LINUX_OSS || api == RtAudio::WINDOWS_ASIO || api == RtAudio::WINDOWS_DS ) return;
   std::cout << "closeStream() inside of the callback" << std::endl;
   Events events;
   RtAudio audio( api, events.report() );
@@ -325,7 +325,8 @@ struct Signal {
   std::atomic<bool> after;          // a buffer from after the end was heard
   std::vector<float> heard;
   std::atomic<size_t> count;
-  Signal( long frames, int end ) : total( frames ), result( end ), given( 0 ), recorded( 0 ), begin( false ), after( false ), heard( 2 * frames ), count( 0 ) {}
+  RtAudio *player;                  // to be stopped by the callback with the result 3
+  Signal( long frames, int end, RtAudio *audio ) : total( frames ), result( end ), given( 0 ), recorded( 0 ), begin( false ), after( false ), heard( 2 * frames ), count( 0 ), player( audio ) {}
 };
 
 // The level says which frame it is, also when the system changes the rate.
@@ -337,9 +338,14 @@ static int play( void *output, void *, unsigned int frames, double, RtAudioStrea
     memset( output, 0, frames * 2 * sizeof( float ) );
     return 0;
   }
+  if ( signal->result == 3 && signal->given >= signal->total ) {
+    // The buffer still has the last output, which must not be heard again.
+    signal->player->abortStream();
+    return 0;
+  }
   for ( unsigned int i=0; i<frames; i++, signal->given++ )
     samples[2*i] = samples[2*i+1] = signal->given < signal->total ? 0.25f + 0.2f * signal->given / signal->total : -0.25f;
-  return signal->given >= signal->total ? signal->result : 0;
+  return signal->given >= signal->total && signal->result < 3 ? signal->result : 0;
 }
 
 static int record( void *, void *input, unsigned int frames, double, RtAudioStreamStatus, void *data )
@@ -355,7 +361,8 @@ static int record( void *, void *input, unsigned int frames, double, RtAudioStre
 }
 
 // With the result 1, all that the callback has given is played, and then
-// nothing else. With 2, the end may be cut, but nothing is played twice.
+// nothing else. With 2, the end may be cut, but nothing is played twice. With 3,
+// the callback calls abortStream() and gives no output.
 static void testEnd( const std::string &inputUid, int result )
 {
   std::cout << "end of the sound, result " << result << std::endl;
@@ -369,7 +376,7 @@ static void testEnd( const std::string &inputUid, int result )
     const RtAudio::DeviceInfo device = player.getDeviceInfo( output.deviceId );
     const unsigned int rate = device.preferredSampleRate;
     unsigned int frames = 256, inputFrames = 256;
-    Signal signal( ( 40 + round ) * 256, result );
+    Signal signal( ( 40 + round ) * 256, result, &player );
     if ( !CHECK( player.openStream( &output, NULL, RTAUDIO_FLOAT32, rate, &frames, &play, &signal ) == RTAUDIO_NO_ERROR ) ) return;
     // With JACK, the player can be the input.
     RtAudio recorder( api, events.report() );
@@ -398,7 +405,7 @@ static void testEnd( const std::string &inputUid, int result )
     for ( long i=edge; i<heard-edge; i++ )
       if ( std::fabs( position( i ) - first - i ) >= 4 && wrong++ == 0 ) where = i;
     const long missing = signal.total - first - heard;
-    if ( result == 2 ) {
+    if ( result >= 2 ) {
       // Windows fades the sound out, so the level alone says nothing: a
       // part that is played again also rises like the first time. The
       // start is left out, because its edge can overshoot.
@@ -475,6 +482,7 @@ int main( int argc, char *argv[] )
   if ( argc > 4 ) {
     testEnd( argv[4], 1 );
     testEnd( argv[4], 2 );
+    testEnd( argv[4], 3 );
   }
 
   std::cout << ( failures ? "FAILED" : "passed" ) << std::endl;

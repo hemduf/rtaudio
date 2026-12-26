@@ -10456,6 +10456,12 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
 void RtApiAlsa :: closeStream()
 {
+  if ( guard_->inCallback() ) { // this thread would wait for its own end
+    errorText_ = "RtApiAlsa::closeStream(): the stream cannot be closed by its own callback.";
+    error( RTAUDIO_WARNING );
+    return;
+  }
+
   StreamLock lock( guard_ );
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiAlsa::closeStream(): no open stream to close!";
@@ -11935,6 +11941,12 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
 
 void RtApiPulse::closeStream( void )
 {
+  if ( guard_->inCallback() ) { // this thread would wait for its own end
+    errorText_ = "RtApiPulse::closeStream(): the stream cannot be closed by its own callback.";
+    error( RTAUDIO_WARNING );
+    return;
+  }
+
   StreamLock lock( guard_ );
   stopWatching();
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
