@@ -5,10 +5,12 @@
 # PipeWire needs pipewire, wireplumber, cc and pkg-config, and must run in
 # "dbus-run-session --".
 #
-# usage: streamtimes.sh jack|pulse|pipe <path of the streamtimes program>
+# usage: streamtimes.sh jack|pulse|pipe <path of the streamtimes program> [path of formats] [path of streamchain]
 
 api=$1
 program=$2
+formats=${3:-}
+chain=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
 export XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -17,6 +19,8 @@ failures=0
 trap 'kill $(jobs -p) 2> /dev/null; rm -rf "$work"' EXIT
 
 run() { timeout 200 "$program" "$api" "$@" || failures=$((failures + 1)); }
+formats() { [ -z "$formats" ] || timeout 100 "$formats" "$api" "$@" || failures=$((failures + 1)); }
+chain() { [ -z "$chain" ] || timeout 100 "$chain" "$api" "$@" || failures=$((failures + 1)); }
 
 case $api in
 jack)
@@ -25,6 +29,8 @@ jack)
   jack_wait -w -t 10 > /dev/null || { cat "$work/log"; exit 2; }
   run "" ""
   run "" RtApiJack 1 # the recorder is connected to the player itself
+  formats "" streamtimes
+  chain 100 333 2048 512 256
   ;;
 pulse)
   pulseaudio -n --daemonize=no --exit-idle-time=-1 --load=module-native-protocol-unix \
@@ -35,6 +41,7 @@ pulse)
   run x x.monitor
   run other - # a device that cannot take sound back tells less
   run x x.monitor 3
+  formats x x.monitor
   ;;
 pipe)
   export XDG_CONFIG_HOME=$work
@@ -58,15 +65,20 @@ pipe)
   # connected. The monitor of the sink would be one cycle later, and does not
   # say so.
   while sleep 0.05; do
-    for c in FL FR; do
-      to=streamtimes:input_$c
-      pw-link -i 2> /dev/null | grep -q "^$to$" || continue
-      others=$(pw-link -i -l 2> /dev/null | awk -v to=$to '/^[^ ]/ { this = $1 } /\|<-/ && this == to { print $NF }')
-      for from in $others; do [ $from = ${from_stream:-streamtimes:output}_$c ] || pw-link -d $from $to 2> /dev/null; done
-      pw-link ${from_stream:-streamtimes:output}_$c $to 2> /dev/null
+    for pair in streamtimes:streamtimes chain-player:chain-through chain-through:chain-recorder; do
+      for c in FL FR; do
+        from_port=${pair%:*}:output_$c
+        to=${pair#*:}:input_$c
+        pw-link -i 2> /dev/null | grep -q "^$to$" || continue
+        others=$(pw-link -i -l 2> /dev/null | awk -v to=$to '/^[^ ]/ { this = $1 } /\|<-/ && this == to { print $NF }')
+        for from in $others; do [ $from = $from_port ] || pw-link -d $from $to 2> /dev/null; done
+        pw-link $from_port $to 2> /dev/null
+      done
     done
   done 3>&- &
   run fake.device fake.device 0.1
+  formats fake.device fake.device
+  chain
   ;;
 esac
 

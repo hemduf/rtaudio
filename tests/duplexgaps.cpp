@@ -7,24 +7,29 @@
   output stays the same, and that getStreamLatency()
   is a part of it. The times are those of
   RtAudio::getStreamTimestamps(): with WASAPI, the
-  output has none after a gap. Only silence is played.
+  output has none after a gap. Only silence is
+  played, except for the last part.
 
-  usage: duplexgaps <api> [seconds] [streams] [frames] [stall ms]
+  usage: duplexgaps <api> [seconds] [streams] [frames] [stall ms] [loop]
     api = the name of an API, as from audioprobe
     seconds = the length of each stream (default = 4)
     streams = how many, one after the other (default = 10)
     frames = the size of the buffer (default = 256)
     stall ms = one callback in each second takes so
-      long. The output has a gap then, but no other
-      one may follow it (default = 0)
+      long. The output can have a gap then, but no
+      other one may follow it (default = 0)
+    loop = the word "loop" if the input hears what the
+      output plays, as a virtual cable. Each channel
+      gets a very low level of its own then, and must
+      arrive in its place.
 */
 /******************************************/
 
 #include "RtAudio.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -34,61 +39,87 @@
 
 typedef std::chrono::steady_clock Clock;
 
+static const float LEVEL = 0.001f;
+
+void evPrint();
 struct Test {
   RtAudio audio;
   unsigned int rate;
   int stall;                  // milliseconds
-  double least, most;         // milliseconds from the input to the output
+  bool loop;
+  double least, most;         // milliseconds from the input to the output, since the last stall
+  double spread;              // the largest difference of them
+  double more;                // the last one, less getStreamLatency()
   std::vector<double> gaps;   // seconds after the start
   int expected;               // gaps after a callback that took too long
-  long callbacks, times;
-  bool had;
-  Clock::time_point begin, stalled;
-  Test( RtAudio::Api api ) : audio( api ), rate( 48000 ), stall( 0 ), least( 1e9 ), most( -1e9 ), expected( 0 ), callbacks( 0 ), times( 0 ), had( false ) {}
+  int late;                   // gaps after a time without a callback that is longer than the output lasts
+  long callbacks, times, first; // first: the callback that got the first time
+  long heard, wrong;          // frames with the levels of the output, and with others
+  bool had, waiting;
+  Clock::time_point begin, stalled, last;
+  Test( RtAudio::Api api ) : audio( api ), rate( 48000 ), stall( 0 ), loop( false ), least( 1e9 ), most( -1e9 ), spread( 0 ), more( 1e9 ),
+    expected( 0 ), late( 0 ), callbacks( 0 ), times( 0 ), first( -1 ), heard( 0 ), wrong( 0 ), had( false ), waiting( false ) {}
 };
 
 static double seconds( Clock::time_point from, Clock::time_point to ) { return std::chrono::duration<double>( to - from ).count(); }
 
-static int callback( void *output, void *, unsigned int frames, double, RtAudioStreamStatus, void *data )
+static int callback( void *output, void *input, unsigned int frames, double, RtAudioStreamStatus, void *data )
 {
   Test *test = static_cast<Test *>( data );
-  memset( output, 0, frames * 2 * sizeof( float ) );
+  const float *in = static_cast<const float *>( input );
+  float *out = static_cast<float *>( output );
+  for ( unsigned int i=0; i<frames; i++ ) {
+    out[2*i] = test->loop ? LEVEL : 0;
+    out[2*i+1] = test->loop ? 2 * LEVEL : 0;
+    if ( !test->loop || std::fabs( in[2*i] ) + std::fabs( in[2*i+1] ) < 0.5f * LEVEL ) continue;
+    // The system can convert the rate, which changes some frames at an edge.
+    if ( std::fabs( in[2*i] - LEVEL ) < 0.2f * LEVEL && std::fabs( in[2*i+1] - 2 * LEVEL ) < 0.2f * LEVEL ) test->heard++;
+    else test->wrong++;
+  }
+
   const Clock::time_point now = Clock::now();
   const RtAudio::StreamTimestamps stamps = test->audio.getStreamTimestamps();
-  if ( test->callbacks++ == 0 ) test->begin = test->stalled = now;
+  if ( test->callbacks == 0 ) test->begin = now;
   if ( test->had && !stamps.hasOutputTime ) {
     // The first gap after a stall is the one that it has made.
-    if ( test->stalled != test->begin && seconds( test->stalled, now ) < 0.2 && test->expected >= 0 ) test->expected++;
+    if ( test->waiting && seconds( test->stalled, now ) < 0.2 ) test->expected++;
+    // The computer was busy, or the input more than two periods of 10 ms late.
+    else if ( seconds( test->last, now ) > 0.03 + (double) frames / test->rate ) test->late++;
     else if ( test->gaps.size() < 1000 ) test->gaps.push_back( seconds( test->begin, now ) );
-    if ( test->stalled != test->begin ) test->stalled = test->begin;
+    test->waiting = false;
+    test->least = 1e9;
+    test->most = -1e9;
   }
   test->had = stamps.hasOutputTime;
+  test->last = now;
   if ( stamps.hasOutputTime && stamps.hasInputTime ) {
     const double way = (double) (long long) ( stamps.outputTime - stamps.inputTime ) / 1e6;
-    test->times++;
-    if ( test->stall == 0 ) {
-      test->least = std::min( test->least, way );
-      test->most = std::max( test->most, way );
-    }
+    test->more = way - 1e3 * test->audio.getStreamLatency() / test->rate;
+    if ( test->times++ == 0 ) test->first = test->callbacks;
+    test->least = std::min( test->least, way );
+    test->most = std::max( test->most, way );
+    test->spread = std::max( test->spread, test->most - test->least );
   }
-  if ( test->stall && test->callbacks % (long) ( test->rate / frames ) == 0 ) {
+  if ( test->stall && ++test->callbacks % std::max( (long) ( test->rate / frames ), 1L ) == 0 ) {
     std::this_thread::sleep_for( std::chrono::milliseconds( test->stall ) );
     test->stalled = Clock::now();
+    test->waiting = test->stall > 20; // shorter ones make no gap
   }
+  else if ( !test->stall ) test->callbacks++;
   return 0;
 }
 
 int main( int argc, char *argv[] )
 {
   if ( argc < 2 ) {
-    std::cout << "usage: duplexgaps <api> [seconds] [streams] [frames] [stall ms]" << std::endl;
+    std::cout << "usage: duplexgaps <api> [seconds] [streams] [frames] [stall ms] [loop]" << std::endl;
     return 1;
   }
   const RtAudio::Api api = RtAudio::getCompiledApiByName( argv[1] );
   const double length = argc > 2 ? atof( argv[2] ) : 4;
   const int streams = argc > 3 ? atoi( argv[3] ) : 10;
   const unsigned int size = argc > 4 ? (unsigned int) atoi( argv[4] ) : 256;
-  int failures = 0, gaps = 0;
+  int failures = 0, gaps = 0, late = 0;
   if ( api == RtAudio::UNSPECIFIED || length <= 0 || size == 0 ) {
     std::cout << "no such API, or a wrong number" << std::endl;
     return 1;
@@ -97,6 +128,7 @@ int main( int argc, char *argv[] )
   for ( int i=0; i<streams; i++ ) {
     Test test( api );
     test.stall = argc > 5 ? atoi( argv[5] ) : 0;
+    test.loop = argc > 6 && std::string( argv[6] ) == "loop";
     RtAudio::StreamParameters output, input;
     output.deviceId = test.audio.getDefaultOutputDevice();
     input.deviceId = test.audio.getDefaultInputDevice();
@@ -110,22 +142,35 @@ int main( int argc, char *argv[] )
          test.audio.startStream() != RTAUDIO_NO_ERROR ) return 1;
     std::this_thread::sleep_for( std::chrono::duration<double>( length ) );
     const double latency = 1e3 * test.audio.getStreamLatency() / test.rate;
-    const double latencyIn = 1e3 * test.audio.getStreamInputLatency() / test.rate;
     test.audio.closeStream();
+    evPrint();
 
     std::cout << "stream " << i + 1 << ": " << test.callbacks << " callbacks of " << frames << " frames, " << test.gaps.size() << " gaps";
     for ( size_t k=0; k<std::min( test.gaps.size(), (size_t) 20 ); k++ ) std::cout << ( k ? ", " : " at " ) << test.gaps[k] << " s";
+    if ( test.late ) std::cout << ", and " << test.late << " after the system was late";
     if ( test.stall ) std::cout << ", and " << test.expected << " after callbacks of " << test.stall << " ms";
-    else std::cout << "; from the input to the output " << test.least << " to " << test.most << " ms, reported " << latency << " ms, " << latencyIn << " of them for the input";
+    std::cout << "; first time in callback " << test.first << "; latency " << latency << " ms, and " << test.more
+              << " more by the times, which move by " << test.spread;
+    if ( test.loop ) std::cout << "; " << test.heard << " frames heard, " << test.wrong << " wrong";
     std::cout << std::endl;
+
     gaps += (int) test.gaps.size();
-    // A stream that hangs makes no gaps, but also few callbacks.
-    const bool runs = test.callbacks * (double) frames / test.rate > 0.8 * length - 0.5;
-    if ( !runs ) std::cout << "  too few callbacks" << std::endl;
-    // The way stays the same. It can have parts that the system does not report.
-    const bool way = test.stall || ( test.most - test.least <= 3 && latency > 0 && latency <= test.most + 3 );
-    if ( !test.gaps.empty() || test.times * 2 < test.callbacks || !runs || !way ) failures++;
+    late += test.late;
+    bool ok = true;
+    const auto check = [&]( bool condition, const char *text ) { if ( !condition ) { ok = false; std::cout << "  FAILED: " << text << std::endl; } };
+    check( test.gaps.empty(), "no gaps" );
+    // A stream that hangs, or never begins, makes no gaps either.
+    check( test.callbacks * (double) frames / test.rate > 0.8 * length - 0.5, "enough callbacks" );
+    check( test.times * 2 > test.callbacks, "enough times" );
+    check( test.first >= 0 && test.first * (double) frames / test.rate < 0.3, "the output begins soon" );
+    check( test.spread <= 3, "the way from the input to the output stays the same" );
+    // The device can have parts that the system does not report: 20 to 61 ms with a virtual cable.
+    check( latency > 0 && test.more > -3 && test.more < 70, "the latency fits the times" );
+    // RtAudio itself makes two buffers of it, and the rest is little.
+    if ( api == RtAudio::LINUX_ALSA ) check( latency + test.more <= 2e3 * frames / test.rate + 5, "ALSA has two buffers" );
+    if ( test.loop ) check( test.heard > test.rate * length / 4 && test.wrong * 50 < test.heard, "each channel arrives in its place" );
+    if ( !ok ) failures++;
   }
-  std::cout << gaps << " gaps in " << streams * length / 3600 << " hours; " << failures << " of " << streams << " streams failed" << std::endl;
+  std::cout << gaps << " gaps, and " << late << " after the system was late, in " << streams * length / 3600 << " hours; " << failures << " of " << streams << " streams failed" << std::endl;
   return failures ? 1 : 0;
 }
