@@ -1,0 +1,35 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy: { fail-fast: false, matrix: { include: [ { a: '4 15 256 0 loop 0 70', v: 'new base', m: 0 }, { a: '4 15 256 0 loop 0 70', v: 'new base', m: 1 }, { a: '4 15 256 0 loop 0 70', v: 'new base', m: 2 }, { a: '20 3 256 60 loop 0 70', v: 'new base', m: 3 }, { a: '20 3 256 35 loop 0 70', v: 'new base', m: 4 }, { a: '20 3 64 60 loop 0 70', v: 'new base', m: 5 }, { a: '20 3 1024 80 loop 0 70', v: 'new base', m: 6 }, { a: '20 3 480 60 loop 0 70', v: 'new base', m: 7 }, { a: '4 15 480 0 loop 0 70', v: 'new base', m: 8 }, { a: '4 15 441 0 loop 0 70', v: 'new base', m: 9 }, { a: '4 10 2048 0 loop 0 70', v: 'new base', m: 10 }, { a: 'T', v: 'new base', m: 11 }, { a: 'T', v: 'new base', m: 12 }, { a: 'S', v: 'new base', m: 13 }, { a: '4 15 256 0 loop 50 70', v: 'new base', m: 14 }, { a: '4 15 480 0 loop 50 70', v: 'new base', m: 15 }, { a: '20 3 256 60 loop 50 70', v: 'new base', m: 16 }, { a: '10 5 256 0 loop 110 70', v: 'new base', m: 17 }, { a: '10 5 480 0 loop 110 70', v: 'new base', m: 18 }, { a: '10 5 480 60 loop 95 70', v: 'new base', m: 19 }, { a: '10 5 1024 0 loop 110 70', v: 'new base', m: 20 }, { a: '10 5 1024 0 loop 102 70', v: 'new base', m: 21 }, { a: '20 3 480 60 loop 70 70', v: 'new base', m: 22 } ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - shell: bash
+      run: |
+        cp -r . ../base; cp base/RtAudio.cpp ../base/; ( cd ../base; mkdir -p x; cmake -B b -DRTAUDIO_API_WASAPI=ON -DRTAUDIO_API_DS=OFF -DRTAUDIO_API_ASIO=OFF -DRTAUDIO_BUILD_TESTING=ON; cmake --build b --config Release --target duplexgaps streamtimes streamstops -j 4 2>&1 | grep -E 'error|duplexgaps' ) &
+        cmake -B b -DRTAUDIO_API_WASAPI=ON -DRTAUDIO_API_DS=OFF -DRTAUDIO_API_ASIO=OFF -DRTAUDIO_BUILD_TESTING=ON; cmake --build b --config Release --target duplexgaps streamtimes streamstops -j 4 2>&1 | grep -E "error|duplexgaps"; wait; mv ../base/b basebuild
+    - shell: pwsh
+      run: |
+        Invoke-WebRequest https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip -OutFile v.zip
+        Expand-Archive v.zip v
+        $c = (Get-AuthenticodeSignature (Get-ChildItem v/*.cat | Select-Object -First 1)).SignerCertificate
+        $s = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher','LocalMachine')
+        $s.Open('ReadWrite'); $s.Add($c); $s.Close()
+        $p = Start-Process -FilePath v\VBCABLE_Setup_x64.exe -ArgumentList '-i','-h' -PassThru
+        $p.WaitForExit(90000)
+        Start-Service Audiosrv
+        Start-Sleep 5
+        foreach ($r in 'HKLM','HKCU') { $k = "${r}:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+          foreach ($p in $k, "$k\NonPackaged") { New-Item $p -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty $p Value Allow } }
+        $E = (Get-ChildItem -Recurse b -Filter duplexgaps.exe).FullName; $B = (Get-ChildItem -Recurse basebuild -Filter duplexgaps.exe).FullName
+        foreach ($x in @('b',$E), @('basebuild',$B)) { Get-ChildItem -Recurse $x[0] -Filter rtaudio*.dll | Select-Object -First 1 | Copy-Item -Destination (Split-Path $x[1]) }
+        $a = '${{matrix.a}}'
+        foreach ($v in 'new','base') { $P = $E; if ($v -eq 'base') { $P = $B }; "=== $v"
+          if ($a -eq 'T') { foreach ($i in 1,2) { & $P.Replace('duplexgaps','streamtimes') wasapi '' '' 60 25 2>&1 | % { "$v $_" }; "$v exit $LASTEXITCODE" } }
+          elseif ($a -eq 'O') { foreach ($i in 1,2) { & $P.Replace('duplexgaps','streamtimes') wasapi '' '' 2>&1 | % { "$v $_" }; "$v exit $LASTEXITCODE" } }
+          elseif ($a -eq 'S') { & $P.Replace('duplexgaps','streamstops') wasapi 2>&1 | % { "$v $_" }; "$v exit $LASTEXITCODE" }
+          else { & $P (('wasapi ' + $a).Split(' ')) 2>&1 | % { "$v $_" }; "$v exit $LASTEXITCODE" } }
+        exit 0
