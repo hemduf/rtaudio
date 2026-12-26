@@ -14386,8 +14386,11 @@ void RtApiPipe :: processInput( void *data )
     TimesScope times( *api->guard_ );
 
     result = info.callback( nullptr, samples, frames,
-                            input->time, api->stream_.streamTime,
+                            api->getStreamTime(), 0,
                             info.userData );
+
+    // the server decides about the number of frames.
+    api->stream_.streamTime += (double)frames / api->stream_.sampleRate;
   }
 
   pw_stream_queue_buffer( api->input, input );
@@ -14459,8 +14462,11 @@ void RtApiPipe :: processOutput( void *data )
     TimesScope times( *api->guard_ );
 
     result = info.callback( samples, api->input ? api->staging[1].data.load() : nullptr, frames,
-                            output->time, api->stream_.streamTime,
+                            api->getStreamTime(), 0,
                             info.userData );
+
+    // the server decides about the number of frames.
+    api->stream_.streamTime += (double)frames / api->stream_.sampleRate;
   }
 
   for ( size_t i = 0; i < target.n_datas; i++ )
