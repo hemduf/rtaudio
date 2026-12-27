@@ -57,10 +57,11 @@ struct Device {
   double wakes;             // when its thread runs, some time later
   double frame;             // the sample time of the next cycle
   double played;            // the one after the last output, or less than 0
+  bool on[2];               // the streams of the output and of the input run for the callback
 
   Device( AudioDeviceID number, const char *text, bool out, bool in )
     : id( number ), name( text ), output( out ), input( in ), streams( 1 ), size( 256 ), speed( 1 ), jitter( 0 ),
-      block( 0 ), overload( 0 ), noticed( true ), runs( false ), busy( false ), empty( false ), next( 0 ), wakes( 0 ), frame( 0 ), played( -1 ) {}
+      block( 0 ), overload( 0 ), noticed( true ), runs( false ), busy( false ), empty( false ), next( 0 ), wakes( 0 ), frame( 0 ), played( -1 ) { on[0] = on[1] = true; }
   UInt32 streamChannels() const { return CHANNELS / streams; }
 };
 
@@ -156,10 +157,19 @@ OSStatus AudioObjectGetPropertyData( AudioObjectID id, const AudioObjectProperty
   return kAudioHardwareUnknownPropertyError;
 }
 
-OSStatus AudioObjectSetPropertyData( AudioObjectID id, const AudioObjectPropertyAddress *property, UInt32, const void *, UInt32, const void *data )
+OSStatus AudioObjectSetPropertyData( AudioObjectID id, const AudioObjectPropertyAddress *property, UInt32, const void *, UInt32 size, const void *data )
 {
   Device *device = find( id );
   if ( device && property->mSelector == kAudioDevicePropertyBufferFrameSize ) device->size = *(const UInt32 *) data;
+  if ( device && property->mSelector == kAudioDevicePropertyIOProcStreamUsage ) {
+    const AudioHardwareIOProcStreamUsage *usage = (const AudioHardwareIOProcStreamUsage *) data;
+    const UInt32 streams = streamCount( *device, property->mScope );
+    CHECK( usage->mIOProc == (void *) device && device->block );
+    CHECK( usage->mNumberStreams == streams && size == offsetof( AudioHardwareIOProcStreamUsage, mStreamIsOn ) + streams * sizeof( UInt32 ) );
+    bool any = false;
+    for ( UInt32 i=0; i<streams; i++ ) any = any || usage->mStreamIsOn[i];
+    device->on[property->mScope == kAudioDevicePropertyScopeInput] = any;
+  }
   return noErr;
 }
 
@@ -184,6 +194,7 @@ OSStatus AudioObjectRemovePropertyListenerBlock( AudioObjectID id, const AudioOb
 OSStatus AudioDeviceCreateIOProcIDWithBlock( AudioDeviceIOProcID *proc, AudioDeviceID id, dispatch_queue_t, AudioDeviceIOBlock block )
 {
   find( id )->block = Block_copy( block );
+  find( id )->on[0] = find( id )->on[1] = true; // as the system does it
   *proc = (AudioDeviceIOProcID) find( id );
   return noErr;
 }
@@ -302,7 +313,7 @@ static void cycle( Device &device )
       if ( side ) for ( UInt32 k=0; k<frames*channels; k++ ) data[side][i][k] = (float) ( device.frame + k / channels + 1 );
       list->mBuffers[i].mNumberChannels = channels;
       list->mBuffers[i].mDataByteSize = side && device.empty ? 0 : (UInt32) ( frames * channels * sizeof( float ) );
-      list->mBuffers[i].mData = data[side][i].data();
+      list->mBuffers[i].mData = device.on[side] ? data[side][i].data() : NULL;
     }
     stamps[side].mFlags = kAudioTimeStampSampleHostTimeValid;
     stamps[side].mSampleTime = device.frame + ( side ? 0 : 2 * frames );
@@ -537,6 +548,28 @@ static void testDirections()
       User user;
       test( setup, user );
       CHECK( user.gaps.size() >= 30 );
+    }
+  }
+}
+
+// The system runs only the direction that the stream uses.
+static void testUsage()
+{
+  for ( UInt32 streams : { 1u, 2u } ) {
+    for ( int directions : { 1, 2, 3 } ) {
+      const Setup setup = { "one device with both directions", true, 256, 0, 0, 0.1, 0, 0, 0.05, { 0, 0 }, streams, 5, directions };
+      User user;
+      test( setup, user, [&]( RtAudio &audio ) {
+        CHECK( devices[2].on[0] == ( ( directions & 1 ) != 0 ) );
+        CHECK( devices[2].on[1] == ( ( directions & 2 ) != 0 ) );
+        CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+        start( audio, user, setup );
+        CHECK( devices[2].on[0] == ( ( directions & 1 ) != 0 ) );
+        CHECK( devices[2].on[1] == ( ( directions & 2 ) != 0 ) );
+        advance( now + 1 );
+      } );
+      CHECK( user.callbacks > 100 );
+      CHECK( user.gaps.empty() );
     }
   }
 }
@@ -827,6 +860,7 @@ int main( int argc, char *argv[] )
   testSlow();
   testSizes();
   testDirections();
+  testUsage();
   testRestart();
   testPause();
   testStarting();

@@ -571,6 +571,7 @@ public:
                         RtAudioFormat format, unsigned int *bufferSize,
                         RtAudio::StreamOptions *options ) override;
   void updateLatency( StreamMode mode );
+  void leaveOutOther( StreamMode mode );
   OSStatus addCallbacks( AudioDeviceID id, StreamMode mode );
   bool streamIsLost( void );
   static const char* getErrorCode( OSStatus code );
@@ -3399,6 +3400,26 @@ void RtApiCore :: closeStream( void )
   clearStreamInfo();
 }
 
+// The callback of a device takes or gives only one direction. Without this, the
+// system runs the other one too, and can ask the user for the microphone when a
+// program only plays. A device that refuses it runs as it does without this.
+void RtApiCore :: leaveOutOther( StreamMode mode )
+{
+  CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
+  AudioObjectPropertyAddress property = { kAudioDevicePropertyStreams, mode == INPUT ? kAudioDevicePropertyScopeOutput : kAudioDevicePropertyScopeInput, KAUDIOOBJECTPROPERTYELEMENT };
+  UInt32 size = 0;
+  if ( AudioObjectGetPropertyDataSize( handle->id[mode], &property, 0, NULL, &size ) != noErr || size == 0 ) return;
+  const UInt32 streams = size / (UInt32) sizeof( AudioStreamID );
+
+  size = (UInt32) ( offsetof( AudioHardwareIOProcStreamUsage, mStreamIsOn ) + streams * sizeof( UInt32 ) );
+  std::vector<char> data( size, 0 ); // all of them are off
+  AudioHardwareIOProcStreamUsage *usage = (AudioHardwareIOProcStreamUsage *) data.data();
+  usage->mIOProc = (void *) handle->procId[mode];
+  usage->mNumberStreams = streams;
+  property.mSelector = kAudioDevicePropertyIOProcStreamUsage;
+  AudioObjectSetPropertyData( handle->id[mode], &property, 0, NULL, size, usage );
+}
+
 RtAudioErrorType RtApiCore :: startStream( void )
 {
   StreamLock lock( guard_ );
@@ -3446,7 +3467,9 @@ RtAudioErrorType RtApiCore :: startStream( void )
   }
 
   OSStatus result = noErr;
+  const bool oneDevice = stream_.mode == DUPLEX && stream_.deviceId[0] == stream_.deviceId[1];
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
+    if ( !oneDevice ) leaveOutOther( OUTPUT );
     result = AudioDeviceStart( handle->id[0], handle->procId[0] );
     if ( result != noErr ) {
       errorStream_ << "RtApiCore::startStream: system error (" << getErrorCode( result ) << ") starting callback procedure on the device.";
@@ -3455,14 +3478,14 @@ RtAudioErrorType RtApiCore :: startStream( void )
     }
   }
 
-  if ( stream_.mode == INPUT ||
-       ( stream_.mode == DUPLEX && stream_.deviceId[0] != stream_.deviceId[1] ) ) {
+  if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && !oneDevice ) ) {
 
     // Clear user input buffer
     unsigned long bufferBytes;
     bufferBytes = stream_.nUserChannels[1] * stream_.bufferSize * formatBytes( stream_.userFormat );
     memset( stream_.userBuffer[1], 0, bufferBytes * sizeof(char) );
 
+    leaveOutOther( INPUT );
     result = AudioDeviceStart( handle->id[1], handle->procId[1] );
     if ( result != noErr ) {
       if ( stream_.mode == DUPLEX ) AudioDeviceStop( handle->id[0], handle->procId[0] );
