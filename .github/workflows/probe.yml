@@ -1,0 +1,17 @@
+name: probe
+on: push
+jobs:
+  win:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { a: [wasapi, ds], n: [1, 2] } }
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ilammy/msvc-dev-cmd@v1
+    - shell: pwsh
+      run: |
+        . base/cable.ps1
+        $L = 'ole32.lib winmm.lib mfplat.lib mfuuid.lib ksuser.lib wmcodecdspuuid.lib user32.lib advapi32.lib dsound.lib'.Split(' ')
+        $D = if ('${{matrix.a}}' -eq 'ds') { '/D__WINDOWS_DS__' } else { '/D__WINDOWS_WASAPI__' }
+        cl /nologo /EHsc /std:c++14 /O2 /I. /Iinclude $D base/after2.cpp RtAudio.cpp @L | Select-String ' error '
+        ./after2.exe ${{matrix.a}}; "exit $LASTEXITCODE"; exit 0
