@@ -341,6 +341,8 @@ int main( int argc, char *argv[] )
 
     for ( size_t i=0; i<=sizes.size(); i++ ) {
       const unsigned int size = i ? (unsigned int) atoi( sizes[i-1].c_str() ) : before.empty() ? test.frames : (unsigned int) atoi( before.c_str() );
+      // The first short cycles can come before setSize() returns, and one of them can be lost.
+      if ( size < test.server ) test.server = size;
       if ( i && !setSize( jack, sizes[i-1] ) ) { check( false, "the server gets another size" ); break; }
       test.server = size;
       largest = std::max( i ? largest : test.frames, size );
