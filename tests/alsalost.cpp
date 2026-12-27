@@ -27,8 +27,11 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -38,6 +41,33 @@ static std::atomic<bool> slowOpen( false );
 static std::atomic<bool> badDevice( false );
 static std::atomic<bool> noThreads( false );
 static std::atomic<int> opened( 0 );
+
+// The device gives errors of all kinds, at once.
+static std::atomic<bool> faulty( false );
+static std::atomic<int> faults( 0 );
+static std::atomic<bool> overruns( false ); // and underruns, which RtAudio tries to mend
+static std::atomic<bool> xrun( false );
+static std::atomic<int> xruns( 0 );
+static snd_pcm_sframes_t fault()
+{
+  static const int kinds[] = { -EIO, -EPIPE, -EAGAIN, -4000, -EBADFD, -EINVAL, -ESTRPIPE, -EPIPE, 128 }; // the last one: only a part of 256 frames
+  const int kind = faults++ % 9;
+  xrun = kind == 1; // the other -EPIPE comes with another state, which has a long name
+  if ( overruns && xrun ) xruns++;
+  return kinds[kind];
+}
+
+// Counts what the audio thread allocates.
+static thread_local bool counted = false;
+static std::atomic<int> allocations( 0 );
+void *operator new( std::size_t size )
+{
+  if ( counted ) allocations++;
+  if ( void *memory = malloc( size ? size : 1 ) ) return memory;
+  throw std::bad_alloc();
+}
+__attribute__(( noinline )) void operator delete( void *memory ) noexcept { free( memory ); }
+__attribute__(( noinline )) void operator delete( void *memory, std::size_t ) noexcept { free( memory ); }
 
 template <typename Function> static Function next( const char *name )
 {
@@ -155,6 +185,7 @@ snd_pcm_state_t snd_pcm_state( snd_pcm_t *pcm )
     const Card::Side &side = c->side[snd_pcm_stream( pcm )];
     return side.failed ? SND_PCM_STATE_XRUN : side.running ? SND_PCM_STATE_RUNNING : SND_PCM_STATE_PREPARED;
   }
+  if ( faulty ) return overruns && xrun ? SND_PCM_STATE_XRUN : SND_PCM_STATE_SUSPENDED;
   static auto original = next<snd_pcm_state_t ( * )( snd_pcm_t * )>( "snd_pcm_state" );
   return original( pcm );
 }
@@ -226,8 +257,26 @@ int snd_pcm_close( snd_pcm_t *pcm )
   return original( pcm );
 }
 
+static const std::string longText( 2000, 'x' );
+
+const char *snd_pcm_state_name( const snd_pcm_state_t state )
+{
+  if ( faulty ) return longText.c_str();
+  static auto original = next<const char *( * )( snd_pcm_state_t )>( "snd_pcm_state_name" );
+  return original( state );
+}
+
+// It can take a lock and allocate memory with malloc(), so it counts as well.
+const char *snd_strerror( int code )
+{
+  if ( counted ) allocations++;
+  static auto original = next<const char *( * )( int )>( "snd_strerror" );
+  return original( code );
+}
+
 static snd_pcm_sframes_t transfer( snd_pcm_uframes_t frames )
 {
+  if ( faulty ) return fault();
   std::this_thread::sleep_for( std::chrono::microseconds( 500 ) );
   if ( gone ) return -ENODEV;
   return (snd_pcm_sframes_t) frames;
@@ -423,6 +472,101 @@ static void testFailedStart()
   CHECK( waitFor( [&] { return events.callbacks > callbacks + 5; } ) );
 }
 
+// The audio thread has errors while the application calls functions that fail,
+// reads the message on two threads, and sets another error callback.
+static void testErrorTexts( int directions )
+{
+  std::cout << "messages of errors on several threads, " << ( directions == OUTPUT ? "output" : directions == INPUT ? "input" : "duplex" ) << std::endl;
+  const int before = faults;
+  allocations = 0;
+  std::atomic<int> reports( 0 ), wrong( 0 ), others( 0 ), functions( 0 ), mended( 0 ), parts( 0 );
+  xruns = 0;
+  std::set<const std::string *> entries[2];
+  int cut = 0;
+  {
+    struct Function {
+      std::atomic<int> &functions;
+      explicit Function( std::atomic<int> &count ) : functions( count ) { functions++; }
+      ~Function() { functions--; }
+    };
+    std::atomic<std::thread::id> audioThread;
+    audioThread = std::thread::id();
+    const auto report = [&]() -> RtAudioErrorCallback {
+      const std::shared_ptr<Function> function = std::make_shared<Function>( functions );
+      return [&, function]( RtAudioErrorType, const std::string &text ) {
+        const bool audio = audioThread.load() == std::this_thread::get_id();
+        ( audio ? reports : others )++;
+        if ( text.compare( 0, 5, "RtApi" ) || ( audio && text.compare( 0, 25, "RtApiAlsa::callbackEvent:" ) ) ) wrong++;
+        if ( function->functions < 1 ) wrong++;
+        if ( audio && ( text == "RtApiAlsa::callbackEvent: audio write error, underrun." || text == "RtApiAlsa::callbackEvent: audio read error, overrun." ) ) mended++;
+        if ( audio && text.find( "only a part of the buffer was" ) != std::string::npos ) parts++;
+        if ( audio && text.size() == 500 ) cut++;
+        else if ( text.size() > 500 ) wrong++;
+      };
+    };
+    RtAudio audio( RtAudio::LINUX_ALSA, report() );
+    struct Thread {
+      std::atomic<std::thread::id> &id;
+      static int callback( void *, void *, unsigned int, double, RtAudioStreamStatus, void *data )
+      {
+        static_cast<Thread *>( data )->id = std::this_thread::get_id();
+        counted = true;
+        return 0;
+      }
+    } thread = { audioThread };
+    RtAudio::StreamParameters output, input;
+    output.deviceId = audio.getDefaultOutputDevice();
+    input.deviceId = audio.getDefaultInputDevice();
+    output.nChannels = input.nChannels = 2;
+    unsigned int frames = 256;
+    CHECK( audio.openStream( directions & OUTPUT ? &output : NULL, directions & INPUT ? &input : NULL, RTAUDIO_FLOAT32, 48000, &frames, Thread::callback, &thread ) == RTAUDIO_NO_ERROR );
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return audioThread.load() != std::thread::id(); } ) );
+    allocations = 0;
+    overruns = directions != ( OUTPUT | INPUT ); // the way back of a duplex stream has errors of its own
+    faulty = true;
+    std::atomic<bool> stop( false );
+    std::thread readers[2];
+    for ( int i=0; i<2; i++ ) readers[i] = std::thread( [&, i] {
+      while ( !stop ) {
+        const std::string &text = audio.getErrorText();
+        if ( !text.empty() && text.compare( 0, 5, "RtApi" ) ) wrong++;
+        entries[i].insert( &text );
+      }
+    } );
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds( 60 );
+    for ( int i=0; faults - before < 40000 && std::chrono::steady_clock::now() < end; i++ ) {
+      const int told = others;
+      if ( i % 3 == 0 ) audio.startStream();         // it runs already
+      if ( i % 3 == 1 ) audio.getDeviceInfo( 1000 + i );
+      if ( i % 3 == 2 ) audio.openStream( &output, NULL, RTAUDIO_FLOAT32, 48000 + i, &frames, Thread::callback, &thread );
+      CHECK( others == told + 1 );
+      if ( i % 10 == 0 ) audio.setErrorCallback( report() );
+      std::this_thread::yield();
+    }
+    CHECK( faults - before >= 40000 );
+    faulty = false;
+    stop = true;
+    for ( std::thread &reader : readers ) reader.join();
+    audio.stopStream();
+    CHECK( audio.waitForCallbackEnd( 5000 ) );
+    audio.setErrorCallback( report() );
+    CHECK( functions <= 2 ); // the last one, and this one
+    entries[0].insert( entries[1].begin(), entries[1].end() );
+  }
+  std::cout << "  " << faults - before << " errors on the audio thread, " << reports << " reported there and " << others << " on others, " << wrong << " wrong messages, "
+            << cut << " cut, " << mended << " of " << xruns << " underruns and overruns, " << parts << " short, " << entries[0].size() << " messages kept, " << allocations << " allocations of the audio thread" << std::endl;
+  CHECK( reports == faults - before );
+  CHECK( wrong == 0 );
+  CHECK( cut > 0 );
+  CHECK( parts > 0 );
+  // The last fault can come just when they end, and then has another state.
+  CHECK( std::abs( mended - xruns ) <= 1 && ( mended > 0 || directions == ( OUTPUT | INPUT ) ) );
+  CHECK( entries[0].size() < 25 );
+  CHECK( allocations == 0 );
+  CHECK( functions == 0 );
+}
+
 static std::atomic<int> cLost( 0 ), cErrors( 0 );
 static void cError( rtaudio_error_t type, const char *text )
 {
@@ -432,6 +576,41 @@ static void cError( rtaudio_error_t type, const char *text )
 }
 
 static int cCallback( void *, void *, unsigned int, double, rtaudio_stream_status_t, void * ) { return 0; }
+
+static int countedCallback( void *, void *, unsigned int, double, rtaudio_stream_status_t, void * )
+{
+  counted = true;
+  return 0;
+}
+
+// The audio thread allocates nothing for the error callback of the C functions.
+static void testCFaults()
+{
+  std::cout << "errors on the audio thread with the C functions" << std::endl;
+  rtaudio_t audio = rtaudio_create( RTAUDIO_API_LINUX_ALSA );
+  rtaudio_stream_parameters_t output = { rtaudio_get_default_output_device( audio ), 2, 0 };
+  unsigned int frames = 256;
+  CHECK( rtaudio_open_stream( audio, &output, NULL, RTAUDIO_FORMAT_FLOAT32, 48000, &frames, countedCallback, NULL, NULL, cError ) == RTAUDIO_ERROR_NONE );
+  CHECK( rtaudio_start_stream( audio ) == RTAUDIO_ERROR_NONE );
+  sleepMs( 50 );
+  const int before = faults, told = cErrors;
+  allocations = 0;
+  overruns = faulty = true;
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds( 60 );
+  while ( faults - before < 1000 && std::chrono::steady_clock::now() < end ) {
+    const char *text = rtaudio_error( audio );
+    CHECK( text == NULL || strncmp( text, "RtApi", 5 ) == 0 );
+  }
+  CHECK( faults - before >= 1000 );
+  faulty = false;
+  sleepMs( 20 ); // the function would return an error that the audio thread still reports
+  CHECK( rtaudio_stop_stream( audio ) == RTAUDIO_ERROR_NONE );
+  std::cout << "  " << faults - before << " errors, " << cErrors - told << " reported, " << allocations << " allocations of the audio thread" << std::endl;
+  CHECK( cErrors - told == faults - before );
+  CHECK( allocations == 0 );
+  rtaudio_destroy( audio );
+  cErrors = 0;
+}
 
 static void testCErrors()
 {
@@ -998,6 +1177,8 @@ int main()
     gone = false;
   }
 
+  for ( int directions = OUTPUT; directions <= ( OUTPUT | INPUT ); directions++ ) testErrorTexts( directions );
+  testCFaults();
   testErrors( true, 1 );
   testErrors( false, 1 );
   testErrors( false, 512 );
