@@ -221,6 +221,9 @@ template<typename Find> int test( RtAudio::Api api, Find find, int stops = 200 )
       check( Stream::until( [&] { return second.asked >= 0; } ), "the second stream goes on" );
       check( second.asked == 0, "false at once in the callback of another stream" );
       second.audio.stopStream();
+      check( second.audio.waitForCallbackEnd( 5000 ), "true after a stop" );
+      check( second.start() && second.calls( 3 ), "another stream starts while the first one is stopped" );
+      second.audio.stopStream();
     }
   }
   return faults;

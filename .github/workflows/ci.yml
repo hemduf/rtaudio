@@ -104,7 +104,7 @@ jobs:
       run: timeout 120 dbus-run-session -- tests/pipedevices.sh bld-cmake/tests/pipedevices
     - name: Lost device and stops (PipeWire)
       if: matrix.api == 'pipe'
-      run: timeout 300 dbus-run-session -- tests/pipelost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
+      run: timeout 600 dbus-run-session -- tests/pipelost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
     - name: Meson
       run: meson bld-meson --prefix=$PWD/bld-meson/inst -Ddocs=true -Dalsa=disabled -Djack=disabled -Dpulse=disabled -Doss=false -Dpipe=disabled -D${{matrix.mesonapi}} && cd bld-meson && ninja -j1 -v install && find inst
     - name: Time stamps

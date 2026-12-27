@@ -796,7 +796,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   /*!
     An RTAUDIO_SYSTEM_ERROR is returned if an error occurs during
     processing. An RTAUDIO_WARNING is returned if a stream is not open
-    or is already running.
+    or is already running. An RTAUDIO_DEVICE_DISCONNECT is returned if
+    the device of the stream is gone, but not every API knows that here.
   */
   RtAudioErrorType startStream( void );
 
