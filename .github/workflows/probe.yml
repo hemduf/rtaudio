@@ -1,0 +1,20 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy: { fail-fast: false, matrix: { api: [pulse], v: [none, limits], load: [8, 24], n: [1, 2] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpulse-dev pulseaudio pulseaudio-utils libjack-jackd2-dev jackd2 >/dev/null
+        set +e; mkdir -p b
+        if [ ${{matrix.api}} = pulse ]; then D=-D__LINUX_PULSE__; L="-lpulse-simple -lpulse"; else D=-D__UNIX_JACK__; L=-ljack; fi
+        for t in streamtimes streamchain formats; do g++ -std=c++11 -O2 -I. $D tests/$t.cpp RtAudio.cpp -o b/$t $L -lpthread -ldl || exit 1; done
+        R=; [ ${{matrix.v}} = chrt ] && R="chrt -r 10"
+        for t in streamtimes streamchain formats; do printf '#!/bin/bash\nexec %s %s "$@"\n' "$R" $PWD/b/$t > b/w$t; chmod +x b/w$t; done
+        for i in $(seq ${{matrix.load}}); do (while :; do :; done) & done
+        [ ${{matrix.v}} = none ] || sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40
+        (sleep 20; ps -eLo cls,rtprio,ni,comm | grep -iE 'pulse|jack|stream|null|thread' | sort | uniq -c | sed 's/^/CLS/') &
+        for i in $(seq 8); do timeout 280 tests/streamtimes.sh ${{matrix.api}} $PWD/b/wstreamtimes $PWD/b/wstreamchain $PWD/b/wformats > o$i.txt 2>&1; echo "RESULT run $i exit $? $(grep -c FAILED o$i.txt)"; grep -B1 'FAILED,\|FAILED:' o$i.txt | cut -c1-260; done; exit 0
