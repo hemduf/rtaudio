@@ -118,9 +118,18 @@ jobs:
     - name: CMake
       run: mkdir bld-cmake && cd bld-cmake && cmake .. -DCMAKE_INSTALL_PREFIX=$PWD/inst -DRTAUDIO_BUILD_TESTING=ON "-DCMAKE_CXX_FLAGS=-Wvla -Werror=vla" && make VERBOSE=1 && make install && find inst
     - name: Tests without a device
-      run: cd bld-cmake && ctest --output-on-failure -R 'apinames|coreblocks'
+      run: cd bld-cmake && ctest --output-on-failure -R 'apinames|coreblocks|coregaps'
     - name: Meson
       run: meson bld-meson --prefix=$PWD/bld-meson/inst && cd bld-meson && ninja -j1 -v install && find inst
+
+  Windows:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: CMake
+      run: cmake -B bld-cmake -DRTAUDIO_BUILD_TESTING=ON && cmake --build bld-cmake --config Release
+    - name: Tests without a device
+      run: cd bld-cmake && ctest -C Release --output-on-failure -R 'apinames|wasapiclock'
 
   MinGW:
     runs-on: ubuntu-latest

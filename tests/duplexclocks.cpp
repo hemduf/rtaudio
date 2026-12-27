@@ -16,14 +16,17 @@
     ppm = how much faster the clock of the input is
     source = a command that gives the input the sound
       from its standard input: 48000 Hz, two channels,
-      integers of 32 bits. With another API than ALSA,
-      it gets the sound at the speed of the input.
+      integers of 32 bits. With PulseAudio, it gets the
+      sound at the speed of the input.
     sink = a command that writes what the output plays
       to its standard output
     seconds = the length of the stream (default = 40)
     frames = the size of the buffer (default = 256)
     stall ms = one callback in each 5 seconds takes so
       long (default = 0)
+
+  With COREPIPE_GAPS, see corepipe.cpp: a gap that
+  this tool has made needs no status.
 */
 /******************************************/
 
@@ -36,6 +39,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -88,7 +92,7 @@ static void play( FILE *pipe, double rate ) // or zero, if the other end has a c
   }
 }
 
-static void hear( FILE *pipe, std::vector<Gap> *gaps, long *heard )
+static void hear( FILE *pipe, std::vector<Gap> *gaps, long *heard, long *first )
 {
   long before = 0; // the last number
   bool silent = false;
@@ -98,6 +102,7 @@ static void hear( FILE *pipe, std::vector<Gap> *gaps, long *heard )
     for ( size_t i = 0; i < samples.size(); i += 2 ) {
       const long number = samples[i];
       if ( before == 0 && number == 0 ) continue; // the sound has not begun
+      if ( before == 0 ) *first = number;
       if ( before && number != before + 1 ) {
         // What follows within a quarter of a second is the same gap.
         if ( !silent && ( gaps->empty() || time - gaps->back().last > 0.25 ) ) gaps->push_back( Gap{ time, time, before, before, 0, 0, 0 } );
@@ -130,7 +135,7 @@ int main( int argc, char *argv[] )
     return 2;
   }
   const RtAudio::Api api = RtAudio::getCompiledApiByName( argv[1] );
-  const bool alsa = api == RtAudio::LINUX_ALSA;
+  const bool alsa = api == RtAudio::LINUX_ALSA, core = api == RtAudio::MACOSX_CORE;
   const double ppm = atof( argv[4] );
   const int seconds = argc > 7 ? atoi( argv[7] ) : 40;
   const unsigned int wanted = argc > 8 ? atoi( argv[8] ) : 256;
@@ -141,12 +146,12 @@ int main( int argc, char *argv[] )
   FILE *source = popen( argv[5], "w" ), *sink = popen( argv[6], "r" );
   if ( !source || !sink ) return 2;
   std::vector<Gap> gaps;
-  long heard = 0;
+  long heard = 0, first = 0;
   int warnings = 0;
   long latency = 0;
   bool open = false;
   begin = Clock::now();
-  std::thread player( play, source, alsa ? 0 : RATE * ( 1 + ppm * 1e-6 ) ), hearer( hear, sink, &gaps, &heard );
+  std::thread player( play, source, alsa || core ? 0 : RATE * ( 1 + ppm * 1e-6 ) ), hearer( hear, sink, &gaps, &heard, &first );
   {
     RtAudio audio( api, [&]( RtAudioErrorType, const std::string &text ) { warnings++; std::cout << "  " << text << std::endl; } );
     RtAudio::StreamParameters ends[2];
@@ -173,8 +178,14 @@ int main( int argc, char *argv[] )
   pclose( sink );
   if ( !open ) { std::cout << "the stream cannot be opened" << std::endl; return 2; }
 
+  std::vector<double> others; // the gaps of the tools
+  if ( const char *name = getenv( "COREPIPE_GAPS" ) ) {
+    std::ifstream file( name );
+    for ( double time; file >> time; ) others.push_back( time - std::chrono::duration<double>( begin.time_since_epoch() ).count() );
+  }
+
   long breaks = 0, silence = 0;
-  int untold = 0, alone = 0;
+  int untold = 0, alone = 0, foreign = 0;
   double longest = 0;
   for ( const Gap &gap : gaps ) {
     // Silence is an output that came too late, and if some of the sound is
@@ -189,32 +200,37 @@ int main( int argc, char *argv[] )
       reports++;
       status |= report.status;
     }
-    if ( reports == 0 || ( status & wanted ) != wanted ) untold++;
+    // The sound is heard some time after the tool that plays it.
+    const bool other = std::any_of( others.begin(), others.end(), [&]( double time ) { return time > gap.first - 0.5 && time < gap.last + 0.1; } );
+    const bool told = reports > 0 && ( status & wanted ) == wanted;
+    if ( !told ) ( other ? foreign : untold )++;
     longest = std::max( longest, gap.last - gap.first );
     breaks += gap.breaks;
     silence += gap.silence;
-    if ( gaps.size() <= 12 || &gap - &gaps[0] < 6 )
-      std::cout << "  " << gap.first << " to " << gap.last << " s: " << gap.breaks << " breaks, " << gap.silence << " frames of silence, " << gap.lost << " lost, " << reports << " reports" << std::endl;
+    if ( !told || gaps.size() <= 12 || &gap - &gaps[0] < 6 )
+      std::cout << "  " << gap.first << " to " << gap.last << " s: " << gap.breaks << " breaks, " << gap.silence << " frames of silence, " << gap.lost << " lost, " << reports << " reports" << ( told ? "" : other ? ", from the tool" : ", NOT TOLD" ) << std::endl;
   }
   for ( const Report &report : test.reports ) {
     bool found = false;
     for ( const Gap &gap : gaps ) found = found || belongs( report, gap );
     // At the start and at the end the sound is perhaps not heard.
-    if ( found || report.time < 2 || report.time > seconds - 3 ) continue;
+    if ( found || report.time < 2 || report.number < first + NEAR || report.time > seconds - 3 ) continue;
     if ( ++alone <= 6 ) std::cout << "  " << report.time << " s: report " << report.status << " without a gap" << std::endl;
   }
 
   std::cout << ppm << " ppm, " << seconds << " s, " << wanted << " frames, " << argv[2] << ", " << argv[3] << ": " << gaps.size() << " gaps, " << breaks << " breaks, "
             << silence << " frames of silence, up to " << longest << " s; " << untold << " gaps without a report, " << test.reports.size() << " reports, " << alone << " without a gap; "
             << test.number << " frames of input, " << heard << " heard, latency up to " << latency << ", " << warnings << " warnings";
+  if ( !others.empty() ) std::cout << "; " << others.size() << " gaps from the tools, " << foreign << " of them without a report";
   bool good = heard > ( seconds - 4 ) * 0.9 * RATE && untold == 0 && alone == 0 && longest < 0.5;
-  if ( alsa ) {
-    // The time in which the clocks use up one buffer, or the room of five. The
-    // timer of snd-aloop has 4 ms, and takes half of that from it on average.
-    const double each = ppm == 0 ? 1e9 : ( wanted * ( ppm < 0 ? 1 : 5 ) - 0.002 * RATE ) / ( std::abs( ppm ) * 1e-6 * RATE );
+  if ( alsa || core ) {
+    // The time in which the clocks use up one buffer, or with ALSA the room of
+    // five. The timer of snd-aloop has 4 ms, and takes half of that from it on
+    // average.
+    const double each = ppm == 0 ? 1e9 : ( core ? wanted : wanted * ( ppm < 0 ? 1 : 5 ) - 0.002 * RATE ) / ( std::abs( ppm ) * 1e-6 * RATE );
     if ( ppm != 0 ) std::cout << "; by the clocks a gap each " << each << " s";
     if ( gaps.size() > 1 ) std::cout << ", measured " << ( gaps.back().first - gaps.front().first ) / ( gaps.size() - 1 ) << " s";
-    good = good && gaps.size() <= seconds / each * 1.2 + 1 + ( test.stall ? seconds / 5 : 0 );
+    good = good && gaps.size() <= others.size() + seconds / each * 1.2 + 1 + ( test.stall ? seconds / 5 : 0 );
   }
   std::cout << std::endl << ( good ? "passed" : "FAILED" ) << std::endl;
   return good ? 0 : 1;

@@ -40,4 +40,9 @@ if core_dep.found()
 	# Has the source of the library in it, for a class that is not in the interface.
 	coreblocks = executable('coreblocks', 'coreblocks.cpp', cpp_args: '-D__MACOSX_CORE__', dependencies: [core_dep, dependency('threads')])
 	test('CoreAudio blocks', coreblocks)
+	# The same, and its functions take the place of those of the system.
+	coregaps = executable('coregaps', 'coregaps.cpp', cpp_args: '-D__MACOSX_CORE__', dependencies: [core_dep, dependency('threads')])
+	test('CoreAudio gaps', coregaps, timeout: 240)
+	# Only a tool for duplexclocks.sh.
+	executable('corepipe', 'corepipe.cpp', dependencies: core_dep)
 endif

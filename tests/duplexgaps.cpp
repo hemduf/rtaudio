@@ -8,7 +8,9 @@
   is a part of it. The times are those of
   RtAudio::getStreamTimestamps(): with WASAPI, the
   output has none after a gap. Only silence is
-  played, except for the last part.
+  played, except for the last part. With WASAPI and
+  the loop, each gap must have a status, and each
+  status a gap.
 
   usage: duplexgaps <api> [seconds] [streams] [frames] [stall ms] [loop|heard|-] [load %] [device ms]
     api = the name of an API, as from audioprobe
@@ -79,6 +81,8 @@ struct Test {
   double lateTime;            // when a callback last came after such a time, in seconds after the start, or less than 0
   unsigned long long next;    // when the input of the next callback begins, or 0
   Clock::time_point begin, stalled, last, lastTime;
+  std::vector<double> silentAt, lostAt;       // seconds after the start: silence is heard, and input is missing
+  std::vector<double> underflowAt, overflowAt; // the same for the status
   Test( RtAudio::Api api ) : audio( api ), rate( 48000 ), stall( 0 ), load( 0 ), loop( false ), stamps( true ) { clear(); }
   // Not while the callback runs.
   void clear( void )
@@ -88,6 +92,10 @@ struct Test {
     more = 1e9;
     spread = absent = 0;
     gaps.clear();
+    for ( std::vector<double> *list : { &silentAt, &lostAt, &underflowAt, &overflowAt } ) {
+      list->clear();
+      list->reserve( 10000 );
+    }
     std::fill( without, without + 3, 0 );
     expected = late = lost = 0;
     callbacks = times = heard = wrong = 0;
@@ -103,7 +111,18 @@ struct Test {
 
 static double seconds( Clock::time_point from, Clock::time_point to ) { return std::chrono::duration<double>( to - from ).count(); }
 
-static int callback( void *output, void *input, unsigned int frames, double, RtAudioStreamStatus, void *data )
+static void add( std::vector<double> &list, double time ) { if ( list.size() < list.capacity() ) list.push_back( time ); }
+
+// How many of these times have none in the other list that is at most so much
+// before it or after it.
+static int without( const std::vector<double> &times, const std::vector<double> &others, double before, double after )
+{
+  int n = 0;
+  for ( double time : times ) n += std::none_of( others.begin(), others.end(), [&]( double other ) { return other > time - before && other < time + after; } );
+  return n;
+}
+
+static int callback( void *output, void *input, unsigned int frames, double, RtAudioStreamStatus status, void *data )
 {
   Test *test = static_cast<Test *>( data );
   const float *in = static_cast<const float *>( input );
@@ -112,6 +131,9 @@ static int callback( void *output, void *input, unsigned int frames, double, RtA
   RtAudio::StreamTimestamps stamps;
   if ( test->stamps ) stamps = test->audio.getStreamTimestamps();
   if ( test->callbacks == 0 ) test->begin = test->lastTime = test->last = now;
+  const double time = seconds( test->begin, now );
+  if ( status & RTAUDIO_OUTPUT_UNDERFLOW ) add( test->underflowAt, time );
+  if ( status & RTAUDIO_INPUT_OVERFLOW ) add( test->overflowAt, time );
   test->without[2] = test->without[1];
   test->without[1] = test->without[0];
   test->without[0] = seconds( test->last, now );
@@ -129,6 +151,7 @@ static int callback( void *output, void *input, unsigned int frames, double, RtA
       // Before that, the end of the last stream can still be heard.
       if ( (double) test->callbacks * frames <= 0.5 * test->rate ) continue;
       test->longest = std::max( test->longest, ++test->silent );
+      if ( test->silent == 8 ) add( test->silentAt, time );
       if ( test->silent == (int) test->rate / 1000 ) {
         test->silences++;
         // The gap is heard some time after it was made.
@@ -166,6 +189,7 @@ static int callback( void *output, void *input, unsigned int frames, double, RtA
   if ( stamps.hasInputTime ) {
     if ( test->next && (long long) ( stamps.inputTime - test->next ) > 3000000 ) {
       test->lost++;
+      add( test->lostAt, time );
       test->least = 1e9;
       test->most = -1e9;
     }
@@ -279,6 +303,26 @@ int main( int argc, char *argv[] )
       check( given / test.rate > 0.8 * length - 0.5, "enough callbacks" );
       if ( test.loop ) check( test.silences <= test.excused + test.late + (int) test.gaps.size(), "the sound has no other gaps" );
       if ( test.loop ) check( test.longest < ( 0.15 + 1e-3 * test.stall ) * test.rate, "a gap is short" );
+    }
+    if ( test.load < 90 && test.loop && api == RtAudio::WINDOWS_WASAPI ) {
+      // The silence is heard some time after it was made, and not at all if
+      // the input was lost at that moment. Before half a second, the silence
+      // before the sound is heard. The last one is perhaps not heard any more.
+      std::vector<double> seen = test.silentAt, told;
+      seen.insert( seen.end(), test.lostAt.begin(), test.lostAt.end() );
+      for ( double time : test.underflowAt ) if ( time > 0.5 && time < test.callbacks * (double) frames / test.rate - 0.5 ) told.push_back( time );
+      const int alone = without( told, seen, 0.5, 0.5 ), untold = without( test.silentAt, test.underflowAt, 0.5, 0.1 );
+      std::cout << "  " << test.silentAt.size() << " times silence, " << untold << " without a status; " << test.underflowAt.size() << " underflows told, " << alone << " without silence";
+      check( untold == 0, "a status for each gap of the output" );
+      check( alone == 0, "no status without a gap of the output" );
+      if ( test.stamps ) {
+        const double range = 2.5 * frames / test.rate + 1e-3 * test.stall;
+        const int lone = without( test.overflowAt, test.lostAt, range, range ), quiet = without( test.lostAt, test.overflowAt, range, range );
+        std::cout << "; input lost " << test.lostAt.size() << " times, " << quiet << " without a status; " << test.overflowAt.size() << " overflows told, " << lone << " without a loss";
+        check( quiet == 0, "a status for each loss of input" );
+        check( lone == 0 && test.overflowAt.size() <= test.lostAt.size(), "no status without a loss of input" );
+      }
+      std::cout << std::endl;
     }
     if ( test.load < 90 && test.stamps ) {
       check( maybe ? test.times > 0 : test.times * 2 > test.callbacks, "enough times" );
