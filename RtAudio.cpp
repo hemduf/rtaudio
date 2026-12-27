@@ -162,6 +162,7 @@ struct RtApi::StreamGuard {
 
   std::atomic<unsigned long> run;         // number of the last start, raised before the state is STREAM_RUNNING
   std::atomic<unsigned long> calling[2];  // number of the run whose callback is called now, or 0. See RunScope.
+                                          // With ASIO, [1] is the run that a thread stops after its callback.
 
   StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false ), timesState( NONE ), run( 0 )
   {
@@ -400,9 +401,11 @@ public:
   // which is not a member of RtAudio.  External use of this function
   // will most likely produce highly undesirable results!
   bool callbackEvent( long bufferIndex );
+  void stopAfterCallback( void );
 
   private:
 
+  void stopFromDriver( unsigned long run );
   bool coInitialized_;
   void probeDevices( void ) override;
   bool probeDeviceInfo( RtAudio::DeviceInfo &info );
@@ -4840,11 +4843,12 @@ static ASIOCallbacks asioCallbacks;
 static ASIODriverInfo driverInfo;
 static CallbackInfo *asioCallbackInfo;
 static bool asioXRun;
+static thread_local bool asioStopThread = false; // this one stops the driver after a callback
 static bool streamOpen = false; // Tracks whether any instance of RtAudio has a stream open
 
 struct AsioHandle {
-  int drainCounter;       // Tracks callback counts when draining
-  bool internalDrain;     // Indicates if stop is initiated from callback or not.
+  std::atomic<int> drainCounter;   // Tracks callback counts when draining. Who raises it from 0 does the stop.
+  std::atomic<bool> internalDrain; // Indicates if stop is initiated from callback or not.
   ASIOBufferInfo *bufferInfos;
   HANDLE condition;
 
@@ -5452,10 +5456,13 @@ void RtApiAsio :: closeStream()
     return;
   }
 
-  if ( stream_.state == STREAM_RUNNING ) {
-    stream_.state = STREAM_STOPPED;
-    ASIOStop();
-  }
+  StreamState running = STREAM_RUNNING;
+  if ( stream_.state.compare_exchange_strong( running, STREAM_STOPPED ) ) ASIOStop();
+
+  // The thread that stops the driver after a callback still uses the driver and
+  // this object. An error callback of that thread cannot wait for it.
+  while ( guard_->calling[1] > 0 && !asioStopThread ) Sleep( 1 );
+  if ( stream_.state == STREAM_STOPPING ) ASIOStop(); // there was no such thread
 
   stream_.state = STREAM_CLOSED;
   CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
@@ -5523,9 +5530,9 @@ RtAudioErrorType RtApiAsio :: startStream()
   handle->drainCounter = 0;
   handle->internalDrain = false;
   ResetEvent( handle->condition );
+  asioXRun = false;
   guard_->run++;
   stream_.state = STREAM_RUNNING;
-  asioXRun = false;
 
  unlock:
   if ( result == ASE_OK ) return RTAUDIO_NO_ERROR;
@@ -5544,8 +5551,8 @@ RtAudioErrorType RtApiAsio :: stopStream()
 
   AsioHandle *handle = (AsioHandle *) stream_.apiHandle;
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
-    if ( handle->drainCounter == 0 ) {
-      handle->drainCounter = 2;
+    int expected = 0;
+    if ( handle->drainCounter.compare_exchange_strong( expected, 2 ) ) {
       // The drain is signaled from the driver's buffer switch callback, so a
       // driver that never calls back (one that did not start, or lost its
       // device) would block here for good. Wait a few buffers' worth, then
@@ -5592,7 +5599,7 @@ RtAudioErrorType RtApiAsio :: abortStream()
   return RTAUDIO_NO_ERROR;
 }
 
-// This function will be called by a spawned thread when: 1. The user
+// These functions will be called by a spawned thread when: 1. The user
 // callback function signals that the stream should be stopped or
 // aborted; or 2. When a signal is received indicating that the device
 // sample rate has changed or it has been disconnected.  It is
@@ -5604,13 +5611,49 @@ static unsigned __stdcall asioStopStream( void *ptr )
   CallbackInfo *info = (CallbackInfo *) ptr;
   RtApiAsio *object = (RtApiAsio *) info->object;
 
-  if ( info->deviceDisconnected == false )
-    object->stopStream(); // drain the stream
-  else
-    object->closeStream(); // disconnect or sample rate change ... close the stream
+  object->stopAfterCallback(); // drain the stream
 
   _endthreadex( 0 );
   return 0;
+}
+
+static unsigned __stdcall asioCloseStream( void *ptr )
+{
+  CallbackInfo *info = (CallbackInfo *) ptr;
+  RtApiAsio *object = (RtApiAsio *) info->object;
+
+  object->closeStream(); // disconnect or sample rate change ... close the stream
+
+  _endthreadex( 0 );
+  return 0;
+}
+
+// For the audio callback. The thread that stops the driver is a part of this
+// run, also after the callback: waitForCallbackEnd() waits for it, so that it
+// never stops the next run, and so does closeStream().
+void RtApiAsio :: stopFromDriver( unsigned long run )
+{
+  guard_->calling[1] = run; // before the state, because closeStream() looks at that first
+
+  // The application can have stopped the stream already, and its state stays.
+  StreamState running = STREAM_RUNNING;
+  if ( !stream_.state.compare_exchange_strong( running, STREAM_STOPPING ) ) {
+    guard_->calling[1] = 0;
+    return;
+  }
+
+  unsigned threadId;
+  stream_.callbackInfo.thread = _beginthreadex( NULL, 0, &asioStopStream,
+                                                &stream_.callbackInfo, 0, &threadId );
+  if ( stream_.callbackInfo.thread == 0 ) guard_->calling[1] = 0; // stopStream() of the application still works
+}
+
+void RtApiAsio :: stopAfterCallback( void )
+{
+  const std::shared_ptr<StreamGuard> guard = guard_;
+  asioStopThread = inAudioCallback = true; // a wait in the error callback would wait for this thread
+  stopStream();
+  guard->calling[1] = 0; // the last use of this object
 }
 
 bool RtApiAsio :: callbackEvent( long bufferIndex )
@@ -5632,13 +5675,12 @@ bool RtApiAsio :: callbackEvent( long bufferIndex )
   // Check if we were draining the stream and signal if finished.
   if ( handle->drainCounter > 3 ) {
 
-    stream_.state = STREAM_STOPPING;
-    if ( handle->internalDrain == false )
+    if ( handle->internalDrain )
+      stopFromDriver( run );
+    else { // stopStream() waits for this
+      StreamState running = STREAM_RUNNING;
+      stream_.state.compare_exchange_strong( running, STREAM_STOPPING );
       SetEvent( handle->condition );
-    else { // spawn a thread to stop the stream
-      unsigned threadId;
-      stream_.callbackInfo.thread = _beginthreadex( NULL, 0, &asioStopStream,
-                                                    &stream_.callbackInfo, 0, &threadId );
     }
     return SUCCESS;
   }
@@ -5703,17 +5745,17 @@ bool RtApiAsio :: callbackEvent( long bufferIndex )
     }
     int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                      stream_.bufferSize, streamTime, status, info->userData );
+    // If a stop of the application already drains the stream, it goes on.
+    int expected = 0;
     if ( cbReturnValue == 2 ) {
-      stream_.state = STREAM_STOPPING;
-      handle->drainCounter = 2;
-      unsigned threadId;
-      stream_.callbackInfo.thread = _beginthreadex( NULL, 0, &asioStopStream,
-                                                    &stream_.callbackInfo, 0, &threadId );
-      return SUCCESS;
+      if ( handle->drainCounter.compare_exchange_strong( expected, 2 ) ) {
+        stopFromDriver( run );
+        return SUCCESS;
+      }
     }
     else if ( cbReturnValue == 1 ) {
-      handle->drainCounter = 1;
-      handle->internalDrain = true;
+      if ( handle->drainCounter.compare_exchange_strong( expected, 1 ) )
+        handle->internalDrain = true;
     }
   }
 
@@ -5784,7 +5826,7 @@ static void sampleRateChanged( ASIOSampleRate sRate )
   if ( object->getStreamSampleRate() != sRate ) {
     asioCallbackInfo->deviceDisconnected = true; // flag for either rate change or disconnect
     unsigned threadId;
-    asioCallbackInfo->thread = _beginthreadex( NULL, 0, &asioStopStream,
+    asioCallbackInfo->thread = _beginthreadex( NULL, 0, &asioCloseStream,
                                                asioCallbackInfo, 0, &threadId );
   }
 }
@@ -5817,7 +5859,7 @@ static long asioMessages( long selector, long value, void* /*message*/, double* 
     // stream closing.
     asioCallbackInfo->deviceDisconnected = true; // flag for either rate change or disconnect
     unsigned threadId;
-    asioCallbackInfo->thread = _beginthreadex( NULL, 0, &asioStopStream,
+    asioCallbackInfo->thread = _beginthreadex( NULL, 0, &asioCloseStream,
                                                asioCallbackInfo, 0, &threadId );
     //std::cerr << "\nRtApiAsio: driver reset requested!!!" << std::endl;
     ret = 1L;
@@ -8657,8 +8699,8 @@ static inline DWORD dsPointerBetween( DWORD pointer, DWORD laterPointer, DWORD e
 // A structure to hold various information related to the DirectSound
 // API implementation.
 struct DsHandle {
-  unsigned int drainCounter; // Tracks callback counts when draining
-  bool internalDrain;        // Indicates if stop is initiated from callback or not.
+  std::atomic<unsigned int> drainCounter; // Tracks callback counts when draining. Who raises it from 0 does the stop.
+  std::atomic<bool> internalDrain;        // Indicates if stop is initiated from callback or not.
   void *id[2];
   void *buffer[2];
   bool xrun[2];
@@ -9580,8 +9622,8 @@ RtAudioErrorType RtApiDs :: stopStream()
   DWORD dataLen;
   DsHandle *handle = (DsHandle *) stream_.apiHandle;
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
-    if ( handle->drainCounter == 0 ) {
-      handle->drainCounter = 2;
+    unsigned int expected = 0;
+    if ( handle->drainCounter.compare_exchange_strong( expected, 2 ) ) {
       WaitForSingleObject( handle->condition, INFINITE );  // block until signaled
     }
 
@@ -9710,10 +9752,12 @@ void RtApiDs :: callbackEvent()
   // Check if we were draining the stream and signal is finished.
   if ( handle->drainCounter > stream_.nBuffers + 2 ) {
 
-    stream_.state = STREAM_STOPPING;
+    // The application can have stopped the stream already, and its state stays.
+    StreamState running = STREAM_RUNNING;
+    const bool first = stream_.state.compare_exchange_strong( running, STREAM_STOPPING );
     if ( handle->internalDrain == false )
       SetEvent( handle->condition );
-    else
+    else if ( first )
       stopStream();
     return;
   }
@@ -9734,17 +9778,19 @@ void RtApiDs :: callbackEvent()
     }
     int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                   stream_.bufferSize, streamTime, status, info->userData );
+    // If a stop of the application already drains the stream, it goes on.
+    unsigned int expected = 0;
     if ( cbReturnValue == 2 ) {
-      // A stop can have come first, and its state stays.
-      StreamState running = STREAM_RUNNING;
-      if ( !stream_.state.compare_exchange_strong( running, STREAM_STOPPING ) ) return;
-      handle->drainCounter = 2;
-      abortStream();
-      return;
+      if ( handle->drainCounter.compare_exchange_strong( expected, 2 ) ) {
+        // The application can have stopped the stream already, and its state stays.
+        StreamState running = STREAM_RUNNING;
+        if ( stream_.state.compare_exchange_strong( running, STREAM_STOPPING ) ) stopStream();
+        return;
+      }
     }
     else if ( cbReturnValue == 1 ) {
-      handle->drainCounter = 1;
-      handle->internalDrain = true;
+      if ( handle->drainCounter.compare_exchange_strong( expected, 1 ) )
+        handle->internalDrain = true;
     }
   }
 
@@ -11343,14 +11389,15 @@ RtAudioErrorType RtApiAlsa :: startStream()
     }
   }
 
-  guard_->run++;
-  stream_.state = STREAM_RUNNING;
+  // The audio thread reads these without the lock as soon as it sees STREAM_RUNNING.
   apiInfo->inputRead = false;
   apiInfo->ahead = 1;
   apiInfo->reserve = 0;
   apiInfo->checks = 16;
   apiInfo->early = false;
   apiInfo->watch.begin( steadyNanoseconds() );
+  guard_->run++;
+  stream_.state = STREAM_RUNNING;
   apiInfo->runnable = true;
   pthread_cond_signal( &apiInfo->runnable_cv );
 
@@ -13192,10 +13239,10 @@ RtAudioErrorType RtApiPulse::startStream( void )
   #endif
   */
   
+  // The audio thread reads this without the lock as soon as it sees STREAM_RUNNING.
+  pah->inputRead = false;
   guard_->run++;
   stream_.state = STREAM_RUNNING;
-
-  pah->inputRead = false;
   pah->runnable = true;
   pthread_cond_signal( &pah->runnable_cv );
   MUTEX_UNLOCK( &stream_.mutex );
@@ -14106,7 +14153,9 @@ void RtApiOss :: callbackEvent()
   unsigned long run = guard_->run;
   if ( stream_.state == STREAM_STOPPED ) {
     MUTEX_LOCK( &stream_.mutex );
-    pthread_cond_wait( &handle->runnable, &stream_.mutex );
+    // The start or the close can have come before this thread sleeps.
+    while ( stream_.state == STREAM_STOPPED && stream_.callbackInfo.isRunning == true )
+      pthread_cond_wait( &handle->runnable, &stream_.mutex );
     if ( stream_.state != STREAM_RUNNING ) {
       MUTEX_UNLOCK( &stream_.mutex );
       return;

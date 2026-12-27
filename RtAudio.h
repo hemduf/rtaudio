@@ -858,17 +858,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     false a little before all of that is done.  So call this function then as
     well, before the next start.
 
-    Known faults with other APIs, hemduf/nativeui#2324:
-    - OSS: a start just after the stop can leave the stream without callbacks,
-      and closeStream() just after the stop can wait forever.
-    - DirectSound: when the callback returns 1 or 2 during a stop, stopStream()
-      can wait forever.  After a callback that returned 2, a start is refused
-      until stopStream() has been called.
-    - ASIO: when the callback returns 1 or 2 during or before a stop, the stop
-      can take more than a second, the next start can be refused, or the new run
-      can be stopped.
-
-    With ASIO the function was not run, because that needs a driver.  It knows
+    With ASIO the function was only run with a stand-in for a driver.  It knows
     the callback of the application, but not what the driver still does after
     the stop.
   */
