@@ -804,6 +804,13 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     An RTAUDIO_SYSTEM_ERROR is returned if an error occurs during
     processing.  An RTAUDIO_WARNING is returned if a stream is not
     open or is already stopped.
+
+    With ALSA, startStream(), stopStream() and abortStream() wait until
+    the audio callback has ended if it runs at that moment.  So none
+    runs when stopStream() or abortStream() has returned, unless the
+    callback itself starts the stream again.  Do not hold a lock that the
+    callback needs when you call them.  If the callback calls them, they
+    do not wait.
   */
   RtAudioErrorType stopStream( void );
 
@@ -811,7 +818,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   /*!
     An RTAUDIO_SYSTEM_ERROR is returned if an error occurs during
     processing.  An RTAUDIO_WARNING is returned if a stream is not
-    open or is already stopped.
+    open or is already stopped.  For the audio callback the same holds
+    as with stopStream().
   */
   RtAudioErrorType abortStream( void );
 
