@@ -1,0 +1,31 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 25
+    strategy: { fail-fast: false, matrix: { include: [ {os: ubuntu-latest, k: new}, {os: ubuntu-24.04, k: new}, {os: ubuntu-latest, k: old}, {os: ubuntu-24.04, k: old}, {os: ubuntu-latest, k: asan}, {os: ubuntu-latest, k: tsan} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null
+        set +e; K=${{matrix.k}}; sudo sysctl -w vm.mmap_rnd_bits=28 >/dev/null
+        [ $K = old ] && cp base/RtAudio.cpp RtAudio.cpp
+        S=; [ $K = tsan ] && S="-fsanitize=thread"; [ $K = asan ] && S="-fsanitize=address,undefined"
+        export ASAN_OPTIONS=detect_leaks=0
+        F="-std=c++11 -g -O1 $S -I. -D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3) -lpthread"
+        for t in tests/devicelost tests/streamstops base/block base/two base/idle; do g++ $F $t.cpp RtAudio.cpp -o $(basename $t) $L 2>&1 | grep error: & done; wait
+        python3 -c "
+        import wave
+        for n,s in (('silence.wav',1),('long.wav',3)):
+          w=wave.open(n,'wb'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); w.writeframes(b'\0'*4*48000*s); w.close()"
+        cat > r.sh <<'R'
+        export XDG_RUNTIME_DIR=$(mktemp -d)
+        pipewire & sleep 1; wireplumber & sleep 2
+        pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=test.sink media.class=Audio/Sink object.linger=true audio.position=[FL FR] }' ; sleep 1
+        ./idle
+        ./block opened 100; ./block stopped 0; ./block stopped 100; ./block stopped 1000; ./block stopped 7000; ./block during 100
+        ./two 0
+        R
+        timeout 400 dbus-run-session -- bash r.sh > out1 2>&1 & timeout 900 dbus-run-session -- bash tests/pipelost.sh $PWD/devicelost $PWD/streamstops > out2 2>&1; echo "exit $?"; wait
+        grep "RESULT\|ERROR: \|SUMMARY" out1; echo "RESULT threads $(cat out1 out2 | grep -c 'WARNING: Thread')"; grep "SUMMARY\|FAILED\|SKIPPED" out2 | sort | uniq -c; cut -c1-200 out2 | tail -3000; exit 0
