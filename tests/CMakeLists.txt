@@ -153,6 +153,24 @@ if (RTAUDIO_API_PULSE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME pulsedevices COMMAND pulsedevices)
 endif()
 
+# These two have the source of the library in them, and their functions take the
+# place of the device or the driver. So they need neither of them.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Threads REQUIRED)
+    add_executable(ossstops ossstops.cpp)
+    target_compile_definitions(ossstops PRIVATE __LINUX_OSS__)
+    target_link_libraries(ossstops Threads::Threads)
+    add_test(NAME ossstops COMMAND ossstops)
+endif()
+
+# With another compiler for 32 bits, the library has other names for the functions of ASIO.
+if (WIN32 AND (MSVC OR CMAKE_SIZEOF_VOID_P EQUAL 8))
+    add_executable(asiostops asiostops.cpp)
+    target_compile_definitions(asiostops PRIVATE __WINDOWS_ASIO__)
+    target_link_libraries(asiostops winmm ole32)
+    add_test(NAME asiostops COMMAND asiostops)
+endif()
+
 if (RTAUDIO_API_WASAPI)
     # These have the source of the library in them, to reach what is inside of it.
     add_executable(wasapiclock wasapiclock.cpp)

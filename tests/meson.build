@@ -39,6 +39,19 @@ if pulse_dep.found() and host_machine.system() == 'linux'
 	test('PulseAudio devices', pulsedevices)
 endif
 
+# These two have the source of the library in them, and their functions take the
+# place of the device or the driver. So they need neither of them.
+if host_machine.system() == 'linux'
+	ossstops = executable('ossstops', 'ossstops.cpp', cpp_args: '-D__LINUX_OSS__', include_directories: '..', dependencies: dependency('threads'))
+	test('OSS stops', ossstops, timeout: 90)
+endif
+
+# With another compiler for 32 bits, the library has other names for the functions of ASIO.
+if host_machine.system() == 'windows' and (compiler.get_id() == 'msvc' or host_machine.cpu_family() == 'x86_64')
+	asiostops = executable('asiostops', 'asiostops.cpp', cpp_args: '-D__WINDOWS_ASIO__', include_directories: ['..', '../include'], dependencies: [compiler.find_library('winmm'), compiler.find_library('ole32')])
+	test('ASIO stops', asiostops, timeout: 240)
+endif
+
 if wasapi_found
 	# These have the source of the library in them, to reach what is inside of it.
 	wasapiclock = executable('wasapiclock', 'wasapiclock.cpp', cpp_args: '-D__WINDOWS_WASAPI__', include_directories: '../include', dependencies: deps)

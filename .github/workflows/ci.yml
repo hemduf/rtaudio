@@ -79,6 +79,9 @@ jobs:
     - name: List of devices
       if: matrix.api == 'jack' || matrix.api == 'pulse'
       run: cd bld-cmake && ctest --output-on-failure --no-tests=error -R 'jackdevices|pulsedevices'
+    - name: Stops (OSS, without a device)
+      if: matrix.api == 'alsa'
+      run: cd bld-cmake && ctest --output-on-failure --no-tests=error -R ossstops
     - name: Lost device and stops (JACK)
       if: matrix.api == 'jack'
       run: timeout 300 tests/jacklost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
@@ -135,7 +138,7 @@ jobs:
     - name: CMake
       run: cmake -B bld-cmake -DRTAUDIO_BUILD_TESTING=ON && cmake --build bld-cmake --config Release
     - name: Tests without a device
-      run: cd bld-cmake && ctest -C Release --output-on-failure -R 'apinames|wasapiclock|wasapidevices|wasapinamespace'
+      run: cd bld-cmake && ctest -C Release --output-on-failure -R 'apinames|asiostops|wasapiclock|wasapidevices|wasapinamespace'
 
   MinGW:
     runs-on: ubuntu-latest
