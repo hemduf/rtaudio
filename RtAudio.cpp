@@ -770,7 +770,10 @@ private:
   bool finished();
   void handleResult( int result );
 
-  // tell when the device or the server goes away.
+  // tell when the device or the server goes away. the main loop does that also
+  // while the stream is stopped, but not before the first start.
+  void deviceIsLost();
+  bool lost = false; // only for the main loop, or with its lock
   static void globalFound( void *data, uint32_t id, uint32_t permissions,
                            const char *type, uint32_t version, const spa_dict *props );
   static void registryDone( void *data, uint32_t id, int seq );
@@ -14723,6 +14726,13 @@ RtApiPipe :: ~RtApiPipe()
   pw_deinit();
 }
 
+void RtApiPipe :: deviceIsLost()
+{
+  lost = true;
+
+  reportLostDevice( guard_, guard_->stream );
+}
+
 // these run on the thread of the main loop, which closeStream() stops. the
 // streams of a removed device are not of use any more, and the session manager
 // was asked not to link them to another one. a device can also lose only its
@@ -14800,9 +14810,9 @@ void RtApiPipe :: globalFound( void *data, uint32_t id, uint32_t /*permissions*/
   }
 }
 
-// the server answers only when the main loop runs. a device that was removed
-// between the last list of the devices and the first startStream() is not in
-// its list, and there is no notice for it.
+// the server answers only when the main loop runs, from the first start on. a
+// device that was removed between the last list of the devices and that start is
+// not in its list, and there is no notice for it.
 void RtApiPipe :: registryDone( void *data, uint32_t id, int seq )
 {
   RtApiPipe *api = (RtApiPipe *)data;
@@ -14810,7 +14820,7 @@ void RtApiPipe :: registryDone( void *data, uint32_t id, int seq )
   if ( id == PW_ID_CORE && seq == api->registrySync &&
        ( ( api->output && api->nodeId[0] == SPA_ID_INVALID ) || ( api->input && api->nodeId[1] == SPA_ID_INVALID ) ) )
   {
-    reportLostDevice( api->guard_, api->guard_->stream );
+    api->deviceIsLost();
   }
 }
 
@@ -14825,7 +14835,7 @@ void RtApiPipe :: globalRemoved( void *data, uint32_t id )
 
   if ( ( api->output && id == api->nodeId[0] ) || ( api->input && id == api->nodeId[1] ) )
   {
-    reportLostDevice( api->guard_, api->guard_->stream );
+    api->deviceIsLost();
   }
 
   else if ( link != api->links.end() )
@@ -14842,7 +14852,7 @@ void RtApiPipe :: coreError( void *data, uint32_t id, int /*seq*/, int result, c
   // the connection to the server is gone, and the streams with it.
   if ( id == PW_ID_CORE && result == -EPIPE )
   {
-    reportLostDevice( api->guard_, api->guard_->stream );
+    api->deviceIsLost();
   }
 }
 
@@ -14887,6 +14897,7 @@ bool RtApiPipe :: isAway() const
 // session manager does not always connect it again. when the session manager
 // itself starts again, that takes a moment, which is no loss as long as the
 // sink or source stays. those of a sound card go with it, and that is one.
+// a stream that is stopped needs no connection: the time begins with its start.
 void RtApiPipe :: checkLinks( bool again )
 {
   const bool away = isAway();
@@ -14912,9 +14923,9 @@ void RtApiPipe :: awayTooLong( void *data, uint64_t /*expirations*/ )
 {
   RtApiPipe *api = (RtApiPipe *)data;
 
-  if ( api->isAway() )
+  if ( api->stream_.state == STREAM_RUNNING && api->isAway() )
   {
-    reportLostDevice( api->guard_, api->guard_->stream );
+    api->deviceIsLost();
   }
 }
 
@@ -14926,7 +14937,7 @@ void RtApiPipe :: stateChanged( void *data, pw_stream_state /*old*/, pw_stream_s
 
   if ( state == PW_STREAM_STATE_UNCONNECTED )
   {
-    reportLostDevice( api->guard_, api->guard_->stream );
+    api->deviceIsLost();
   }
 
   else if ( state == PW_STREAM_STATE_ERROR )
@@ -15043,12 +15054,21 @@ RtAudioErrorType RtApiPipe :: startStream( void )
 
   pw_thread_loop_lock( loop );
 
+  if ( lost ) // the thread that closes the stream tells it
+  {
+    pw_thread_loop_unlock( loop );
+
+    errorText_ = "RtApiPipe::startStream: the device is gone.";
+
+    return RTAUDIO_DEVICE_DISCONNECT;
+  }
+
   int result = 0;
 
-  fifo.clear(); // before a callback can run
+  fifo.clear(); // the audio threads leave it alone until the stream runs
   stream_.latency[0] = stream_.latency[1] = 0;
 
-  checkLinks( true ); // what has changed since the stop comes only now
+  checkLinks( true );
 
   if ( input && ( result = pw_stream_set_active( input, true ) ) )
   {
@@ -15068,7 +15088,7 @@ RtAudioErrorType RtApiPipe :: startStream( void )
     stream_.state = STREAM_RUNNING;
     stream_.callbackInfo.isRunning = true;
 
-    if ( ( result = pw_thread_loop_start( loop ) ) )
+    if ( ( result = pw_thread_loop_start( loop ) ) ) // nothing to do after the first time
     {
       stream_.state = STREAM_STOPPED;
       stream_.callbackInfo.isRunning = false;
@@ -15140,7 +15160,8 @@ RtAudioErrorType RtApiPipe :: abortStream( void )
   return deactivate( false );
 }
 
-// stops the streams, and the main loop with them.
+// stops the streams. the main loop runs on until the stream is closed: the
+// server waits for its answers, and until then nobody else can use the device.
 RtAudioErrorType RtApiPipe :: deactivate( bool flush )
 {
   stream_.state = STREAM_STOPPING;
@@ -15176,7 +15197,11 @@ RtAudioErrorType RtApiPipe :: deactivate( bool flush )
     return RTAUDIO_SYSTEM_ERROR;
   }
 
-  pw_thread_loop_stop( loop );
+  // the server can ask for a few more cycles, but no callback begins in them.
+  while ( guard_->calling[0] || guard_->calling[1] )
+  {
+    std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+  }
 
   stream_.state = STREAM_STOPPED;
   stream_.callbackInfo.isRunning = false;
@@ -15541,11 +15566,19 @@ void RtApiPipe :: processInput( void *data )
 
   CallbackScope scope( *api->guard_, 1 ); // perhaps not the thread of the output
   RunScope scopeOfRun( *api->guard_, api->stream_.state, api->guard_->run, 1 );
+  const bool runs = scopeOfRun.runs(); // or this cycle comes after a stop
 
   pw_buffer *input = pw_stream_dequeue_buffer( api->input );
 
   if ( !input )
   {
+    return;
+  }
+
+  if ( !runs )
+  {
+    pw_stream_queue_buffer( api->input, input );
+
     return;
   }
 
@@ -15588,7 +15621,7 @@ void RtApiPipe :: processInput( void *data )
     api->fifo.push( source, frames, time, -pipeDelay( time, api->stream_.sampleRate ) );
   }
 
-  else if ( frames && !api->finished() && scopeOfRun.runs() )
+  else if ( frames && !api->finished() )
   {
     CallbackInfo &info = api->stream_.callbackInfo;
 
@@ -15623,6 +15656,7 @@ void RtApiPipe :: processOutput( void *data )
 
   CallbackScope scope( *api->guard_ );
   RunScope scopeOfRun( *api->guard_, api->stream_.state, api->guard_->run );
+  const bool runs = scopeOfRun.runs(); // or this cycle comes after a stop
 
   pw_buffer *output = pw_stream_dequeue_buffer( api->output );
 
@@ -15645,13 +15679,13 @@ void RtApiPipe :: processOutput( void *data )
 
   char *samples = (char *)target.datas[0].data;
 
-  if ( planar )
+  if ( planar && runs )
   {
     frames = std::min( frames, api->staging[0].capacity / ( size * channels ) );
     samples = api->staging[0].data;
   }
 
-  if ( api->input )
+  if ( api->input && runs )
   {
     pw_time time = {};
 
@@ -15669,12 +15703,12 @@ void RtApiPipe :: processOutput( void *data )
 
   int result = 0;
 
-  if ( frames && ( api->finished() || !scopeOfRun.runs() ) )
+  if ( runs && frames && api->finished() )
   {
     memset( samples, 0, frames * size * channels );
   }
 
-  else if ( frames )
+  else if ( runs && frames )
   {
     CallbackInfo &info = api->stream_.callbackInfo;
 
@@ -15696,7 +15730,12 @@ void RtApiPipe :: processOutput( void *data )
 
   for ( size_t i = 0; i < target.n_datas; i++ )
   {
-    if ( planar && frames && i < channels && target.datas[i].data )
+    if ( !runs && target.datas[i].data )
+    {
+      memset( target.datas[i].data, 0, std::min<size_t>( frames * step, target.datas[i].maxsize ) );
+    }
+
+    else if ( planar && frames && i < channels && target.datas[i].data )
     {
       memcpy( target.datas[i].data, samples + i * frames * size, frames * size );
     }
@@ -15710,7 +15749,10 @@ void RtApiPipe :: processOutput( void *data )
 
   pw_stream_queue_buffer( api->output, output );
 
-  api->handleResult( result );
+  if ( runs )
+  {
+    api->handleResult( result );
+  }
 }
 
 void RtApiPipe :: probeDevices( void )
@@ -15974,7 +16016,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     nodeId[0] = nodeId[1] = home[0] = home[1] = SPA_ID_INVALID;
     devices[0].clear();
     devices[1].clear();
-    failed = waiting = false;
+    failed = waiting = lost = false;
     registrySync = pw_core_sync( core, PW_ID_CORE, 0 );
   }
 
