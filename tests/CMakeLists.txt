@@ -119,6 +119,12 @@ if (RTAUDIO_API_PIPE)
   target_link_libraries(pipedevices ${LIBRTAUDIO} ${LINKLIBS})
   add_executable(pipecycles pipecycles.cpp)
   target_link_libraries(pipecycles ${LIBRTAUDIO} ${LINKLIBS})
+  # Has the source of the library in it, for a class that is not in the interface.
+  add_executable(pipefifo pipefifo.cpp)
+  target_compile_definitions(pipefifo PRIVATE __LINUX_PIPE__)
+  target_include_directories(pipefifo PRIVATE ${INCDIRS})
+  target_link_libraries(pipefifo ${LINKLIBS})
+  add_test(NAME pipefifo COMMAND pipefifo)
 endif()
 
 if (RTAUDIO_API_ALSA OR RTAUDIO_API_PULSE)
