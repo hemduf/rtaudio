@@ -671,6 +671,7 @@ private:
 
   Staging staging[2];
 
+public: // for the test
   // the input of a duplex stream on its way to the output callback. one thread
   // puts frames in, and perhaps another one takes them. nobody waits. PipeWire
   // does not say which of the two runs first in a cycle, and that can change at
@@ -703,8 +704,15 @@ private:
 
     // only for the thread that takes them.
     bool begun = false;     // some were taken
-    size_t reserve = 0;     // what waited when both directions had run, after the last change
-    size_t silent = 0;      // frames of silence that come before those that wait
+    size_t reserve = 0;     // what waits when both directions have run
+    size_t limit = 0;       // the same after the last change that this side has made
+    size_t silent = 0;      // frames of silence that are put in before the frame "hole"
+    size_t hole = 0;
+    bool quiet = false;     // the last block ended with silence
+    bool lost = false;      // the input of a cycle seems to be missing before the frame "place"
+    size_t place = 0;
+    long long before = 0;   // the time of the last block, and its frames
+    size_t taken = 0;
     double latency = 0;     // frames from the connector to the output callback
 
     void setup( size_t frames, size_t sampleSize, size_t count, bool noninterleaved, unsigned int sampleRate, size_t wanted );
@@ -716,6 +724,7 @@ private:
     void copy( char *to, size_t toFrames, size_t toPlace, const char *from, size_t fromFrames, size_t fromPlace, size_t frames );
   };
 
+private:
   Fifo fifo;
   Fifo::Mark inputMark = { 0, 0, 0 }; // of the input that the callback gets
 
@@ -15162,8 +15171,9 @@ void RtApiPipe :: Fifo :: clear()
 {
   written = read = last = marked = 0;
   usual = 0;
-  full = resampled = begun = false;
-  reserve = silent = 0;
+  full = resampled = begun = quiet = lost = false;
+  reserve = limit = silent = hole = place = taken = 0;
+  before = 0;
   latency = 0;
 }
 
@@ -15249,16 +15259,37 @@ static size_t pipeCycle( size_t asked, unsigned int rate, const pw_time &time )
 // puts the next frames into the block, and returns the time of the first one.
 // "time" is that of the output in this cycle.
 //
-// what waits after both directions have run must be enough for the next cycle,
-// because its output can come before its input. silence goes ahead for that at
-// the start, when the server makes the cycles longer, and after a cycle that
-// had no input, which is a gap anyway. another program can make the cycles
-// shorter than the stream has asked for, and they get longer when it ends, so
-// the reserve is never less than that. when the cycles get shorter, it stays as
-// it is: leaving something out would be a gap.
+// what waits after both directions have run should be enough for the next
+// cycle, because its output can come before its input. silence goes ahead for
+// that at the start. another program can make the cycles shorter than the
+// stream has asked for, and they get longer when it ends, so the reserve is
+// never less than that. when the cycles get shorter, it stays as it is: leaving
+// something out would be a gap.
+//
+// later, the sound is only interrupted if it cannot be avoided:
+// - too few frames wait for this cycle. silence takes their place, and as much
+//   more as the reserve needs, so that this does not happen again.
+// - the input of a cycle is lost, which is a gap anyway. the reserve gets as
+//   much silence. an input that is only late looks the same at first, because
+//   it already gets the time of the next cycle. so this waits for one more cycle.
+// what waits too long is left out where the sound is interrupted anyway: after
+// silence, and when the output has missed a cycle. then the latency is again
+// what it was before.
 RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &time )
 {
+  Mark result = { 0, 0, 0 };
+
+  if ( !frames )
+  {
+    return result;
+  }
+
   const long long now = time.now;
+  // the last cycle should be just over.
+  const bool missed = now && before && (double)( now - before ) * rate / 1e9 > taken + 0.5 * std::min( taken, frames );
+
+  before = now;
+  taken = frames;
 
   if ( time.rate.denom || !usual )
   {
@@ -15271,7 +15302,7 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &t
   if ( full.exchange( false ) )
   {
     begin = written;
-    begun = false;
+    begun = lost = false;
     silent = 0;
   }
 
@@ -15288,69 +15319,125 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &t
 
   const bool any = begin != end;
   const bool came = any && ( now == 0 || marks[( newest - 1 ) % 256].time == now );
-  const size_t cycle = std::max( usual, std::max<size_t>( frames, last ) );
 
   if ( begun || any )
   {
+    const size_t cycle = std::max( usual, std::max<size_t>( frames, last ) );
+    const size_t spare = resampled ? 8 : 0, wanted = cycle + spare;
     const size_t waiting = end - begin + silent;
-    size_t level = waiting + ( came ? 0 : frames );
 
-    if ( !begun || level < frames + cycle || level > frames + reserve + 2 * cycle )
+    // what will wait when both directions have run. less than nothing if the input is lost.
+    std::ptrdiff_t left = (std::ptrdiff_t)waiting - (std::ptrdiff_t)( came ? frames : 0 );
+    std::ptrdiff_t most = left; // what may stay
+
+    const bool few = begun && waiting < frames;
+    const bool less = begun && left + (std::ptrdiff_t)spare < (std::ptrdiff_t)std::min( reserve, cycle );
+
+    if ( !begun || few || ( less && lost ) )
     {
-      reserve = cycle + ( resampled ? 8 : 0 );
+      if ( left < (std::ptrdiff_t)wanted )
+      {
+        if ( !silent )
+        {
+          hole = !begun ? begin : lost ? place : came ? marks[( newest - 1 ) % 256].frame : end;
+
+          if ( (std::ptrdiff_t)( hole - begin ) < 0 )
+          {
+            hole = begin; // these frames were taken meanwhile
+          }
+        }
+
+        silent += wanted - left;
+        left = wanted;
+      }
+
+      most = limit = wanted;
       begun = true;
-
-      const size_t wanted = frames + reserve;
-
-      if ( level < wanted )
-      {
-        silent += wanted - level;
-      }
-
-      else
-      {
-        const size_t much = std::min( level - wanted, waiting ), quiet = std::min( much, silent );
-
-        silent -= quiet;
-        begin += much - quiet;
-      }
-
-      level = wanted;
+      lost = false;
     }
 
-    latency = (double)( level - frames );
-  }
-
-  const size_t missing = begun ? std::min( silent, frames ) : frames;
-  const size_t given = std::min( frames - missing, end - begin ), quiet = frames - given;
-  const size_t step = planar ? size : size * channels;
-
-  silent -= std::min( silent, missing );
-
-  for ( size_t i = 0; i < ( planar ? channels : 1 ); i++ )
-  {
-    memset( block.data() + i * frames * step, 0, quiet * step );
-  }
-
-  const size_t place = capacity ? begin % capacity : 0, first = std::min( given, capacity - place );
-
-  copy( block.data(), frames, quiet, data.data(), capacity, place, first );
-  copy( block.data(), frames, quiet + first, data.data(), capacity, 0, given - first );
-
-  Mark result = { 0, 0, 0 };
-
-  // the last one that is not after these frames. an old one can be written
-  // over, but not one of frames that still wait.
-  for ( size_t i = newest; given && i > 0 && i + 200 > newest; i-- )
-  {
-    const Mark &mark = marks[( i - 1 ) % 256];
-
-    if ( (std::ptrdiff_t)( begin - mark.frame ) >= 0 )
+    else if ( less )
     {
-      result = mark;
-      result.offset += ( (double)( begin - mark.frame ) - (double)quiet ) * 1e9 / rate;
-      break;
+      lost = true;
+      place = came ? marks[( newest - 1 ) % 256].frame : end;
+      left = most = reserve;
     }
+
+    else
+    {
+      lost = false;
+
+      if ( quiet || silent || left > (std::ptrdiff_t)( limit + 2 * cycle ) )
+      {
+        most = limit = wanted;
+      }
+
+      else if ( missed )
+      {
+        most = limit = std::max( reserve, wanted );
+      }
+    }
+
+    if ( left > most )
+    {
+      const size_t much = left - most, unheard = std::min( much, silent );
+
+      silent -= unheard;
+      left -= unheard;
+
+      // what comes before the silence is part of the sound.
+      if ( !silent && ( quiet || missed || !unheard ) )
+      {
+        const size_t old = std::min( much - unheard, end - begin );
+
+        begin += old;
+        left -= old;
+      }
+    }
+
+    reserve = left;
+    latency = (double)left;
+  }
+
+  const size_t step = planar ? size : size * channels;
+  bool found = false;
+
+  for ( size_t done = 0, part; done < frames; done += part )
+  {
+    quiet = begin == end || ( silent && begin == hole );
+
+    if ( quiet )
+    {
+      part = silent ? std::min( silent, frames - done ) : frames - done;
+      silent -= std::min( silent, part );
+
+      for ( size_t i = 0; i < ( planar ? channels : 1 ); i++ )
+      {
+        memset( block.data() + ( i * frames + done ) * step, 0, part * step );
+      }
+
+      continue;
+    }
+
+    part = std::min( std::min( silent ? hole - begin : end - begin, frames - done ), capacity - begin % capacity );
+    copy( block.data(), frames, done, data.data(), capacity, begin % capacity, part );
+
+    // the last one that is not after these frames. an old one can be written
+    // over, but not one of frames that still wait.
+    for ( size_t i = newest; !found && i > 0 && i + 200 > newest; i-- )
+    {
+      const Mark &mark = marks[( i - 1 ) % 256];
+
+      if ( (std::ptrdiff_t)( begin - mark.frame ) >= 0 )
+      {
+        result = mark;
+        result.offset += ( (double)( begin - mark.frame ) - (double)done ) * 1e9 / rate;
+        found = true;
+      }
+    }
+
+    found = true;
+    begin += part;
   }
 
   if ( any )
@@ -15358,7 +15445,7 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &t
     latency -= marks[( newest - 1 ) % 256].offset * rate / 1e9; // the way from the device
   }
 
-  read = begin + given;
+  read = begin;
 
   return result;
 }

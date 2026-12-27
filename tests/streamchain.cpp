@@ -235,7 +235,12 @@ int main( int argc, char *argv[] )
   unsigned int largest = 0;
   const auto check = [&]( bool ok, const char *text ) { if ( !ok ) { failures++; std::cout << "  FAILED: " << text << std::endl; } };
 
+  // A computer that is late more than once says nothing about the streams. Then
+  // this part is done again, and that is a failure when it happens three times.
+  int rounds = 0;
   for ( int interleaved=0; interleaved<2; interleaved++ ) {
+    bool again = false;
+    const int others = missed;
     std::cout << ( interleaved ? "interleaved" : "as the ports" ) << std::endl;
     if ( !before.empty() && !setSize( jack, before ) ) return 1;
     Test test( interleaved != 0, !jack );
@@ -266,7 +271,12 @@ int main( int argc, char *argv[] )
       check( test.played - played > 40000 && heard > 40000, "the sound goes on" );
       missed += test.missed;
       check( test.wrong == test.missed, "no frame is lost, repeated or in another channel" );
-      check( missed <= 1, "the system was late more than once" );
+      if ( missed > 1 ) {
+        again = ++rounds < 3;
+        if ( !again ) check( false, "the system was late more than once" );
+        else std::cout << "  the system was late more than once: once more" << std::endl;
+        break;
+      }
       // The input time of a frame is later than its output time by what the
       // duplex stream holds back. The output time also has the way to the
       // device, and so has the latency of the duplex stream.
@@ -276,12 +286,13 @@ int main( int argc, char *argv[] )
       // A block of the player, what the duplex stream holds back and a block of the recorder.
       else if ( jack ) check( test.most <= 3L * (long) std::max( test.frames, size ), "not more than needed waits" );
       else {
-        // One of the longest cycles so far. Each cycle that the output has missed adds one.
+        // A cycle that was missed is in the times, but not in the latency afterwards.
         const double more = test.everLate || missed ? 2. * largest : 0;
         check( std::fabs( test.least * 48 - latency ) < 5 + more && std::fabs( test.longestWay * 48 - latency ) < 5 + more, "the latency fits the times" );
-        check( latency <= largest + more, "not more than needed waits" );
+        check( latency <= largest, "not more than needed waits" );
         // Then the server can go back to the size that the streams have asked for without a gap.
-        check( latency >= (long) std::max( size, test.frames ), "enough waits" );
+        // More is only put in when it is needed, because that is a gap.
+        check( latency >= (long) test.frames, "enough waits" );
       }
     }
 
@@ -296,6 +307,10 @@ int main( int argc, char *argv[] )
     player.closeStream();
     if ( !setSize( jack, jack ? std::to_string( test.frames ) : "0" ) ) return 1;
     wait( 0.3 );
+    if ( again ) {
+      interleaved--;
+      missed = others;
+    }
   }
   std::cout << ( failures ? "failed" : "passed" ) << std::endl;
   return failures ? 1 : 0;
