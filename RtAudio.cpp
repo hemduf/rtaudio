@@ -11922,6 +11922,26 @@ static int alsaBeginAgain( AlsaHandle *apiInfo )
   return result;
 }
 
+// The computer was asleep. A system without an error of
+// its own for that gives the one of an underrun.
+static bool alsaWasAsleep( snd_pcm_t *handle, int result )
+{
+#if defined(ESTRPIPE) && ESTRPIPE != EPIPE
+  (void) handle;
+  return result == -ESTRPIPE;
+#else
+  return result == -EPIPE && snd_pcm_state( handle ) == SND_PCM_STATE_SUSPENDED;
+#endif
+}
+
+// After the computer was asleep. What waits in the buffer goes on, where the
+// driver can do that. -EAGAIN is a device that is not awake yet.
+static int alsaWake( snd_pcm_t *handle )
+{
+  const int result = snd_pcm_resume( handle );
+  return result == 0 || result == -EAGAIN ? result : snd_pcm_prepare( handle );
+}
+
 void RtApiAlsa :: callbackEvent()
 {
   CallbackScope scope( *guard_ );
@@ -11954,6 +11974,7 @@ void RtApiAlsa :: callbackEvent()
   const bool inputOnly = stream_.mode == DUPLEX && !apiInfo->synchronized && apiInfo->ahead > 0 && !apiInfo->inputRead;
 
   int doStopStream = 0;
+  bool asleep = false;
   if ( !inputOnly ) {
     RtAudioCallback callback = stream_.callbackInfo.callback;
     double streamTime = getStreamTime();
@@ -12060,7 +12081,14 @@ void RtApiAlsa :: callbackEvent()
       if ( alsaDeviceIsLost( handle[0], result ) ) goto lost;
       bool again = false;
       // Either an error or underrun occurred.
-      if ( result == -EPIPE ) {
+      if ( alsaWasAsleep( handle[0], result ) ) {
+        apiInfo->xrun[0] = true;
+        result = stream_.mode == DUPLEX ? alsaBeginAgain( apiInfo ) : alsaWake( handle[0] );
+        asleep = result < 0;
+        again = true;
+        errorText_ = "RtApiAlsa::callbackEvent: audio write error, the device was suspended.";
+      }
+      else if ( result == -EPIPE ) {
         snd_pcm_state_t state = snd_pcm_state( handle[0] );
         if ( state == SND_PCM_STATE_XRUN ) {
           apiInfo->xrun[0] = true;
@@ -12185,7 +12213,13 @@ void RtApiAlsa :: callbackEvent()
     if ( result < wanted ) {
       if ( alsaDeviceIsLost( handle[1], result ) ) goto lost;
       // Either an error or overrun occurred.
-      if ( result == -EPIPE ) {
+      if ( alsaWasAsleep( handle[1], result ) ) {
+        apiInfo->xrun[1] = true;
+        result = stream_.mode == DUPLEX ? alsaBeginAgain( apiInfo ) : alsaWake( handle[1] );
+        asleep = result < 0;
+        errorText_ = "RtApiAlsa::callbackEvent: audio read error, the device was suspended.";
+      }
+      else if ( result == -EPIPE ) {
         snd_pcm_state_t state = snd_pcm_state( handle[1] );
         if ( state == SND_PCM_STATE_XRUN ) {
           apiInfo->xrun[1] = true;
@@ -12252,6 +12286,9 @@ void RtApiAlsa :: callbackEvent()
 
  unlock:
   MUTEX_UNLOCK( &stream_.mutex );
+
+  // Nothing else makes this thread wait until the device is awake.
+  if ( asleep ) std::this_thread::sleep_for( std::chrono::duration<double>( (double) stream_.bufferSize / stream_.sampleRate ) );
 
   if ( !inputOnly ) RtApi::tickStreamTime();
   if ( doStopStream == 1 ) this->stopStream();

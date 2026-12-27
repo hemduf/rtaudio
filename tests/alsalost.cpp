@@ -57,6 +57,11 @@ static snd_pcm_sframes_t fault()
   return kinds[kind];
 }
 
+// The computer was asleep: a device can go on, or must be prepared, or is not
+// awake yet.
+static std::atomic<bool> asleep( false ), canResume( false ), notYet( false );
+static std::atomic<int> resumed( 0 ), prepared( 0 );
+
 // Counts what the audio thread allocates.
 static thread_local bool counted = false;
 static std::atomic<int> allocations( 0 );
@@ -180,6 +185,7 @@ int snd_pcm_link( snd_pcm_t *one, snd_pcm_t *two )
 
 snd_pcm_state_t snd_pcm_state( snd_pcm_t *pcm )
 {
+  if ( asleep ) return SND_PCM_STATE_SUSPENDED;
   if ( Card *c = card ) {
     std::lock_guard<std::mutex> lock( c->mutex );
     const Card::Side &side = c->side[snd_pcm_stream( pcm )];
@@ -277,6 +283,7 @@ const char *snd_strerror( int code )
 static snd_pcm_sframes_t transfer( snd_pcm_uframes_t frames )
 {
   if ( faulty ) return fault();
+  if ( asleep ) return -ESTRPIPE;
   std::this_thread::sleep_for( std::chrono::microseconds( 500 ) );
   if ( gone ) return -ENODEV;
   return (snd_pcm_sframes_t) frames;
@@ -302,10 +309,25 @@ int pthread_create( pthread_t *thread, const pthread_attr_t *attributes, void *(
   return original( thread, attributes, function, data );
 }
 
+int snd_pcm_resume( snd_pcm_t * )
+{
+  if ( !asleep ) return -EBADFD;
+  if ( notYet ) return canResume ? -EAGAIN : -ENOSYS;
+  if ( !canResume ) return -ENOSYS;
+  resumed++;
+  asleep = false;
+  return 0;
+}
+
 int snd_pcm_prepare( snd_pcm_t *pcm )
 {
   if ( gone ) return -ENODEV;
   if ( badDevice ) return -EINVAL;
+  if ( asleep ) {
+    if ( notYet ) return -EIO;
+    prepared++;
+    asleep = false;
+  }
   if ( Card *c = card ) {
     std::lock_guard<std::mutex> lock( c->mutex );
     c->reset( snd_pcm_stream( pcm ) );
@@ -470,6 +492,73 @@ static void testFailedStart()
   const int callbacks = events.callbacks;
   CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
   CHECK( waitFor( [&] { return events.callbacks > callbacks + 5; } ) );
+}
+
+// The sound comes back after the computer was asleep, and the callback does not
+// run faster until then.
+static void testSleep( int directions, bool resumes )
+{
+  std::cout << "a sleep of the computer, " << ( directions == OUTPUT ? "output" : directions == INPUT ? "input" : "duplex" ) << ( resumes ? ", the device can go on" : "" ) << std::endl;
+  canResume = resumes;
+  struct Sound {
+    std::atomic<int> callbacks, gaps;
+    static int callback( void *, void *, unsigned int, double, RtAudioStreamStatus status, void *data )
+    {
+      Sound *sound = static_cast<Sound *>( data );
+      if ( status ) sound->gaps++;
+      sound->callbacks++;
+      return 0;
+    }
+  } sound;
+  sound.callbacks = sound.gaps = 0;
+  std::atomic<int> warnings( 0 ), others( 0 );
+  RtAudio audio( RtAudio::LINUX_ALSA, [&]( RtAudioErrorType type, const std::string & ) { ( type == RTAUDIO_WARNING ? warnings : others )++; } );
+  RtAudio::StreamParameters output, input;
+  output.deviceId = audio.getDefaultOutputDevice();
+  input.deviceId = audio.getDefaultInputDevice();
+  output.nChannels = input.nChannels = 2;
+  unsigned int frames = 256;
+  CHECK( audio.openStream( directions & OUTPUT ? &output : NULL, directions & INPUT ? &input : NULL, RTAUDIO_FLOAT32, 48000, &frames, Sound::callback, &sound ) == RTAUDIO_NO_ERROR );
+  CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+  CHECK( waitFor( [&] { return sound.callbacks > 10; } ) );
+  warnings = 0;
+  sound.gaps = 0;
+  for ( int late = 0; late < 2; late++ ) {
+    resumed = prepared = 0;
+    notYet = late == 1;
+    asleep = true;
+    if ( late ) {
+      const int before = sound.callbacks;
+      sleepMs( 500 );
+      const int callbacks = sound.callbacks - before;
+      std::cout << "  " << callbacks << " callbacks in 500 ms while the device is not awake" << std::endl;
+      CHECK( callbacks <= 110 ); // 94 buffers
+      CHECK( directions == ( OUTPUT | INPUT ) || callbacks >= 2 ); // duplex: no callback without an input
+      CHECK( audio.isStreamRunning() );
+      if ( directions == OUTPUT ) { // it can be stopped and started then, too
+        const auto begin = std::chrono::steady_clock::now();
+        audio.stopStream();
+        CHECK( std::chrono::steady_clock::now() - begin < std::chrono::milliseconds( 500 ) );
+        CHECK( audio.waitForCallbackEnd( 1000 ) );
+        notYet = false;
+        CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      }
+      notYet = false;
+    }
+    CHECK( waitFor( [&] { return !asleep; } ) );
+    const int before = sound.callbacks;
+    CHECK( waitFor( [&] { return sound.callbacks > before + 20; } ) );
+    CHECK( sound.gaps >= 1 );
+    if ( late == 0 ) {
+      CHECK( sound.gaps == 1 );
+      CHECK( warnings == 1 );
+      CHECK( resumed == ( resumes && directions != ( OUTPUT | INPUT ) ? 1 : 0 ) );
+      CHECK( resumed + prepared == 1 );
+    }
+    sound.gaps = 0;
+  }
+  CHECK( others == 0 );
+  asleep = false;
 }
 
 // The audio thread has errors while the application calls functions that fail,
@@ -1178,7 +1267,11 @@ int main()
     gone = false;
   }
 
-  for ( int directions = OUTPUT; directions <= ( OUTPUT | INPUT ); directions++ ) testErrorTexts( directions );
+  for ( int directions = OUTPUT; directions <= ( OUTPUT | INPUT ); directions++ ) {
+    testErrorTexts( directions );
+    testSleep( directions, false );
+    testSleep( directions, true );
+  }
   testCFaults();
   testErrors( true, 1 );
   testErrors( false, 1 );
