@@ -957,13 +957,22 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     buffer then is included.
 
     With PipeWire, a duplex stream reports what the server says about both
-    directions and what waits between them.  That is one cycle of the server,
-    because PipeWire can call the two directions in any order, and not less
-    than the largest power of two in the buffer size that the stream has asked
-    for, which the server counts in its own sample rate.  When the server makes longer cycles than before, the input has a gap,
-    and more waits from then on until the next start.  Up to twice as much is
-    added when the output misses cycles.  The part of the input is zero
-    until the first input comes.
+    directions and what waits between them.  PipeWire can call the two
+    directions in any order, so one cycle of the server is kept in reserve,
+    and not less than the largest power of two in the buffer size that the
+    stream has asked for, which the server counts in its own sample rate.
+    Silence only goes in when fewer frames wait than a cycle takes: when an
+    input did not come, or came late, or when the server makes longer cycles
+    than before.  Then the whole reserve is filled again, and it stays as large
+    until the next silence or start, also when the cycles get shorter.  Less
+    waits after an input is lost, until then.  When the output misses a cycle,
+    one more waits from then on.  When more than two cycles too much wait, each
+    not shorter than that size, they are left out.  That is counted from the
+    reserve, which longer cycles make larger only by what really waits.  So the
+    latency can stay higher after a change of the cycle length, until the stream
+    starts again, and the value that is reported here is the real one then.  The
+    sound fades into silence and back in up to 5 ms.  The part of the input is
+    zero until the first input comes.
   */
   long getStreamLatency( void );
 
