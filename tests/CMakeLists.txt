@@ -119,6 +119,11 @@ if (RTAUDIO_API_PIPE)
   target_link_libraries(pipecycles ${LIBRTAUDIO} ${LINKLIBS})
 endif()
 
+if (RTAUDIO_API_ALSA OR RTAUDIO_API_PULSE)
+  add_executable(duplexclocks duplexclocks.cpp)
+  target_link_libraries(duplexclocks ${LIBRTAUDIO} ${LINKLIBS})
+endif()
+
 add_executable(formats formats.cpp)
 target_link_libraries(formats ${LIBRTAUDIO} ${LINKLIBS})
 

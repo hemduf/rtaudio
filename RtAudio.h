@@ -668,22 +668,31 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     sample rate between them.  What happens otherwise, with examples
     measured at 48000 Hz with 256 frames:
 
-    - ALSA: the stream does not recover until it is started again, and no
-      status reports it.  If the input is slower, the output is too late as
-      soon as less than one buffer has got lost, and from then on it has a
-      break in nearly every buffer.  That was after about 4 seconds with
-      1000 ppm, so expect it after 70 to 90 seconds with 50 ppm.  If the input is faster, it is
-      heard later and later, by 48 frames in each second with 1000 ppm.
-      When the buffer of the device was full, after 30 seconds, all of the
-      input was damaged.
+    - ALSA: if the input is slower, the output is too late after a while.  If
+      it is faster, it is heard later and later, until the buffers of both
+      devices are full.  Then the stream begins again once, with a gap of two
+      or three buffers, and the next callback gets a status.  Until the next
+      gap the sound is whole.  With 1000 ppm there was a gap about every 3
+      seconds if the input was slower, and every 25 seconds if it was faster;
+      with 100 ppm, about every 30 and every 250 seconds.  If the output is too late sooner
+      than 2000 ppm could make it, or again and again for another reason
+      than single slow callbacks, the stream begins again with one more
+      buffer of silence, as far as the device has room, and the latency is
+      longer by that.  A device with two buffers has no room for it.
+      Through the software mixers dmix and dsnoop this can also happen with
+      one clock, mostly in the first seconds: some short gaps, each with a
+      status, until there is enough silence.
     - PulseAudio: if the input is slower, the output runs empty at times. It
       had one gap of 105 ms in 40 seconds with 1000 ppm.  If the input is
       faster, it is heard later until the buffer of RtAudio is full, and then
       some of it is left out: about 100 frames every 2 seconds with 1000 ppm.
+      The next callback gets a status each time.
     - WASAPI, from the code and not measured: if the input is slower, the
       output runs empty at times and begins again.  If it is faster, some of
-      the input is lost when the buffer of RtAudio is full.
-    - CoreAudio: some input is lost or missing from time to time.
+      the input is lost when the buffer of RtAudio is full.  Not every gap
+      has a status.
+    - CoreAudio: some input is lost or missing from time to time, and no
+      status reports it.
     - PipeWire: the server converts the sample rate of one device to the clock
       of the other.  With 100 ppm in either direction nothing was lost in 37
       seconds.  With 500 ppm and more, which real devices do not have, some

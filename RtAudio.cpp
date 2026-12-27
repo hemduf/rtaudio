@@ -9733,13 +9733,72 @@ struct AlsaHandle {
   int ahead; // buffers of silence that the output of a duplex stream still needs before its first one
   int reserve; // what "ahead" was at the start, or zero if that is not known yet
   int checks; // callbacks that still look if that was enough
+  // For a duplex stream, since it has begun, or begun again. The frames that
+  // wait in both directions together stay the same with one clock, also when
+  // this thread is late. The devices give their places in steps, so one value
+  // can be wrong by such a step, but the mean of many hardly is.
+  struct Watch {
+    enum { COUNT = 64 };
+    struct Mean {
+      double value, spread; // the spread is the mean distance from the value
+    };
+    int outputs;
+    snd_pcm_sframes_t both[COUNT];   // after each of the last outputs
+    Mean first;                      // of the first outputs
+    bool slow;                       // a slow callback, and the input that waits since then is not used up
+    int late;                        // outputs since the last one in time
+    unsigned long long times[4];     // of the last gaps that no slow callback has made, in nanoseconds
+    unsigned long long begun, inputTime; // when the last input was read
+    Watch() { begin( 0 ); }
+    void begin( unsigned long long now )
+    {
+      outputs = 0;
+      first.value = first.spread = 0;
+      slow = false;
+      late = 0;
+      for ( int i=0; i<4; i++ ) times[i] = 0;
+      begun = now;
+      inputTime = 0;
+    }
+    Mean mean( void ) const
+    {
+      Mean result = { 0, 0 };
+      for ( int i=0; i<COUNT; i++ ) result.value += (double) both[i] / COUNT;
+      for ( int i=0; i<COUNT; i++ ) result.spread += std::abs( (double) both[i] - result.value ) / COUNT;
+      return result;
+    }
+    void add( snd_pcm_sframes_t frames, bool isLate )
+    {
+      both[outputs % COUNT] = frames;
+      late = isLate ? std::min( late + 1, 128 ) : 0;
+      if ( ++outputs == COUNT ) first = mean();
+      if ( outputs == 1024 * COUNT ) outputs = 2 * COUNT; // it never ends
+    }
+    // True if clearly less waits than at the start. If there were several gaps
+    // already, a smaller difference is enough.
+    bool less( double some ) const
+    {
+      if ( outputs < 2 * COUNT ) return false;
+      const Mean last = mean();
+      return ( first.value - last.value ) * ( often() ? 2 : 1 ) > std::max( some, std::max( first.spread, last.spread ) / 2 );
+    }
+    void addTime( unsigned long long now )
+    {
+      for ( int i=3; i>0; i-- ) times[i] = times[i-1];
+      times[0] = now;
+    }
+    // Four such gaps in ten seconds, or no output in time for longer than it
+    // takes to make up for a slow callback.
+    bool often( void ) const { return ( times[3] > 0 && times[0] - times[3] < 10000000000ull ) || late == 128; }
+  } watch;
+  bool early; // the last start came soon after the one before
   std::atomic<unsigned int> starts; // of the stream
 
   AlsaHandle()
 #if _cplusplus >= 201103L
-    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), starts(0) { xrun[0] = false; xrun[1] = false; }
+    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false), starts(0) { xrun[0] = false; xrun[1] = false; }
 #else 
-    : synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), starts(0) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
+    : synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false), starts(0) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
 #endif
 };
 
@@ -10767,6 +10826,8 @@ RtAudioErrorType RtApiAlsa :: startStream()
   apiInfo->ahead = 1;
   apiInfo->reserve = 0;
   apiInfo->checks = 16;
+  apiInfo->early = false;
+  apiInfo->watch.begin( steadyNanoseconds() );
   apiInfo->starts++;
   apiInfo->runnable = true;
   pthread_cond_signal( &apiInfo->runnable_cv );
@@ -10943,11 +11004,11 @@ RtAudio::StreamTimestamps RtApiAlsa :: getStreamTimestamps( void ) const
   } );
 }
 
-// True if the output has room for two buffers of silence and the first one.
-static bool alsaHoldsThree( snd_pcm_t *handle, unsigned int frames )
+// True if the output has room for so many buffers of silence and the first one.
+static bool alsaHolds( snd_pcm_t *handle, unsigned int frames, int silence = 2 )
 {
   snd_pcm_uframes_t buffer = 0, period = 0;
-  return snd_pcm_get_params( handle, &buffer, &period ) == 0 && buffer >= 3 * (snd_pcm_uframes_t) frames;
+  return snd_pcm_get_params( handle, &buffer, &period ) == 0 && buffer >= ( silence + 1 ) * (snd_pcm_uframes_t) frames;
 }
 
 // True if hardly any output waits when the next one is ready, and there is room
@@ -10956,20 +11017,36 @@ static bool alsaHoldsThree( snd_pcm_t *handle, unsigned int frames )
 static bool alsaJustInTime( snd_pcm_t *handle, unsigned int frames, unsigned int sampleRate )
 {
   snd_pcm_uframes_t buffer = 0, period = 0;
-  if ( !alsaHoldsThree( handle, frames ) || snd_pcm_get_params( handle, &buffer, &period ) < 0 ) return false;
+  if ( !alsaHolds( handle, frames ) || snd_pcm_get_params( handle, &buffer, &period ) < 0 ) return false;
   const snd_pcm_sframes_t room = snd_pcm_avail( handle );
   return room >= 0 && (snd_pcm_sframes_t) buffer - room < (snd_pcm_sframes_t) std::min( sampleRate / 1000, frames / 4 );
 }
 
-// After an error of one direction of a duplex stream, both begin again as at the
+// The frames that the device has passed of the buffer that was just written or
+// read, if this is more than zero: the output came too late, or newer input was
+// written over the one that was read. The device goes on then, and gives no
+// error. If this thread was held up between the transfer and this question, it
+// may say so without a gap, but no gap is missed.
+static snd_pcm_sframes_t alsaPassed( snd_pcm_t *handle, unsigned int frames )
+{
+  if ( snd_pcm_type( handle ) == SND_PCM_TYPE_NULL ) return 0; // it has always passed all
+  snd_pcm_uframes_t buffer = 0, period = 0;
+  if ( snd_pcm_get_params( handle, &buffer, &period ) < 0 || buffer < 2 * (snd_pcm_uframes_t) frames ) return 0;
+  const snd_pcm_sframes_t available = snd_pcm_avail( handle );
+  return available < 0 ? 0 : available - (snd_pcm_sframes_t) ( buffer - frames );
+}
+
+// After a gap in one direction of a duplex stream, both begin again as at the
 // start. Otherwise the time from the input to the output would not be the same.
 static int alsaBeginAgain( AlsaHandle *apiInfo )
 {
+  apiInfo->xrun[0] = apiInfo->xrun[1] = true; // what waits in both is lost
   for ( int i=0; i<2; i++ ) snd_pcm_drop( apiInfo->handles[i] );
   int result = 0;
   for ( int i=0; i<2 && result >= 0; i++ ) result = snd_pcm_prepare( apiInfo->handles[i] );
   apiInfo->ahead = std::max( 1, apiInfo->reserve );
   apiInfo->checks = 16;
+  apiInfo->watch.begin( steadyNanoseconds() );
   apiInfo->inputRead = false;
   return result;
 }
@@ -11081,6 +11158,7 @@ void RtApiAlsa :: callbackEvent()
     }
 
     // Write samples to device in interleaved/non-interleaved format.
+    const bool running = snd_pcm_state( handle[0] ) == SND_PCM_STATE_RUNNING;
     for ( bool written = false; ; ) {
       const bool begin = stream_.mode == DUPLEX && apiInfo->ahead > 0;
       char *samples = begin || written ? apiInfo->silence.data() : buffer;
@@ -11099,6 +11177,7 @@ void RtApiAlsa :: callbackEvent()
         written = true;
         if ( !late ) break;
         apiInfo->reserve = 2;
+        apiInfo->watch.begin( steadyNanoseconds() );
         apiInfo->xrun[0] = true; // the sound is interrupted
       }
     }
@@ -11132,6 +11211,37 @@ void RtApiAlsa :: callbackEvent()
       error( RTAUDIO_WARNING );
       if ( again ) goto unlock;
       goto readInput;
+    }
+
+    if ( running && !late ) {
+      const snd_pcm_sframes_t passed = alsaPassed( handle[0], stream_.bufferSize );
+      if ( passed > 0 ) apiInfo->xrun[0] = true;
+      if ( stream_.mode == DUPLEX && doStopStream == 0 && ( frames = snd_pcm_avail( handle[1] ) ) >= 0 ) {
+        AlsaHandle::Watch &watch = apiInfo->watch;
+        const unsigned long long now = steadyNanoseconds();
+        if ( watch.inputTime > 0 && ( now - watch.inputTime ) * 1e-9 * stream_.sampleRate >= stream_.bufferSize ) watch.slow = true;
+        watch.add( frames - passed, passed > 0 );
+        if ( passed > 0 ) {
+          // After a slow callback the input that waits makes up for it. But if
+          // the clock of the input is slower, less and less waits in both
+          // directions together. Then the output is late also without a slow
+          // callback, and would be so for good.
+          // Or there is too little silence for the times at which these devices
+          // take and give, or at which this thread wakes up. Then a new start
+          // helps only with more of it. The same if it was used up sooner than
+          // with 2000 ppm, because no clocks differ so much.
+          if ( !watch.slow && watch.late == 1 ) watch.addTime( now );
+          const bool less = !watch.slow && watch.less( stream_.bufferSize / 8 );
+          const int silence = std::max( 1, apiInfo->reserve );
+          const bool more = ( less ? ( now - watch.begun ) * 1e-9 * stream_.sampleRate * 0.002 < (double) silence * stream_.bufferSize : watch.often() )
+            && alsaHolds( handle[0], stream_.bufferSize, silence + 1 );
+          if ( more ) apiInfo->reserve = silence + 1;
+          if ( less || more ) goto beginAgain;
+        }
+        // The next read waits again, so the slow callback is made up for. An
+        // output that is late after that has another reason.
+        if ( frames < (snd_pcm_sframes_t) stream_.bufferSize ) watch.slow = false;
+      }
     }
 
     // Check stream latency
@@ -11179,7 +11289,7 @@ void RtApiAlsa :: callbackEvent()
       const int watch = apiInfo->reserve == 0 && 20 * full <= (int) stream_.sampleRate ? 5 : 1;
       if ( seen < watch ) {
         const unsigned long long now = steadyNanoseconds();
-        if ( seen > 0 && ( now - last ) * 1e-9 * stream_.sampleRate > 1.5 * full && alsaHoldsThree( handle[0], full ) ) apiInfo->ahead = 2;
+        if ( seen > 0 && ( now - last ) * 1e-9 * stream_.sampleRate > 1.5 * full && alsaHolds( handle[0], full ) ) apiInfo->ahead = 2;
         last = now;
         if ( ++seen < watch ) continue;
       }
@@ -11203,7 +11313,6 @@ void RtApiAlsa :: callbackEvent()
         snd_pcm_state_t state = snd_pcm_state( handle[1] );
         if ( state == SND_PCM_STATE_XRUN ) {
           apiInfo->xrun[1] = true;
-          if ( stream_.mode == DUPLEX ) apiInfo->xrun[0] = true; // its sound is interrupted as well
           result = stream_.mode == DUPLEX ? alsaBeginAgain( apiInfo ) : snd_pcm_prepare( handle[1] );
           if ( result < 0 ) {
             errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after overrun, " << snd_strerror( result ) << ".";
@@ -11222,6 +11331,28 @@ void RtApiAlsa :: callbackEvent()
       error( RTAUDIO_WARNING );
       goto unlock;
     }
+
+    if ( !inputOnly ) {
+      const snd_pcm_sframes_t passed = alsaPassed( handle[1], full );
+      if ( passed > 0 ) apiInfo->xrun[1] = true;
+      if ( stream_.mode == DUPLEX && doStopStream == 0 ) {
+        bool noRoom = passed > 0;
+        // If the clock of the input is faster, both buffers get full. Begin
+        // again before the last one of the input is, because some plug-ins
+        // write over the oldest input a little earlier than they say.
+        if ( !noRoom && passed > -full && alsaHolds( handle[0], full ) && alsaHolds( handle[1], full ) ) {
+          frames = snd_pcm_avail( handle[0] );
+          noRoom = frames >= 0 && frames < full;
+        }
+        // Not twice at once: if a new start did not help, the next would not.
+        const bool early = apiInfo->watch.outputs < 32;
+        if ( noRoom && !( early && apiInfo->early ) ) {
+          apiInfo->early = early;
+          goto beginAgain;
+        }
+      }
+    }
+    if ( stream_.mode == DUPLEX ) apiInfo->watch.inputTime = steadyNanoseconds();
 
     // Do byte swapping if necessary.
     if ( stream_.doByteSwap[1] )
@@ -11245,6 +11376,16 @@ void RtApiAlsa :: callbackEvent()
   if ( !inputOnly ) RtApi::tickStreamTime();
   if ( doStopStream == 1 ) this->stopStream();
   return;
+
+ beginAgain:
+  result = alsaBeginAgain( apiInfo );
+  if ( result >= 0 ) goto unlock;
+  if ( !alsaDeviceIsLost( handle[0], result ) && !alsaDeviceIsLost( handle[1], result ) ) {
+    errorStream_ << "RtApiAlsa::callbackEvent: error preparing devices after a gap, " << snd_strerror( result ) << ".";
+    errorText_ = errorStream_.str();
+    error( RTAUDIO_WARNING );
+    goto unlock;
+  }
 
  lost:
   // This thread ends here, and closeStream() joins it.
@@ -11347,6 +11488,7 @@ public:
   int write( const void *data, size_t bytes, int *error )
   {
     Lock lock( loop_ );
+    drained_ = false;
     const char *from = (const char *) data;
     while ( bytes > 0 ) {
       size_t space = 0;
@@ -11385,9 +11527,32 @@ public:
     return 0;
   }
 
-  int drain( int *error ) { return finish( pa_stream_drain, error ); }
+  // True once after each gap: some input was lost, or the output came too late.
+  bool gap( void )
+  {
+    Lock lock( loop_ );
+    const bool result = gap_;
+    gap_ = false;
+    return result;
+  }
+
+  int drain( int *error )
+  {
+    {
+      Lock lock( loop_ );
+      drained_ = true;
+      begun_ = false;
+      const pa_timing_info *info = pa_stream_get_timing_info( stream_ );
+      if ( info && !info->write_index_corrupt ) end_ = info->write_index;
+    }
+    return finish( pa_stream_drain, error );
+  }
   int flush( int *error )
   {
+    {
+      Lock lock( loop_ );
+      flushed_ = true;
+    }
     const int result = finish( pa_stream_flush, error );
     // The server says for a moment that the stream goes on. But it waits
     // until its buffer is filled again, if it does not get that in time.
@@ -11445,7 +11610,7 @@ private:
 
   explicit PulseStream( const pa_sample_spec &spec )
     : loop_( NULL ), context_( NULL ), stream_( NULL ), spec_( spec ), direction_( PA_STREAM_NODIRECTION ),
-      informed_( false ), flushed_( false ), filled_( 0 ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
+      informed_( false ), flushed_( false ), drained_( false ), begun_( true ), end_( 0 ), gap_( false ), filled_( 0 ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
   PulseStream( const PulseStream & );
   PulseStream &operator=( const PulseStream & );
 
@@ -11469,6 +11634,7 @@ private:
     pa_stream_set_state_callback( stream_, streamChanged, this );
     pa_stream_set_write_callback( stream_, ready, this );
     pa_stream_set_underflow_callback( stream_, stopped, this );
+    pa_stream_set_started_callback( stream_, started, this );
     pa_stream_set_latency_update_callback( stream_, informed, this );
     const pa_stream_flags_t flags = (pa_stream_flags_t) ( PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE );
     if ( ( direction == PA_STREAM_PLAYBACK ? pa_stream_connect_playback( stream_, device, attributes, flags, NULL, NULL )
@@ -11519,6 +11685,7 @@ private:
         else memset( &ring_[place], 0, count );
         done += count;
         received_ += (long long) count;
+        if ( kept_ + count > ring_.size() ) gap_ = true;
         kept_ = std::min( kept_ + count, ring_.size() );
       }
       pa_stream_drop( stream_ );
@@ -11542,7 +11709,19 @@ private:
   static void streamChanged( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->signal(); }
   static void ready( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->signal(); }
   static void arrived( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->take(); }
-  static void stopped( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = false; }
+  static void stopped( pa_stream *, void *self )
+  {
+    PulseStream *stream = static_cast<PulseStream *>( self );
+    stream->informed_ = false;
+    // The end of the sound before the last stop is not a gap. PipeWire tells it
+    // a little after that, perhaps when the next sound is written already, and
+    // counts up to one of its blocks more than there was. It says when the next
+    // sound begins, but only if it was empty before.
+    if ( stream->flushed_ || stream->drained_ ) return;
+    const pa_buffer_attr *attributes = pa_stream_get_buffer_attr( stream->stream_ );
+    if ( stream->begun_ || !attributes || pa_stream_get_underflow_index( stream->stream_ ) > stream->end_ + (int64_t) attributes->tlength ) stream->gap_ = true;
+  }
+  static void started( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->begun_ = true; }
   static void informed( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = true; }
   static void restarted( pa_stream *, int success, void *self )
   {
@@ -11562,6 +11741,10 @@ private:
   pa_stream_direction_t direction_;
   bool informed_;          // the timing info is newer than the last stop
   bool flushed_;           // it may be from before the start that follows a flush
+  bool drained_;           // nothing was written since then
+  bool begun_;             // the server has said that it plays, since then
+  int64_t end_;            // place of the last byte before that, as the server counts
+  bool gap_;               // since the last call of gap()
   size_t filled_;          // bytes written since the flush
   int done_;
   std::vector<char> ring_; // the input that read() has not given yet
@@ -12330,6 +12513,8 @@ void RtApiPulse::callbackEvent( void )
   RtAudioCallback callback = stream_.callbackInfo.callback;
   double streamTime = getStreamTime();
   RtAudioStreamStatus status = 0;
+  if ( pah->s_play && pah->s_play->gap() ) status |= RTAUDIO_OUTPUT_UNDERFLOW;
+  if ( pah->s_rec && pah->s_rec->gap() && pah->inputRead ) status |= RTAUDIO_INPUT_OVERFLOW;
   int doStopStream;
   {
     TimesScope times( *guard_ );
@@ -12380,6 +12565,7 @@ void RtApiPulse::callbackEvent( void )
       bytes = stream_.nUserChannels[INPUT] * stream_.bufferSize *
         formatBytes( stream_.userFormat );
             
+    const bool first = !pah->inputRead;
     pah->inputRead = true;
     if ( pah->s_rec->read( pulse_in, bytes, &pa_error ) < 0 ) {
       pah->inputRead = false;
@@ -12394,6 +12580,7 @@ void RtApiPulse::callbackEvent( void )
                      stream_.deviceBuffer,
                      stream_.convertInfo[INPUT] );
     }
+    if ( first ) pah->s_rec->gap(); // what was lost before the start is no gap
   }
 
  unlock:
