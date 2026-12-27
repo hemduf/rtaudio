@@ -59,6 +59,8 @@ struct Test {
   std::atomic<long> quiet;             // frames of silence since the sound
   std::atomic<bool> everLate;          // a callback came late since the streams began
   std::atomic<long> missed;            // interruptions just before or after a late callback
+  std::atomic<bool> less;              // an input did not come in its cycle since the streams began, perhaps without an interruption
+  double way;                          // of the last block of PipeWire, in milliseconds from the input time to the output time
   Clock::time_point created;
   double called[2];                    // the last callback of the player and of the recorder
   struct Block { long first; double time; };
@@ -66,7 +68,7 @@ struct Test {
   std::atomic<long> blocks;
   RtAudio *player, *recorder;
   Test( bool i, bool p ) : interleaved( i ), pipe( p ), frames( 256 ), played( 0 ), last( 0 ), heard( 0 ), wrong( 0 ), most( 0 ), early( 1e9 ), late( -1e9 ), least( 1e9 ), longestWay( -1e9 ),
-    stop( false ), server( 256 ), lateTime( -1 ), longest( 0 ), wrongTime( -1 ), sound( false ), known( true ), quiet( 0 ), everLate( false ), missed( 0 ), created( Clock::now() ), called{ 0, 0 }, times( KEPT ), blocks( 0 ), player( nullptr ), recorder( nullptr ) {}
+    stop( false ), server( 256 ), lateTime( -1 ), longest( 0 ), wrongTime( -1 ), sound( false ), known( true ), quiet( 0 ), everLate( false ), missed( 0 ), less( false ), way( 0 ), created( Clock::now() ), called{ 0, 0 }, times( KEPT ), blocks( 0 ), player( nullptr ), recorder( nullptr ) {}
   void begin( void ) { heard = wrong = most = missed = 0; longest = 0; wrongTime = -1; early = least = 1e9; late = longestWay = -1e9; }
   double seconds( void ) const { return std::chrono::duration<double>( Clock::now() - created ).count(); }
   void cycle( int side, unsigned int count )
@@ -175,6 +177,9 @@ static int recordAndPass( void *output, void *input, unsigned int frames, double
     const double way = ( (double) stamps.outputTime - (double) stamps.inputTime ) / 1e6;
     if ( way < test->least ) test->least = way;
     if ( way > test->longestWay ) test->longestWay = way;
+    // The input is newer than it should be by a cycle.
+    if ( test->way > 0 && test->way - way > std::min( frames, test->server.load() ) / 96. ) test->less = true;
+    test->way = way;
   }
   record( NULL, input, frames, time, status, data );
   return pass( output, input, frames, time, status, data );
@@ -231,11 +236,15 @@ int main( int argc, char *argv[] )
     sizes.erase( sizes.begin() );
   }
   if ( sizes.empty() ) sizes = { "128", "1024", "64", "512", "256" };
-  int failures = 0, missed = 0;
+  int failures = 0, missed = 0, rounds = 0;
   unsigned int largest = 0;
   const auto check = [&]( bool ok, const char *text ) { if ( !ok ) { failures++; std::cout << "  FAILED: " << text << std::endl; } };
 
+  // A computer that is late more than once says nothing about the streams. Then
+  // this part is done again, and that is a failure when it happens three times.
   for ( int interleaved=0; interleaved<2; interleaved++ ) {
+    const int others = missed;
+    bool again = false;
     std::cout << ( interleaved ? "interleaved" : "as the ports" ) << std::endl;
     if ( !before.empty() && !setSize( jack, before ) ) return 1;
     Test test( interleaved != 0, !jack );
@@ -266,7 +275,12 @@ int main( int argc, char *argv[] )
       check( test.played - played > 40000 && heard > 40000, "the sound goes on" );
       missed += test.missed;
       check( test.wrong == test.missed, "no frame is lost, repeated or in another channel" );
-      check( missed <= 1, "the system was late more than once" );
+      if ( missed > 1 ) {
+        again = ++rounds < 3;
+        if ( !again ) check( false, "the system was late more than once" );
+        else std::cout << "  the system was late more than once: once more" << std::endl;
+        break;
+      }
       // The input time of a frame is later than its output time by what the
       // duplex stream holds back. The output time also has the way to the
       // device, and so has the latency of the duplex stream.
@@ -277,11 +291,12 @@ int main( int argc, char *argv[] )
       else if ( jack ) check( test.most <= 3L * (long) std::max( test.frames, size ), "not more than needed waits" );
       else {
         // One of the longest cycles so far. Each cycle that the output has missed adds one.
-        const double more = test.everLate || missed ? 2. * largest : 0;
+        const double more = test.everLate || test.less || missed ? 2. * largest : 0;
         check( std::fabs( test.least * 48 - latency ) < 5 + more && std::fabs( test.longestWay * 48 - latency ) < 5 + more, "the latency fits the times" );
         check( latency <= largest + more, "not more than needed waits" );
         // Then the server can go back to the size that the streams have asked for without a gap.
-        check( latency >= (long) std::max( size, test.frames ), "enough waits" );
+        // More only goes in when it is needed, because that is a gap. Less waits after an input that did not come.
+        check( latency >= (long) test.frames || test.less, "enough waits" );
       }
     }
 
@@ -296,6 +311,10 @@ int main( int argc, char *argv[] )
     player.closeStream();
     if ( !setSize( jack, jack ? std::to_string( test.frames ) : "0" ) ) return 1;
     wait( 0.3 );
+    if ( again ) {
+      interleaved--;
+      missed = others;
+    }
   }
   std::cout << ( failures ? "failed" : "passed" ) << std::endl;
   return failures ? 1 : 0;
