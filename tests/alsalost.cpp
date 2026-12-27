@@ -14,6 +14,7 @@
 /******************************************/
 
 #include "RtAudio.h"
+#include "callbackend.h"
 #include "rtaudio_c.h"
 
 #include <alsa/asoundlib.h>
@@ -853,6 +854,12 @@ static void testStall( int directions, int ms, bool lost )
 
 int main()
 {
+  const auto device = []( RtAudio &audio ) { return audio.getDefaultOutputDevice(); };
+  failures += callbackend::test( RtAudio::LINUX_ALSA, device, 1000 );
+  failures += callbackend::testInput( RtAudio::LINUX_ALSA, device, []( RtAudio &audio ) { return audio.getDefaultInputDevice(); } );
+  failures += callbackend::testStopElsewhere( RtAudio::LINUX_ALSA, device );
+  failures += callbackend::testHeld( RtAudio::LINUX_ALSA, device );
+
   for ( int directions = OUTPUT; directions <= ( OUTPUT | INPUT ); directions++ ) {
     std::cout << "loss while the stream runs, directions " << directions << std::endl;
     Events events;

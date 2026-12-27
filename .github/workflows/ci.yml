@@ -81,18 +81,18 @@ jobs:
       run: cd bld-cmake && ctest --output-on-failure --no-tests=error -R 'jackdevices|pulsedevices'
     - name: Lost device and stops (JACK)
       if: matrix.api == 'jack'
-      run: timeout 200 tests/jacklost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
+      run: timeout 300 tests/jacklost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
     - name: Lost device (ALSA)
       if: matrix.api == 'alsa'
       run: timeout 400 bld-cmake/tests/alsalost
     - name: Lost device and stops (PulseAudio)
       if: matrix.api == 'pulse'
-      run: timeout 200 tests/pulselost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
+      run: timeout 300 tests/pulselost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
     - name: Memory of the streams (PulseAudio)
       if: matrix.api == 'pulse'
       run: |
         for t in devicelost streamstops; do g++ -std=c++11 -g -O1 -fsanitize=address -D__LINUX_PULSE__ -I. tests/$t.cpp RtAudio.cpp -o $t-asan -lpulse -lpthread; done
-        timeout 200 tests/pulselost.sh $PWD/devicelost-asan $PWD/streamstops-asan
+        timeout 300 tests/pulselost.sh $PWD/devicelost-asan $PWD/streamstops-asan
     - name: Two clocks (PulseAudio)
       if: matrix.api == 'pulse'
       run: timeout 300 tests/duplexclocks.sh pulse bld-cmake/tests/duplexclocks

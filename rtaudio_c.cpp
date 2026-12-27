@@ -265,6 +265,10 @@ rtaudio_error_t rtaudio_abort_stream(rtaudio_t audio) {
   return end_call(audio, audio->audio->abortStream());
 }
 
+int rtaudio_wait_for_callback_end(rtaudio_t audio, unsigned int milliseconds) {
+  return !!audio->audio->waitForCallbackEnd(milliseconds);
+}
+
 int rtaudio_is_stream_open(rtaudio_t audio) {
   return !!audio->audio->isStreamOpen();
 }

@@ -147,6 +147,16 @@ int test_c() {
         }
     }
 
+    // nothing runs without a stream, so there is nothing to wait for
+    rtaudio_t audio = rtaudio_create( apis[0] );
+    if ( audio ) {
+        if ( rtaudio_wait_for_callback_end( audio, 0 ) != 1 ) {
+            std::cout << "rtaudio_wait_for_callback_end() without a stream\n";
+            exit( 1 );
+        }
+        rtaudio_destroy( audio );
+    }
+
     return 0;
 }
 

@@ -132,6 +132,9 @@ std::string convertCharPointerToStdString(const wchar_t* text)
 //
 // *************************************************** //
 
+// Is there an audio callback of any stream on this thread?
+static thread_local bool inAudioCallback = false;
+
 // The system tells about a lost device on a thread of its own, at any
 // moment, also while the application opens, stops, closes or destroys the
 // stream. The audio callback can ask for the end of its stream. Neither of
@@ -157,8 +160,12 @@ struct RtApi::StreamGuard {
   enum { NONE, UNREAD, READ } timesState; // the times below, only for the thread of the callback
   RtAudio::StreamTimestamps times;        // of the buffers of the callback that runs now
 
-  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false ), timesState( NONE )
+  std::atomic<unsigned long> run;         // number of the last start, raised before the state is STREAM_RUNNING
+  std::atomic<unsigned long> calling[2];  // number of the run whose callback is called now, or 0. See RunScope.
+
+  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false ), timesState( NONE ), run( 0 )
   {
+    calling[0] = calling[1] = 0;
     callbackThread[0] = std::thread::id();
     callbackThread[1] = std::thread::id();
   }
@@ -217,6 +224,36 @@ private:
   CallbackScope( const CallbackScope & );
   CallbackScope &operator=( const CallbackScope & );
   std::atomic<std::thread::id> &thread_;
+};
+
+// Tells waitForCallbackEnd() that the callback of the user can run. It begins
+// before the state is looked at for the last time, and ends when this thread has
+// done what the callback asked for with its result. (With WASAPI the next start
+// waits for that, and with ASIO another thread does it.) So after a stop, either
+// the audio thread sees the new state, or the application sees this. "run" is the
+// number that the guard had when the audio thread began with this buffer: the
+// stream can be stopped and started again since then.
+class RtApi::RunScope {
+public:
+  RunScope( StreamGuard &guard, const std::atomic<StreamState> &state, unsigned long run, int slot = 0 )
+    : calling_( guard.calling[slot] )
+  {
+    calling_ = run;
+    runs_ = state == STREAM_RUNNING && guard.run == run;
+    inAudioCallback = true;
+  }
+  ~RunScope()
+  {
+    inAudioCallback = false;
+    calling_ = 0;
+  }
+  bool runs() const { return runs_; } // or nobody may call the callback of the user
+
+private:
+  RunScope( const RunScope & );
+  RunScope &operator=( const RunScope & );
+  std::atomic<unsigned long> &calling_;
+  bool runs_;
 };
 
 // Exists while the callback of the user runs.
@@ -1172,6 +1209,30 @@ void RtApi :: closeLostStream( StreamGuard &guard, unsigned long stream )
 void RtApi :: reportLostDevice( std::shared_ptr<StreamGuard> guard, unsigned long stream )
 {
   guard->request( guard->lost, stream );
+}
+
+bool RtApi :: waitForCallbackEnd( unsigned int milliseconds )
+{
+  if ( inAudioCallback ) return false; // it would wait for itself, or two callbacks for each other
+  const std::shared_ptr<StreamGuard> guard = guard_;
+  const unsigned long run = guard->run;
+  if ( stream_.state == STREAM_RUNNING && guard->run == run ) return false; // nobody has stopped it
+
+  const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + std::chrono::milliseconds( milliseconds );
+  for ( ;; ) {
+    // Perhaps another thread was just starting that run. Then the one that was
+    // stopped is the run before.
+    const unsigned long stopped = stream_.state == STREAM_RUNNING && guard->run == run ? run - 1 : run;
+    bool over = true;
+    for ( int i=0; i<2; i++ ) {
+      const unsigned long calling = guard->calling[i];
+      if ( calling > 0 && calling <= stopped ) over = false;
+    }
+    if ( over ) return true;
+    if ( std::chrono::steady_clock::now() >= end ) return false;
+    // The audio thread only sets a value, so that it never has to wake anybody.
+    std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+  }
 }
 
 // For the audio callback: the user callback asked for the end of the stream.
@@ -3157,6 +3218,7 @@ RtAudioErrorType RtApiCore :: startStream( void )
     }
   }
 
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
 
  unlock:
@@ -3318,6 +3380,7 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
                                  const AudioBufferList *outBufferList,
                                  const AudioTimeStamp *outputTime )
 {
+  const unsigned long run = guard_->run;
   if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) {
     // Nobody gets this block, and so no gap in it. The devices already run
     // while startStream() is not yet done.
@@ -3337,6 +3400,9 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
   // The end of the sound is counted in the cycles of the output device.
   const bool inputOfTwo = stream_.mode == DUPLEX && handle->id[0] != handle->id[1] && deviceId == handle->id[1];
   if ( inputOfTwo && handle->drainCounter ) return SUCCESS;
+
+  RunScope scopeOfRun( *guard_, stream_.state, run, inputOfTwo ? 1 : 0 );
+  if ( !scopeOfRun.runs() ) return SUCCESS;
 
   // Check if we were draining the stream and signal is finished.
   if ( handle->drainCounter > 3 ) {
@@ -4396,6 +4462,7 @@ RtAudioErrorType RtApiJack :: startStream( void )
     free(ports);
   }
 
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
 
  unlock:
@@ -4590,12 +4657,16 @@ static void jackCopy( JackHandle *handle, int side, unsigned int channels, unsig
 // "written" becomes true when the output ports have got their samples.
 bool RtApiJack :: processBuffer( unsigned long nframes, bool &written )
 {
+  const unsigned long run = guard_->run;
   if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) return SUCCESS;
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiJack::callbackEvent(): the stream is closed ... this shouldn't happen!";
     error( RTAUDIO_WARNING );
     return FAILURE;
   }
+
+  RunScope scopeOfRun( *guard_, stream_.state, run );
+  if ( !scopeOfRun.runs() ) return SUCCESS;
   CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
   JackHandle *handle = (JackHandle *) stream_.apiHandle;
 
@@ -5452,6 +5523,7 @@ RtAudioErrorType RtApiAsio :: startStream()
   handle->drainCounter = 0;
   handle->internalDrain = false;
   ResetEvent( handle->condition );
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
   asioXRun = false;
 
@@ -5543,12 +5615,16 @@ static unsigned __stdcall asioStopStream( void *ptr )
 
 bool RtApiAsio :: callbackEvent( long bufferIndex )
 {
+  const unsigned long run = guard_->run;
   if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) return SUCCESS;
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiAsio::callbackEvent(): the stream is closed ... this shouldn't happen!";
     error( RTAUDIO_WARNING );
     return FAILURE;
   }
+
+  RunScope scopeOfRun( *guard_, stream_.state, run );
+  if ( !scopeOfRun.runs() ) return SUCCESS;
 
   CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
   AsioHandle *handle = (AsioHandle *) stream_.apiHandle;
@@ -7331,6 +7407,7 @@ RtAudioErrorType RtApiWasapi::startStream( void )
   joinStreamThread();
 
   // update stream state
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
 
   // create WASAPI stream thread
@@ -8142,6 +8219,8 @@ void RtApiWasapi::wasapiThread()
         // Execute user callback method
         {
           CallbackScope scope( *guard_ );
+          RunScope scopeOfRun( *guard_, stream_.state, guard_->run ); // a stop waits for this thread
+          if ( !scopeOfRun.runs() ) break;
           TimesScope times( *guard_ );
           callbackResult = callback( stream_.userBuffer[OUTPUT],
                                      stream_.userBuffer[INPUT],
@@ -9478,6 +9557,7 @@ RtAudioErrorType RtApiDs :: startStream()
   handle->drainCounter = 0;
   handle->internalDrain = false;
   ResetEvent( handle->condition );
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
 
  unlock:
@@ -9609,6 +9689,7 @@ RtAudioErrorType RtApiDs :: abortStream()
 
 void RtApiDs :: callbackEvent()
 {
+  const unsigned long run = guard_->run;
   if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) {
     Sleep( 50 ); // sleep 50 milliseconds
     return;
@@ -9619,6 +9700,9 @@ void RtApiDs :: callbackEvent()
     error( RTAUDIO_WARNING );
     return;
   }
+
+  RunScope scopeOfRun( *guard_, stream_.state, run );
+  if ( !scopeOfRun.runs() ) return;
 
   CallbackInfo *info = (CallbackInfo *) &stream_.callbackInfo;
   DsHandle *handle = (DsHandle *) stream_.apiHandle;
@@ -9651,7 +9735,9 @@ void RtApiDs :: callbackEvent()
     int cbReturnValue = callback( stream_.userBuffer[0], stream_.userBuffer[1],
                                   stream_.bufferSize, streamTime, status, info->userData );
     if ( cbReturnValue == 2 ) {
-      stream_.state = STREAM_STOPPING;
+      // A stop can have come first, and its state stays.
+      StreamState running = STREAM_RUNNING;
+      if ( !stream_.state.compare_exchange_strong( running, STREAM_STOPPING ) ) return;
       handle->drainCounter = 2;
       abortStream();
       return;
@@ -10229,13 +10315,12 @@ struct AlsaHandle {
     bool often( void ) const { return ( times[3] > 0 && times[0] - times[3] < 10000000000ull ) || late == 128; }
   } watch;
   bool early; // the last start came soon after the one before
-  std::atomic<unsigned int> starts; // of the stream
 
   AlsaHandle()
 #if _cplusplus >= 201103L
-    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false), starts(0) { xrun[0] = false; xrun[1] = false; }
+    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false) { xrun[0] = false; xrun[1] = false; }
 #else 
-    : synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false), starts(0) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
+    : synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
 #endif
 };
 
@@ -11258,6 +11343,7 @@ RtAudioErrorType RtApiAlsa :: startStream()
     }
   }
 
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
   apiInfo->inputRead = false;
   apiInfo->ahead = 1;
@@ -11265,7 +11351,6 @@ RtAudioErrorType RtApiAlsa :: startStream()
   apiInfo->checks = 16;
   apiInfo->early = false;
   apiInfo->watch.begin( steadyNanoseconds() );
-  apiInfo->starts++;
   apiInfo->runnable = true;
   pthread_cond_signal( &apiInfo->runnable_cv );
 
@@ -11492,7 +11577,7 @@ void RtApiAlsa :: callbackEvent()
 {
   CallbackScope scope( *guard_ );
   AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
-  unsigned int start = apiInfo->starts;
+  unsigned long run = guard_->run;
   if ( stream_.state == STREAM_STOPPED ) {
     MUTEX_LOCK( &stream_.mutex );
     while ( !apiInfo->runnable )
@@ -11502,7 +11587,7 @@ void RtApiAlsa :: callbackEvent()
       MUTEX_UNLOCK( &stream_.mutex );
       return;
     }
-    start = apiInfo->starts;
+    run = guard_->run;
     MUTEX_UNLOCK( &stream_.mutex );
   }
 
@@ -11511,6 +11596,9 @@ void RtApiAlsa :: callbackEvent()
     error( RTAUDIO_WARNING );
     return;
   }
+
+  RunScope scopeOfRun( *guard_, stream_.state, run );
+  if ( !scopeOfRun.runs() ) return;
 
   // Two devices that are not linked begin at different times. So take the
   // first input before the output begins, and before the first callback.
@@ -11548,7 +11636,7 @@ void RtApiAlsa :: callbackEvent()
 
   // The state might change while waiting on a mutex.
   if ( stream_.state == STREAM_STOPPED ) goto unlock;
-  if ( start != apiInfo->starts ) { // stopped and started again since the callback began
+  if ( run != guard_->run ) { // stopped and started again since the callback began
     MUTEX_UNLOCK( &stream_.mutex );
     return;
   }
@@ -12970,6 +13058,7 @@ void RtApiPulse::callbackEvent( void )
 {
   CallbackScope scope( *guard_ );
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
+  unsigned long run = guard_->run;
 
   if ( stream_.state == STREAM_STOPPED ) {
     MUTEX_LOCK( &stream_.mutex );
@@ -12980,6 +13069,7 @@ void RtApiPulse::callbackEvent( void )
       MUTEX_UNLOCK( &stream_.mutex );
       return;
     }
+    run = guard_->run;
     MUTEX_UNLOCK( &stream_.mutex );
   }
 
@@ -12989,6 +13079,9 @@ void RtApiPulse::callbackEvent( void )
     error( RTAUDIO_WARNING );
     return;
   }
+
+  RunScope scopeOfRun( *guard_, stream_.state, run );
+  if ( !scopeOfRun.runs() ) return;
 
   RtAudioCallback callback = stream_.callbackInfo.callback;
   double streamTime = getStreamTime();
@@ -13099,6 +13192,7 @@ RtAudioErrorType RtApiPulse::startStream( void )
   #endif
   */
   
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
 
   pah->inputRead = false;
@@ -13873,6 +13967,7 @@ RtAudioErrorType RtApiOss :: startStream()
   #endif
   */
 
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
 
   // No need to do anything else here ... OSS automatically starts
@@ -14008,6 +14103,7 @@ RtAudioErrorType RtApiOss :: abortStream()
 void RtApiOss :: callbackEvent()
 {
   OssHandle *handle = (OssHandle *) stream_.apiHandle;
+  unsigned long run = guard_->run;
   if ( stream_.state == STREAM_STOPPED ) {
     MUTEX_LOCK( &stream_.mutex );
     pthread_cond_wait( &handle->runnable, &stream_.mutex );
@@ -14015,6 +14111,7 @@ void RtApiOss :: callbackEvent()
       MUTEX_UNLOCK( &stream_.mutex );
       return;
     }
+    run = guard_->run;
     MUTEX_UNLOCK( &stream_.mutex );
   }
 
@@ -14023,6 +14120,9 @@ void RtApiOss :: callbackEvent()
     error( RTAUDIO_WARNING );
     return;
   }
+
+  RunScope scopeOfRun( *guard_, stream_.state, run );
+  if ( !scopeOfRun.runs() ) return;
 
   // Invoke user callback to get fresh output data.
   int doStopStream = 0;
@@ -14897,6 +14997,7 @@ RtAudioErrorType RtApiPipe :: startStream( void )
   {
     finishing = -1;
     asked = 0;
+    guard_->run++;
     stream_.state = STREAM_RUNNING;
     stream_.callbackInfo.isRunning = true;
 
@@ -15372,6 +15473,7 @@ void RtApiPipe :: processInput( void *data )
   RtApiPipe *api = (RtApiPipe *)data;
 
   CallbackScope scope( *api->guard_, 1 ); // perhaps not the thread of the output
+  RunScope scopeOfRun( *api->guard_, api->stream_.state, api->guard_->run, 1 );
 
   pw_buffer *input = pw_stream_dequeue_buffer( api->input );
 
@@ -15419,7 +15521,7 @@ void RtApiPipe :: processInput( void *data )
     api->fifo.push( source, frames, time, -pipeDelay( time, api->stream_.sampleRate ) );
   }
 
-  else if ( frames && !api->finished() )
+  else if ( frames && !api->finished() && scopeOfRun.runs() )
   {
     CallbackInfo &info = api->stream_.callbackInfo;
 
@@ -15453,6 +15555,7 @@ void RtApiPipe :: processOutput( void *data )
   RtApiPipe *api = (RtApiPipe *)data;
 
   CallbackScope scope( *api->guard_ );
+  RunScope scopeOfRun( *api->guard_, api->stream_.state, api->guard_->run );
 
   pw_buffer *output = pw_stream_dequeue_buffer( api->output );
 
@@ -15499,7 +15602,7 @@ void RtApiPipe :: processOutput( void *data )
 
   int result = 0;
 
-  if ( frames && api->finished() )
+  if ( frames && ( api->finished() || !scopeOfRun.runs() ) )
   {
     memset( samples, 0, frames * size * channels );
   }

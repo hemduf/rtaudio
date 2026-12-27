@@ -227,7 +227,7 @@ run_case output start unplug_reuse
 if [ -n "$stops" ]; then
   echo "== stops"
   plug
-  "$stops" pipe 10 lost.sink 3>&- || failures=$((failures + 1))
+  "$stops" pipe 10 lost.sink -lost.source 3>&- || failures=$((failures + 1))
   unplug
 fi
 run_case output running stop_server

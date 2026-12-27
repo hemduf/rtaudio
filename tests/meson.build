@@ -24,7 +24,7 @@ formats = executable('formats', 'formats.cpp', dependencies: rtaudio_dep)
 
 if alsa_dep.found()
 	alsalost = executable('alsalost', 'alsalost.cpp', dependencies: [rtaudio_dep, alsa_dep, compiler.find_library('dl', required: false)])
-	test('ALSA device loss', alsalost)
+	test('ALSA device loss', alsalost, timeout: 400)
 endif
 
 # These two stand in front of the functions of the library, which works like this

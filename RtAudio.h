@@ -804,6 +804,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     An RTAUDIO_SYSTEM_ERROR is returned if an error occurs during
     processing.  An RTAUDIO_WARNING is returned if a stream is not
     open or is already stopped.
+    The callback can still run when this function returns: see
+    waitForCallbackEnd().
   */
   RtAudioErrorType stopStream( void );
 
@@ -812,8 +814,65 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     An RTAUDIO_SYSTEM_ERROR is returned if an error occurs during
     processing.  An RTAUDIO_WARNING is returned if a stream is not
     open or is already stopped.
+    The callback can still run when this function returns: see
+    waitForCallbackEnd().
   */
   RtAudioErrorType abortStream( void );
+
+  //! Waits after a stop until the audio callback no longer runs, but not longer than the given time.
+  /*!
+    With ALSA, PulseAudio, DirectSound and OSS, the callback can still run when
+    stopStream() or abortStream() has returned.  After a quick start, its block
+    and its result can become a part of the new run.  An application that frees
+    or changes what its callback uses, or that starts the stream again, calls
+    this function after the stop and from the same thread:
+
+    \code
+    audio.stopStream();
+    if ( audio.waitForCallbackEnd( 200 ) ) audio.startStream();
+    \endcode
+
+    It returns true when no callback of the run that was stopped is running, and
+    none can begin before the next start.  It returns false
+    - when the time has passed, for example because the callback does not return.
+      Then the callback can still run: do not free what it uses, and do not start
+      the stream.  closeStream() and the destructor wait for it without a limit;
+    - when the stream runs, because nobody has stopped it, or because another
+      thread has started it again before this call;
+    - at once in an audio callback, also in that of another stream (that of
+      another stream is not known with Web Audio).
+
+    The limit is that of this function only.  With CoreAudio, JACK, WASAPI,
+    PipeWire and Web Audio, the stop itself waits for the callback, and with
+    DirectSound stopStream() does for a stream with an output, but abortStream()
+    does not.
+
+    The function takes no lock.  Other threads can use the stream while it
+    waits, but the RtAudio object must exist until it has returned.  If another
+    thread starts the stream meanwhile, the answer is about the run before.  It
+    looks once in each millisecond, or as often as the system can, and at least
+    once.  The audio thread can be about to see the stop at that moment, so with
+    a time of 0 the answer can be false although no callback comes any more.
+
+    When the callback ends the stream with its result, isStreamRunning() returns
+    false a little before all of that is done.  So call this function then as
+    well, before the next start.
+
+    Known faults with other APIs, hemduf/nativeui#2324:
+    - OSS: a start just after the stop can leave the stream without callbacks,
+      and closeStream() just after the stop can wait forever.
+    - DirectSound: when the callback returns 1 or 2 during a stop, stopStream()
+      can wait forever.  After a callback that returned 2, a start is refused
+      until stopStream() has been called.
+    - ASIO: when the callback returns 1 or 2 during or before a stop, the stop
+      can take more than a second, the next start can be refused, or the new run
+      can be stopped.
+
+    With ASIO the function was not run, because that needs a driver.  It knows
+    the callback of the application, but not what the driver still does after
+    the stop.
+  */
+  bool waitForCallbackEnd( unsigned int milliseconds );
 
   //! Retrieve the error message corresponding to the last error or warning condition.
   /*!
@@ -1085,6 +1144,7 @@ public:
   virtual RtAudioErrorType startStream( void ) = 0;
   virtual RtAudioErrorType stopStream( void ) = 0;
   virtual RtAudioErrorType abortStream( void ) = 0;
+  bool waitForCallbackEnd( unsigned int milliseconds );
   const std::string &getErrorText(void) const { return errorText_; }
   long getStreamLatency( void );
   long getStreamOutputLatency( void ) const { return ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) ? (long) stream_.latency[0] : 0; }
@@ -1104,6 +1164,7 @@ protected:
   struct StreamGuard;
   class StreamLock;
   class CallbackScope;
+  class RunScope;
   class TimesScope;
 
   static const unsigned int MAX_SAMPLE_RATES;
@@ -1259,6 +1320,7 @@ inline void RtAudio :: closeStream( void ) { return rtapi_->closeStream(); }
 inline RtAudioErrorType RtAudio :: startStream( void ) { return rtapi_->startStream(); }
 inline RtAudioErrorType RtAudio :: stopStream( void )  { return rtapi_->stopStream(); }
 inline RtAudioErrorType RtAudio :: abortStream( void ) { return rtapi_->abortStream(); }
+inline bool RtAudio :: waitForCallbackEnd( unsigned int milliseconds ) { return rtapi_->waitForCallbackEnd( milliseconds ); }
 inline const std::string &RtAudio::getErrorText(void) { return rtapi_->getErrorText(); }
 inline bool RtAudio :: isStreamOpen( void ) const { return rtapi_->isStreamOpen(); }
 inline bool RtAudio :: isStreamRunning( void ) const { return rtapi_->isStreamRunning(); }

@@ -322,6 +322,11 @@ RTAUDIOAPI rtaudio_error_t rtaudio_stop_stream(rtaudio_t audio);
 //! input/output queue.  See \ref RtAudio::abortStream().
 RTAUDIOAPI rtaudio_error_t rtaudio_abort_stream(rtaudio_t audio);
 
+//! Waits after a stop until the callback no longer runs, but not longer
+//! than the given time.  Returns 1 if it does not, and 0 otherwise.  See
+//! \ref RtAudio::waitForCallbackEnd().
+RTAUDIOAPI int rtaudio_wait_for_callback_end(rtaudio_t audio, unsigned int milliseconds);
+
 //! Returns 1 if a stream is open and false if not.  See \ref RtAudio::isStreamOpen().
 RTAUDIOAPI int rtaudio_is_stream_open(rtaudio_t audio);
 
