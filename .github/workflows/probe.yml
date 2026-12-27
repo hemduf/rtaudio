@@ -1,0 +1,12 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 8
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-22.04] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        cd base; ldd --version | head -1; g++ -std=c++11 -O2 -fPIC -DINSIDE main.cpp lib.cpp -o in -ldl -lpthread; g++ -std=c++11 -O2 main.cpp -o out -ldl -lpthread -rdynamic; g++ -std=c++11 -O2 -fPIC -shared lib.cpp -o lib.so
+        echo "RESULT in the program"; ./in | sed 's/^/RESULT/'; echo "RESULT loaded at run time"; ./out ./lib.so | sed 's/^/RESULT/'
