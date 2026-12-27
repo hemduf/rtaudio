@@ -1,0 +1,27 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 25
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04], v: [old, new], n: [1, 2, 3] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null
+        set +e; mkdir -p b; python3 base/jump.py ${{matrix.v}}
+        F="-std=c++11 -O2 -I. -D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3) -lpthread"
+        g++ $F tests/streamchain.cpp RtAudio.cpp -o b/streamchain $L
+        python3 - <<'P'
+        s=open('tests/streamtimes.sh').read()
+        a=s.index('  run test.sink test.source\n'); s=s[:a]+s[a:].replace('  run test.sink test.source\n','',1)
+        a=s.index('  # Before 1.4, PipeWire'); b=s.index('  # The program calls the two directions')
+        s=s[:a]+'  for i in $(seq 24); do chain 256 128 256 128 256 128 256 128 256 128; done\n'+s[b:]
+        s=s.replace('timeout 100 "$chain"','timeout 100 "$chain"')
+        open('tests/chain.sh','w').write(s)
+        P
+        chmod +x tests/chain.sh; for i in 1 2; do (while :; do :; done) & done
+        timeout 1100 dbus-run-session -- tests/chain.sh pipe true $PWD/b/streamchain > out.txt 2>&1
+        echo "RESULT parts $(grep -c 'frames heard' out.txt), once more $(grep -c 'once more' out.txt)"
+        grep 'FAILED:' out.txt | sort | uniq -c | sed 's/^/RESULT/'
+        grep -B1 -A14 'FAILED: enough waits' out.txt | cut -c1-260; exit 0
