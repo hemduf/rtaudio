@@ -312,6 +312,11 @@ enum RtAudioErrorType {
     destroy the RtAudio object.  If another thread destroys the object at
     that moment, it waits until the callback has returned, so the callback
     must not wait for that thread.
+
+    Other errors are reported by the function that fails, which can still
+    hold the lock of its stream.  If the callback then starts, stops or
+    closes another stream, no thread may do the same the other way round:
+    both would wait forever.
  */
 typedef std::function<void(RtAudioErrorType type,
                            const std::string &errorText )>
@@ -788,6 +793,10 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     stderr).  The audio callback should not call this function.  With
     WASAPI, JACK, ALSA, PulseAudio and PipeWire it then does nothing and gives
     an RTAUDIO_WARNING.
+
+    It waits until the audio callback has ended.  Do not close a stream in
+    the callback of another one: two callbacks that close the streams of
+    each other wait forever.
   */
   void closeStream( void );
 
@@ -796,6 +805,11 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     An RTAUDIO_SYSTEM_ERROR is returned if an error occurs during
     processing. An RTAUDIO_WARNING is returned if a stream is not open
     or is already running.
+
+    With ALSA, it waits as stopStream() does if the callback that has
+    stopped the stream still runs.  An audio callback that calls it never
+    waits: if another thread starts, stops or closes the stream at that
+    moment, the stream is not started and an RTAUDIO_WARNING is returned.
   */
   RtAudioErrorType startStream( void );
 
@@ -804,6 +818,19 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     An RTAUDIO_SYSTEM_ERROR is returned if an error occurs during
     processing.  An RTAUDIO_WARNING is returned if a stream is not
     open or is already stopped.
+
+    With ALSA, stopStream() and abortStream() also wait until the audio
+    callback has ended if it runs at that moment.  So none runs when they
+    have returned, unless a callback has started the stream again.  They
+    do not return if the callback never ends.  Do not hold a lock that the
+    callback or the error callback needs when you call them.
+
+    An audio callback of this or another stream that calls them never
+    waits, so the callback of this stream can still run when they have
+    returned to it.  If another thread starts, stops or closes the stream
+    at that moment, they return at once and the stream is stopped a little
+    later, but not if it was started again until then.  No callback
+    begins meanwhile, but isStreamRunning() can still be true.
   */
   RtAudioErrorType stopStream( void );
 
@@ -811,7 +838,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   /*!
     An RTAUDIO_SYSTEM_ERROR is returned if an error occurs during
     processing.  An RTAUDIO_WARNING is returned if a stream is not
-    open or is already stopped.
+    open or is already stopped.  For the audio callback the same holds
+    as with stopStream().
   */
   RtAudioErrorType abortStream( void );
 
@@ -1225,6 +1253,12 @@ protected:
 
   //! Protected common error method to allow global control over error handling.
   RtAudioErrorType error( RtAudioErrorType type );
+
+  //! The same for a warning of a function that two threads can call at the same moment.
+  RtAudioErrorType warning( const char *text );
+
+  //! Ends a run of the stream, if it is still the last one.
+  void endRun( unsigned long run, bool discard );
 
   /*!
     Protected method used to perform format, channel number, and/or interleaving

@@ -126,6 +126,87 @@ std::string convertCharPointerToStdString(const wchar_t* text)
   #define MUTEX_UNLOCK(A)     pthread_mutex_unlock(A)
 #endif
 
+#if defined(__LINUX_ALSA__)
+#include <semaphore.h>
+
+// True on a thread that is in an audio callback, of any stream and any API.
+static thread_local bool inAudioCallback = false;
+
+// Lets the functions that stop or start a stream wait for its callback. The
+// mutex is that of the stream, and the condition the one for which its thread
+// waits when the stream is stopped. The caller holds the lock of the stream.
+struct CallbackMark {
+  bool calling; // from before the callback of the user until all that its result asks for is done
+  CallbackMark() : calling( false ) {}
+
+  // No callback begins when the stream is stopped, but one can still run. This
+  // waits for it, so that the application can free or change what it uses. An
+  // audio callback never waits, neither for itself nor for another one.
+  void wait( pthread_mutex_t *mutex, pthread_cond_t *condition )
+  {
+    if ( inAudioCallback ) return;
+    MUTEX_LOCK( mutex );
+    while ( calling ) pthread_cond_wait( condition, mutex );
+    MUTEX_UNLOCK( mutex );
+  }
+
+  struct Scope {
+    pthread_mutex_t *mutex;
+    pthread_cond_t *condition;
+    CallbackMark *mark; // or null, as long as there is no callback
+    ~Scope()
+    {
+      if ( !mark ) return;
+      MUTEX_LOCK( mutex );
+      mark->calling = false;
+      pthread_cond_signal( condition );
+      MUTEX_UNLOCK( mutex );
+    }
+    // With the mutex locked, and since then the state was seen as running.
+    void begin( CallbackMark &which )
+    {
+      mark = &which;
+      which.calling = true;
+    }
+  };
+};
+#endif
+
+// Wakes the thread of a guard, see below. The audio callback does it too.
+class WorkSignal {
+public:
+#if defined(__LINUX_ALSA__) // without a lock
+  WorkSignal() { sem_init( &semaphore_, 0, 0 ); }
+  ~WorkSignal() { sem_destroy( &semaphore_ ); }
+  void post() { sem_post( &semaphore_ ); }
+  void wait() { while ( sem_wait( &semaphore_ ) != 0 ) {} } // a signal of the system can end it
+
+private:
+  sem_t semaphore_;
+#else
+  WorkSignal() : posted_( false ) {}
+  void post()
+  {
+    std::lock_guard<std::mutex> lock( mutex_ );
+    posted_ = true;
+    condition_.notify_one();
+  }
+  void wait()
+  {
+    std::unique_lock<std::mutex> lock( mutex_ );
+    condition_.wait( lock, [this] { return posted_; } );
+    posted_ = false;
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable condition_;
+  bool posted_;
+#endif
+  WorkSignal( const WorkSignal & );
+  WorkSignal &operator=( const WorkSignal & );
+};
+
 // *************************************************** //
 //
 // Work on the open stream that another thread asks for.
@@ -148,16 +229,18 @@ struct RtApi::StreamGuard {
   std::atomic<std::thread::id> callbackThread[2]; // threads that are in the audio callback now
 
   std::thread worker;
-  std::mutex workMutex;             // guards the members below, and is held only to read or write them
-  std::condition_variable work;
-  unsigned long lost;               // number of the stream whose device is gone, or 0
-  unsigned long finished;           // number of the stream whose callback asked for the end, or 0
-  bool quit;
+  WorkSignal work;                  // after a change of one of the next four
+  std::atomic<unsigned long> lost;     // number of the stream whose device is gone, or 0
+  std::atomic<unsigned long> finished; // number of the stream whose callback asked for the end, or 0
+  std::atomic<unsigned long> noted;    // twice the number of a run that a callback has ended, and one more to discard what is left
+  std::atomic<bool> quit;
+  std::atomic<unsigned long> run;      // number of the last start, also over more than one stream
 
   enum { NONE, UNREAD, READ } timesState; // the times below, only for the thread of the callback
   RtAudio::StreamTimestamps times;        // of the buffers of the callback that runs now
+  std::mutex textMutex;                   // held while warning() writes the text
 
-  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false ), timesState( NONE )
+  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), noted( 0 ), quit( false ), run( 0 ), timesState( NONE )
   {
     callbackThread[0] = std::thread::id();
     callbackThread[1] = std::thread::id();
@@ -182,12 +265,18 @@ struct RtApi::StreamGuard {
     return times;
   }
 
-  void request( unsigned long &what, unsigned long number )
+  void request( std::atomic<unsigned long> &what, unsigned long number )
   {
-    std::lock_guard<std::mutex> lock( workMutex );
-    if ( number > what ) what = number; // a late notice about an earlier stream hides nothing
-    work.notify_one();
+    unsigned long last = what;
+    while ( number > last && !what.compare_exchange_weak( last, number ) ) {} // a late notice about an earlier stream hides nothing
+    work.post();
   }
+
+  // For an audio callback that finds the lock taken. It waits for nothing, and
+  // the thread of this guard ends the run as soon as it gets the lock, unless
+  // it has ended until then. No callback of this run begins meanwhile.
+  void noteStop( unsigned long number, bool discard ) { request( noted, 2 * number + discard ); }
+  bool isNoted() const { return noted / 2 == run && run > 0; }
 };
 
 // Held by the functions that control the stream. The audio callback may
@@ -198,6 +287,19 @@ public:
   explicit StreamLock( const std::shared_ptr<StreamGuard> &guard )
     : guard_( guard ), locked_( !guard->inCallback() ) { if ( locked_ ) guard_->mutex.lock(); }
   ~StreamLock() { if ( locked_ ) guard_->mutex.unlock(); }
+
+#if defined(__LINUX_ALSA__)
+  // For the functions that start and stop a stream. They hold the lock until
+  // they return, also while they wait for the callback. So an audio callback,
+  // of this or another stream, never waits for the lock: it only tries it.
+  enum Try { TRY };
+  StreamLock( const std::shared_ptr<StreamGuard> &guard, Try ) : guard_( guard ), locked_( true )
+  {
+    if ( inAudioCallback ) locked_ = guard_->mutex.try_lock();
+    else guard_->mutex.lock();
+  }
+  bool isLocked() const { return locked_; }
+#endif
 
 private:
   StreamLock( const StreamLock & );
@@ -210,13 +312,29 @@ private:
 class RtApi::CallbackScope {
 public:
   explicit CallbackScope( StreamGuard &guard, int slot = 0 )
-    : thread_( guard.callbackThread[slot] ) { thread_ = std::this_thread::get_id(); }
-  ~CallbackScope() { thread_ = std::thread::id(); }
+    : thread_( guard.callbackThread[slot] )
+  {
+    thread_ = std::this_thread::get_id();
+#if defined(__LINUX_ALSA__)
+    before_ = inAudioCallback;
+    inAudioCallback = true;
+#endif
+  }
+  ~CallbackScope()
+  {
+    thread_ = std::thread::id();
+#if defined(__LINUX_ALSA__)
+    inAudioCallback = before_;
+#endif
+  }
 
 private:
   CallbackScope( const CallbackScope & );
   CallbackScope &operator=( const CallbackScope & );
   std::atomic<std::thread::id> &thread_;
+#if defined(__LINUX_ALSA__)
+  bool before_;
+#endif
 };
 
 // Exists while the callback of the user runs.
@@ -482,6 +600,7 @@ public:
   
   void probeDevices( void ) override;
   RtAudioErrorType streamFailed( int result );
+  void waitForCallback( void );
   bool probeDeviceInfo( RtAudio::DeviceInfo &info, std::string name );
   bool probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels, 
                         unsigned int firstChannel, unsigned int sampleRate,
@@ -1082,11 +1201,8 @@ void RtApi :: detachGuard( void )
     std::lock_guard<std::recursive_mutex> lock( guard_->mutex );
     guard_->api = 0;
   }
-  {
-    std::lock_guard<std::mutex> lock( guard_->workMutex );
-    guard_->quit = true;
-    guard_->work.notify_one();
-  }
+  guard_->quit = true;
+  guard_->work.post();
   if ( !guard_->worker.joinable() ) return;
   if ( guard_->worker.get_id() == std::this_thread::get_id() ) guard_->worker.detach();
   else guard_->worker.join();
@@ -1124,15 +1240,9 @@ void RtApi :: runWorker( std::shared_ptr<StreamGuard> guard )
 #endif
 
   for ( ;; ) {
-    unsigned long lost, finished;
-    {
-      std::unique_lock<std::mutex> lock( guard->workMutex );
-      guard->work.wait( lock, [&guard] { return guard->quit || guard->lost || guard->finished; } );
-      if ( guard->quit ) return;
-      lost = guard->lost;
-      finished = guard->finished;
-      guard->lost = guard->finished = 0;
-    }
+    guard->work.wait();
+    if ( guard->quit ) return;
+    const unsigned long lost = guard->lost.exchange( 0 ), finished = guard->finished.exchange( 0 );
 
     if ( finished ) {
       // The application may be faster and stop, start, close or destroy the
@@ -1142,8 +1252,31 @@ void RtApi :: runWorker( std::shared_ptr<StreamGuard> guard )
       if ( api && guard->stream == finished && api->stream_.state == STREAM_STOPPING )
         api->stopStream();
     }
+    if ( guard->isNoted() ) {
+      std::lock_guard<std::recursive_mutex> lock( guard->mutex );
+      const unsigned long noted = guard->noted;
+      if ( guard->api ) guard->api->endRun( noted / 2, noted % 2 );
+    }
     if ( lost ) closeLostStream( *guard, lost );
   }
+}
+
+// Ends one run of the stream, and no other one: for the result of a callback,
+// and for a stop that was noted. If that run has ended already, there is
+// nothing to do or to report.
+void RtApi :: endRun( unsigned long run, bool discard )
+{
+#if defined(__LINUX_ALSA__)
+  StreamLock lock( guard_, StreamLock::TRY );
+  if ( !lock.isLocked() ) guard_->noteStop( run, discard );
+  else if ( run == guard_->run && stream_.state == STREAM_RUNNING ) {
+    if ( discard ) abortStream();
+    else stopStream();
+  }
+#else
+  (void) run;
+  (void) discard;
+#endif
 }
 
 // Closes the stream of a lost device and reports it, once.
@@ -10165,7 +10298,6 @@ struct AlsaHandle {
   bool synchronized;
   bool xrun[2];
   pthread_cond_t runnable_cv;
-  bool runnable;
   bool inputRead; // the user buffer has the input of the last read, and nothing was read after it
   int ahead; // buffers of silence that the output of a duplex stream still needs before its first one
   int reserve; // what "ahead" was at the start, or zero if that is not known yet
@@ -10229,13 +10361,13 @@ struct AlsaHandle {
     bool often( void ) const { return ( times[3] > 0 && times[0] - times[3] < 10000000000ull ) || late == 128; }
   } watch;
   bool early; // the last start came soon after the one before
-  std::atomic<unsigned int> starts; // of the stream
+  CallbackMark mark;
 
   AlsaHandle()
 #if _cplusplus >= 201103L
-    :handles{nullptr, nullptr}, synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false), starts(0) { xrun[0] = false; xrun[1] = false; }
+    :handles{nullptr, nullptr}, synchronized(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false) { xrun[0] = false; xrun[1] = false; }
 #else 
-    : synchronized(false), runnable(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false), starts(0) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
+    : synchronized(false), inputRead(false), ahead(1), reserve(0), checks(0), early(false) { handles[0] = NULL; handles[1] = NULL; xrun[0] = false; xrun[1] = false; }
 #endif
 };
 
@@ -11099,7 +11231,6 @@ bool RtApiAlsa :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
       // condition variable (as closeStream does).
       stream_.callbackInfo.isRunning = false;
       MUTEX_LOCK( &stream_.mutex );
-      apiInfo->runnable = true;
       pthread_cond_signal( &apiInfo->runnable_cv );
       MUTEX_UNLOCK( &stream_.mutex );
       pthread_join( stream_.callbackInfo.thread, NULL );
@@ -11160,10 +11291,7 @@ void RtApiAlsa :: closeStream()
   AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
   stream_.callbackInfo.isRunning = false;
   MUTEX_LOCK( &stream_.mutex );
-  if ( stream_.state == STREAM_STOPPED ) {
-    apiInfo->runnable = true;
-    pthread_cond_signal( &apiInfo->runnable_cv );
-  }
+  pthread_cond_signal( &apiInfo->runnable_cv ); // the thread also waits when a stop was noted
   MUTEX_UNLOCK( &stream_.mutex );
   pthread_join( stream_.callbackInfo.thread, NULL );
 
@@ -11208,18 +11336,24 @@ void RtApiAlsa :: closeStream()
   clearStreamInfo();
 }
 
+void RtApiAlsa :: waitForCallback()
+{
+  AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
+  if ( apiInfo ) apiInfo->mark.wait( &stream_.mutex, &apiInfo->runnable_cv );
+}
+
 RtAudioErrorType RtApiAlsa :: startStream()
 {
   // This method calls snd_pcm_prepare if the device isn't already in that state.
 
-  StreamLock lock( guard_ );
+  StreamLock lock( guard_, StreamLock::TRY );
+  if ( !lock.isLocked() ) // only an audio callback, which must not wait
+    return warning( "RtApiAlsa::startStream(): another thread starts, stops or closes the stream at this moment!" );
   if ( stream_.state != STREAM_STOPPED ) {
-    if ( stream_.state == STREAM_RUNNING )
-      errorText_ = "RtApiAlsa::startStream(): the stream is already running!";
-    else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
-      errorText_ = "RtApiAlsa::startStream(): the stream is stopping or closed!";
-    return error( RTAUDIO_WARNING );
+    return warning( stream_.state == STREAM_RUNNING ? "RtApiAlsa::startStream(): the stream is already running!"
+                                                    : "RtApiAlsa::startStream(): the stream is stopping or closed!" );
   }
+  waitForCallback(); // the one that has stopped the stream can still run
 
   MUTEX_LOCK( &stream_.mutex );
 
@@ -11258,6 +11392,7 @@ RtAudioErrorType RtApiAlsa :: startStream()
     }
   }
 
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
   apiInfo->inputRead = false;
   apiInfo->ahead = 1;
@@ -11265,8 +11400,6 @@ RtAudioErrorType RtApiAlsa :: startStream()
   apiInfo->checks = 16;
   apiInfo->early = false;
   apiInfo->watch.begin( steadyNanoseconds() );
-  apiInfo->starts++;
-  apiInfo->runnable = true;
   pthread_cond_signal( &apiInfo->runnable_cv );
 
  unlock:
@@ -11278,13 +11411,18 @@ RtAudioErrorType RtApiAlsa :: startStream()
 
 RtAudioErrorType RtApiAlsa :: stopStream()
 {
-  StreamLock lock( guard_ );
-  if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
-    if ( stream_.state == STREAM_STOPPED )
-      errorText_ = "RtApiAlsa::stopStream(): the stream is already stopped!";
-    else if ( stream_.state == STREAM_CLOSED )
-      errorText_ = "RtApiAlsa::stopStream(): the stream is closed!";
-    return error( RTAUDIO_WARNING );
+  StreamLock lock( guard_, StreamLock::TRY );
+  const unsigned long run = guard_->run;
+  const StreamState state = stream_.state;
+  if ( state != STREAM_RUNNING && state != STREAM_STOPPING ) {
+    const RtAudioErrorType result = warning( state == STREAM_STOPPED ? "RtApiAlsa::stopStream(): the stream is already stopped!"
+                                                                     : "RtApiAlsa::stopStream(): the stream is closed!" );
+    if ( lock.isLocked() ) waitForCallback(); // it can be the one that has stopped the stream
+    return result;
+  }
+  if ( !lock.isLocked() ) { // only an audio callback, which must not wait
+    guard_->noteStop( run, false );
+    return RTAUDIO_NO_ERROR;
   }
 
   stream_.state = STREAM_STOPPED;
@@ -11315,22 +11453,27 @@ RtAudioErrorType RtApiAlsa :: stopStream()
   }
 
  unlock:
-  apiInfo->runnable = false; // fixes high CPU usage when stopped
   MUTEX_UNLOCK( &stream_.mutex );
 
-  if ( result < 0 ) return streamFailed( result );
-  return RTAUDIO_NO_ERROR;
+  const RtAudioErrorType failure = result < 0 ? streamFailed( result ) : RTAUDIO_NO_ERROR;
+  waitForCallback();
+  return failure;
 }
 
 RtAudioErrorType RtApiAlsa :: abortStream()
 {
-  StreamLock lock( guard_ );
-  if ( stream_.state != STREAM_RUNNING ) {
-    if ( stream_.state == STREAM_STOPPED )
-      errorText_ = "RtApiAlsa::abortStream(): the stream is already stopped!";
-    else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
-      errorText_ = "RtApiAlsa::abortStream(): the stream is stopping or closed!";
-    return error( RTAUDIO_WARNING );
+  StreamLock lock( guard_, StreamLock::TRY );
+  const unsigned long run = guard_->run;
+  const StreamState state = stream_.state;
+  if ( state != STREAM_RUNNING ) {
+    const RtAudioErrorType result = warning( state == STREAM_STOPPED ? "RtApiAlsa::abortStream(): the stream is already stopped!"
+                                                                     : "RtApiAlsa::abortStream(): the stream is stopping or closed!" );
+    if ( lock.isLocked() ) waitForCallback(); // it can be the one that has stopped the stream
+    return result;
+  }
+  if ( !lock.isLocked() ) { // only an audio callback, which must not wait
+    guard_->noteStop( run, true );
+    return RTAUDIO_NO_ERROR;
   }
 
   stream_.state = STREAM_STOPPED;
@@ -11358,11 +11501,11 @@ RtAudioErrorType RtApiAlsa :: abortStream()
   }
 
  unlock:
-  apiInfo->runnable = false; // fixes high CPU usage when stopped
   MUTEX_UNLOCK( &stream_.mutex );
 
-  if ( result < 0 ) return streamFailed( result );
-  return RTAUDIO_NO_ERROR;
+  const RtAudioErrorType failure = result < 0 ? streamFailed( result ) : RTAUDIO_NO_ERROR;
+  waitForCallback();
+  return failure;
 }
 
 // The result of a function that could not control the stream.
@@ -11492,29 +11635,26 @@ void RtApiAlsa :: callbackEvent()
 {
   CallbackScope scope( *guard_ );
   AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
-  unsigned int start = apiInfo->starts;
-  if ( stream_.state == STREAM_STOPPED ) {
-    MUTEX_LOCK( &stream_.mutex );
-    while ( !apiInfo->runnable )
-      pthread_cond_wait( &apiInfo->runnable_cv, &stream_.mutex );
 
-    if ( stream_.state != STREAM_RUNNING ) {
-      MUTEX_UNLOCK( &stream_.mutex );
-      return;
-    }
-    start = apiInfo->starts;
+  CallbackMark::Scope call = { &stream_.mutex, &apiInfo->runnable_cv, NULL };
+
+  MUTEX_LOCK( &stream_.mutex );
+  while ( stream_.callbackInfo.isRunning && ( stream_.state == STREAM_STOPPED || guard_->isNoted() ) )
+    pthread_cond_wait( &apiInfo->runnable_cv, &stream_.mutex );
+
+  // The state is the one of this moment until the mark is set, so no callback
+  // begins after waitForCallback().
+  if ( stream_.state != STREAM_RUNNING || guard_->isNoted() ) {
     MUTEX_UNLOCK( &stream_.mutex );
-  }
-
-  if ( stream_.state == STREAM_CLOSED ) {
-    errorText_ = "RtApiAlsa::callbackEvent(): the stream is closed ... this shouldn't happen!";
-    error( RTAUDIO_WARNING );
     return;
   }
+  const unsigned long run = guard_->run;
 
   // Two devices that are not linked begin at different times. So take the
   // first input before the output begins, and before the first callback.
   const bool inputOnly = stream_.mode == DUPLEX && !apiInfo->synchronized && apiInfo->ahead > 0 && !apiInfo->inputRead;
+  if ( !inputOnly ) call.begin( apiInfo->mark );
+  MUTEX_UNLOCK( &stream_.mutex );
 
   int doStopStream = 0;
   if ( !inputOnly ) {
@@ -11540,18 +11680,18 @@ void RtApiAlsa :: callbackEvent()
   }
 
   if ( doStopStream == 2 ) {
-    abortStream();
+    endRun( run, true );
     return;
   }
 
   MUTEX_LOCK( &stream_.mutex );
 
   // The state might change while waiting on a mutex.
-  if ( stream_.state == STREAM_STOPPED ) goto unlock;
-  if ( start != apiInfo->starts ) { // stopped and started again since the callback began
+  if ( run != guard_->run ) { // stopped and started again since the callback began
     MUTEX_UNLOCK( &stream_.mutex );
     return;
   }
+  if ( stream_.state == STREAM_STOPPED || guard_->isNoted() ) goto unlock;
 
   int result;
   char *buffer;
@@ -11811,7 +11951,7 @@ void RtApiAlsa :: callbackEvent()
   MUTEX_UNLOCK( &stream_.mutex );
 
   if ( !inputOnly ) RtApi::tickStreamTime();
-  if ( doStopStream == 1 ) this->stopStream();
+  if ( doStopStream == 1 ) endRun( run, false );
   return;
 
  beginAgain:
@@ -16061,6 +16201,20 @@ RtAudioErrorType RtApi :: error( RtAudioErrorType type )
   else
     std::cerr << '\n' << errorText_ << "\n\n";
   return type;
+}
+
+// The same for a warning of a function that the callback of the stream and
+// another thread can call at the same moment.
+RtAudioErrorType RtApi :: warning( const char *text )
+{
+  {
+    std::lock_guard<std::mutex> lock( guard_->textMutex );
+    errorText_ = text;
+  }
+  if ( !showWarnings_ ) return RTAUDIO_WARNING;
+  if ( errorCallback_ ) errorCallback_( RTAUDIO_WARNING, text );
+  else std::cerr << '\n' << text << "\n\n";
+  return RTAUDIO_WARNING;
 }
 
 /*
