@@ -1,0 +1,15 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy: { fail-fast: false, matrix: { n: [1, 2, 3, 4] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpulse-dev pulseaudio pulseaudio-utils >/dev/null
+        set +e; g++ -std=c++11 -O2 -I. -D__LINUX_PULSE__ tests/duplexclocks.cpp RtAudio.cpp -o duplexclocks -lpulse -lpulse-simple -lpthread || exit 1
+        for k in 1 2 3 4; do (for i in $(seq 15); do timeout 60 tests/duplexclocks.sh pulse $PWD/duplexclocks 0 20 256 300; done > out$k 2>&1) & done; wait
+        cat out? | grep '^0 ppm' | grep -o 'up to [0-9.]* s; [0-9]* gaps without a report\|[0-9]* without a gap' | paste - - | sort | uniq -c | sort -k4 -rn | head -20
+        echo "RESULT passed $(cat out? | grep -c '^passed'), failed $(cat out? | grep -c '^FAILED')"; grep -h -B9 '^FAILED' out? | head -60; exit 0
