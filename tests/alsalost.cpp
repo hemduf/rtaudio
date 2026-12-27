@@ -8,7 +8,8 @@
   on it gives -ENODEV, as the kernel does for a card that was unplugged.
 
   For the last tests they play a sound card with an output and an input,
-  which can report an underrun or an overrun.
+  which can report an underrun or an overrun, and whose input can have a
+  clock of its own.
 */
 /******************************************/
 
@@ -55,20 +56,30 @@ struct Card {
   Side side[2];  // output, input
   bool linked;
   long buffer;   // frames of the buffer of a device
+  long inputBuffer; // the same for the input, or zero for the same number
   long together; // the input comes in parts of so many frames
+  long steps;    // the place of the output moves by so many frames
+  int lateReads; // reads that return some milliseconds late: none, one, or two of 60
   long taken;    // frames that the output takes from the buffer before they are played
+  double speed;  // of the clock of the input
+  bool beat;     // the output takes a buffer in advance now and then
   int fail;      // the direction that fails with the next call, or -1
   long given;    // frames of the input since the card was made, which have these numbers
   int empty;     // times that the output came too late
+  int damaged;   // times that newer input was written over what is read
+  int begins;    // of the output
   int silences;  // buffers of silence
+  long reads;    // so far
   long way;      // frames from the input to the output, of the last buffer
-  Card() : linked( false ), buffer( 1024 ), together( 1 ), taken( 0 ), fail( -1 ), given( 0 ), empty( 0 ), silences( 0 ), way( 0 ) { side[0] = side[1] = Side(); }
+  Card() : linked( false ), buffer( 1024 ), inputBuffer( 0 ), together( 1 ), steps( 1 ), lateReads( 0 ), taken( 0 ), speed( 1 ), beat( false ), fail( -1 ), given( 0 ), empty( 0 ), damaged( 0 ), begins( 0 ), silences( 0 ), reads( 0 ), way( 0 ) { side[0] = side[1] = Side(); }
 
   long now( int i ) const
   {
     if ( !side[i].running ) return 0;
-    const long frames = (long) ( std::chrono::duration<double>( Clock::now() - side[i].start ).count() * 48000 );
-    return i ? frames / together * together : frames + taken;
+    const long frames = (long) ( std::chrono::duration<double>( Clock::now() - side[i].start ).count() * 48000 * ( i ? speed : 1 ) );
+    if ( i ) return frames / together * together;
+    // The beat begins and ends between two writes, not at the time of one.
+    return frames / steps * steps + ( beat && ( frames + 64 ) / 256 % 48 > 45 ? 300 : taken );
   }
   void reset( int i )
   {
@@ -79,6 +90,7 @@ struct Card {
   {
     const Clock::time_point time = Clock::now();
     if ( side[i].running ) return;
+    if ( linked || i == 0 ) begins++;
     for ( int k=0; k<2; k++ )
       if ( linked || k == i ) { side[k].running = true; side[k].start = time; }
   }
@@ -93,6 +105,11 @@ struct Card {
   }
   snd_pcm_sframes_t transfer( int i, float *samples, long frames )
   {
+    if ( i == 1 && lateReads && ++reads > 60 && ( lateReads == 1 ? reads == 79 : reads % 60 == 19 || reads % 60 == 39 ) ) {
+      // The input is there, but the system does not wake this thread. Not at
+      // the start, where one more buffer of silence would make up for it.
+      std::this_thread::sleep_for( std::chrono::milliseconds( 12 + reads % 3 ) );
+    }
     std::unique_lock<std::mutex> lock( mutex );
     if ( fails( i ) ) return -EPIPE;
     if ( i == 0 ) {
@@ -112,6 +129,7 @@ struct Card {
       if ( !side[i].running ) return -EPIPE;
     }
     if ( i == 1 ) {
+      if ( now( 1 ) - side[1].place > ( inputBuffer ? inputBuffer : buffer ) ) damaged++;
       side[1].place += frames;
       for ( long k=0; k<frames; k++ ) samples[2*k] = samples[2*k+1] = (float) ++given;
     }
@@ -162,6 +180,21 @@ snd_pcm_sframes_t snd_pcm_avail( snd_pcm_t *pcm )
     return i ? c->now( 1 ) - c->side[1].place : c->buffer - ( c->side[0].place - c->now( 0 ) );
   }
   static auto original = next<snd_pcm_sframes_t ( * )( snd_pcm_t * )>( "snd_pcm_avail" );
+  return original( pcm );
+}
+
+int snd_pcm_get_params( snd_pcm_t *pcm, snd_pcm_uframes_t *buffer, snd_pcm_uframes_t *period )
+{
+  static auto original = next<int ( * )( snd_pcm_t *, snd_pcm_uframes_t *, snd_pcm_uframes_t * )>( "snd_pcm_get_params" );
+  const int result = original( pcm, buffer, period );
+  if ( Card *c = card ) *buffer = snd_pcm_stream( pcm ) == SND_PCM_STREAM_CAPTURE && c->inputBuffer ? c->inputBuffer : c->buffer;
+  return result;
+}
+
+snd_pcm_type_t snd_pcm_type( snd_pcm_t *pcm )
+{
+  if ( card ) return SND_PCM_TYPE_HW;
+  static auto original = next<snd_pcm_type_t ( * )( snd_pcm_t * )>( "snd_pcm_type" );
   return original( pcm );
 }
 
@@ -457,15 +490,23 @@ static void testC()
 }
 
 struct Duplex {
-  std::atomic<int> callbacks, old, silent;
+  std::atomic<int> callbacks, old, silent, sleep, underflows, overflows;
+  std::atomic<int> load;  // microseconds of each callback
+  std::atomic<int> every; // one callback of so many is slow
+  std::atomic<int> slow;  // microseconds that it takes, or up to half more
   float last;
-  Duplex() : callbacks( 0 ), old( 0 ), silent( 0 ), last( 0 ) {}
+  Duplex() : callbacks( 0 ), old( 0 ), silent( 0 ), sleep( 0 ), underflows( 0 ), overflows( 0 ), load( 0 ), every( 0 ), slow( 10000 ), last( 0 ) {}
 };
 
 // The input is silence, or newer than all of the callbacks before.
-static int duplexCallback( void *output, void *input, unsigned int frames, double, RtAudioStreamStatus, void *data )
+static int duplexCallback( void *output, void *input, unsigned int frames, double, RtAudioStreamStatus status, void *data )
 {
   Duplex *duplex = static_cast<Duplex *>( data );
+  if ( status & RTAUDIO_OUTPUT_UNDERFLOW ) duplex->underflows++;
+  if ( status & RTAUDIO_INPUT_OVERFLOW ) duplex->overflows++;
+  sleepMs( duplex->sleep.exchange( 0 ) );
+  if ( duplex->load ) std::this_thread::sleep_for( std::chrono::microseconds( duplex->load ) );
+  if ( duplex->every && duplex->callbacks % duplex->every == duplex->every - 1 ) std::this_thread::sleep_for( std::chrono::microseconds( duplex->slow + duplex->slow / 10 * ( duplex->callbacks / duplex->every % 6 ) ) );
   const float *in = static_cast<const float *>( input );
   float *out = static_cast<float *>( output );
   if ( in[0] == 0 ) duplex->silent++;
@@ -593,6 +634,218 @@ static void testJustInTime()
     card = nullptr;
     std::cout << "  " << simulated.silences << " buffers of silence, then the output came too late " << simulated.empty << " times" << std::endl;
     if ( simulated.silences == 2 && simulated.empty == 0 ) break;
+    std::cout << "  not right in round " << round << std::endl;
+    if ( !CHECK( round < 3 ) ) break;
+  }
+}
+
+// The same, but it shows only when the stream has run for a while. After some
+// gaps there is one more buffer of silence, and then no gap any more. A device
+// with two buffers has no room for that. Then a new start would not help.
+static void testBeat( bool linked, int load = 0, long buffer = 1024, long inputBuffer = 0 )
+{
+  std::cout << "a duplex stream whose output is too late now and then, " << ( linked ? "linked" : "not linked" ) << ", callbacks of " << load / 1000. << " ms, buffers of "
+            << buffer << " and " << ( inputBuffer ? inputBuffer : buffer ) << " frames" << std::endl;
+  for ( int round = 1; ; round++ ) { // as above
+    Card simulated;
+    simulated.linked = linked;
+    simulated.beat = true;
+    simulated.buffer = buffer;
+    simulated.inputBuffer = inputBuffer;
+    card = &simulated;
+    Duplex duplex;
+    duplex.load = load;
+    {
+      RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+      CHECK( openDuplex( audio, duplex, 256 ) );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      sleepMs( 3000 );
+    }
+    card = nullptr;
+    std::cout << "  the output came too late " << simulated.empty << " times, " << duplex.underflows << " reports, " << simulated.begins << " starts" << std::endl;
+    const bool room = buffer >= 3 * 256;
+    if ( duplex.underflows >= simulated.empty - 1 && duplex.underflows <= simulated.empty + 1 &&
+         ( room ? simulated.empty >= 1 && simulated.empty <= 12 && simulated.begins == 2 : simulated.empty > 12 && simulated.begins == 1 ) ) break;
+    std::cout << "  not right in round " << round << std::endl;
+    if ( !CHECK( round < 3 ) ) break;
+  }
+}
+
+// With one clock, a stream does not begin again when callbacks are slow or this
+// thread is late once, also if the places of the devices move in steps, as those
+// of USB cards. If it is late again and again, more silence helps.
+static void testLate( bool linked, long steps, long together, int reads, int frames = 256, long buffer = 1024, int slow = 10000 )
+{
+  std::cout << "a duplex stream " << ( reads == 0 ? "with slow callbacks" : reads == 1 ? "whose thread wakes up late once" : "whose thread wakes up late often" ) << ", " << ( linked ? "linked" : "not linked" )
+            << ", steps of " << steps << " and " << together << " frames, " << buffer / frames << " buffers of " << frames << std::endl;
+  for ( int round = 1; ; round++ ) { // as above
+    Card simulated;
+    simulated.linked = linked;
+    simulated.steps = steps;
+    simulated.together = together;
+    simulated.lateReads = reads;
+    simulated.buffer = buffer;
+    card = &simulated;
+    Duplex duplex;
+    duplex.every = reads ? 0 : slow < 10000 ? 50 : 23;
+    duplex.slow = slow;
+    {
+      RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+      CHECK( openDuplex( audio, duplex, frames ) );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      sleepMs( 3000 );
+    }
+    card = nullptr;
+    std::cout << "  the output came too late " << simulated.empty << " times, " << duplex.underflows << " reports, " << simulated.begins << " starts, "
+              << simulated.way << " frames from the input to the output" << std::endl;
+    const bool told = duplex.underflows >= simulated.empty - 1;
+    // 64 frames more for a start whose thread wakes up a little late.
+    const bool near = simulated.way <= ( 2 + simulated.begins - 1 ) * frames + 2 * std::max( steps, together ) + 64;
+    if ( told && near && ( reads == 0 ? simulated.empty >= 10 && simulated.begins == 1 : reads == 1 ? simulated.empty >= 1 && simulated.empty <= 2 && simulated.begins == 1
+                                                                                          : simulated.empty >= 4 && simulated.empty <= 10 && simulated.begins >= 2 && simulated.begins <= 3 ) ) break;
+    std::cout << "  not right in round " << round << std::endl;
+    if ( !CHECK( round < 3 ) ) break;
+  }
+}
+
+// With two clocks, what waits is used up, or its room, after a while. Then the
+// stream begins again once, tells it, and has the whole reserve again.
+static void testClocks( bool linked, double speed, long together = 1, long steps = 1 )
+{
+  std::cout << "a duplex stream whose input has a clock of " << speed << ", " << ( linked ? "linked" : "not linked" )
+            << ", steps of " << steps << " and " << together << " frames" << std::endl;
+  // Below 2000 ppm, where the reserve stays as it is.
+  const double seconds = speed < 1 ? 12 : 6;
+  for ( int round = 1; ; round++ ) { // as above
+    Card simulated;
+    simulated.linked = linked;
+    simulated.speed = speed;
+    simulated.together = together;
+    simulated.steps = steps;
+    card = &simulated;
+    Duplex duplex;
+    {
+      RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+      CHECK( openDuplex( audio, duplex, 256 ) );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      sleepMs( (int) ( seconds * 1000 ) );
+    }
+    card = nullptr;
+    // One buffer waits at the start, and there is room for five more in both.
+    const double most = seconds * 48000 * std::abs( speed - 1 ) / ( speed < 1 ? 256 : 5 * 256 );
+    const int gaps = simulated.begins - 1;
+    std::cout << "  " << gaps << " new starts, by the clocks " << most << "; the output came too late " << simulated.empty << " times, the input was damaged "
+              << simulated.damaged << " times; " << duplex.underflows << " and " << duplex.overflows << " reports" << std::endl;
+    if ( gaps > most / 2 && gaps <= most * 1.3 + 1 && simulated.empty <= gaps + 1 && simulated.damaged == 0 &&
+         duplex.underflows >= gaps - 1 && duplex.underflows <= gaps + 1 && duplex.overflows >= gaps - 1 && duplex.overflows <= gaps ) break;
+    std::cout << "  not right in round " << round << std::endl;
+    if ( !CHECK( round < 3 ) ) break;
+  }
+}
+
+// The same if the callback begins to take most of its time after a while, always
+// or now and then, so that the output is late much sooner, and there is no room
+// for more silence. One callback of more than a buffer before that, too short to
+// lose any input, must not count as the reason for all that comes later.
+static void testLoad( bool linked, bool varies, int once = 0 )
+{
+  std::cout << "a duplex stream whose input has a clock of 0.9985 and whose callbacks get slower, " << ( linked ? "linked" : "not linked" )
+            << ( varies ? ", one of six" : once ? ", after one of more than a buffer" : "" ) << std::endl;
+  for ( int round = 1; ; round++ ) { // as above
+    Card simulated;
+    simulated.linked = linked;
+    simulated.speed = 0.9985;
+    simulated.buffer = 512;
+    card = &simulated;
+    Duplex duplex;
+    {
+      RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+      CHECK( openDuplex( audio, duplex, 256 ) );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      sleepMs( once ? 1500 : 1000 );
+      if ( varies ) {
+        duplex.slow = 2800;
+        duplex.every = 6;
+      }
+      else {
+        duplex.sleep = once;
+        duplex.load = 3500;
+      }
+      sleepMs( 7000 );
+    }
+    card = nullptr;
+    std::cout << "  the output came too late " << simulated.empty << " times, " << duplex.underflows << " reports, " << simulated.begins << " starts" << std::endl;
+    if ( simulated.begins >= 2 && simulated.empty <= 100 && duplex.underflows >= simulated.empty - 1 ) break;
+    std::cout << "  not right in round " << round << std::endl;
+    if ( !CHECK( round < 3 ) ) break;
+  }
+}
+
+// Devices that take and give several buffers at once need more silence than one
+// buffer. The stream gets it after some gaps, if there is room.
+static void testBlocks( long steps, long together )
+{
+  std::cout << "a duplex stream with steps of " << steps << " and " << together << " frames, 16 buffers of 64" << std::endl;
+  for ( int round = 1; ; round++ ) { // as above
+    Card simulated;
+    simulated.steps = steps;
+    simulated.together = together;
+    card = &simulated;
+    Duplex duplex;
+    int before = 0;
+    {
+      RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+      CHECK( openDuplex( audio, duplex, 64 ) );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      sleepMs( 2000 );
+      before = duplex.underflows;
+      sleepMs( 1000 );
+    }
+    card = nullptr;
+    std::cout << "  the output came too late " << simulated.empty << " times, " << duplex.underflows << " reports, " << duplex.underflows - before
+              << " of them in the last second, " << simulated.begins << " starts" << std::endl;
+    if ( duplex.underflows == before && simulated.empty >= 4 && simulated.begins >= 2 && simulated.begins <= 14 ) break;
+    std::cout << "  not right in round " << round << std::endl;
+    if ( !CHECK( round < 3 ) ) break;
+  }
+}
+
+// A slow callback of a stream with one clock is told as well. The input that
+// waits makes up for it, so the stream does not begin again, unless some of the
+// input is lost.
+static void testStall( int directions, int ms, bool lost )
+{
+  std::cout << "a callback of " << ms << " ms, directions " << directions << std::endl;
+  for ( int round = 1; ; round++ ) { // as above
+    Card simulated;
+    card = &simulated;
+    Duplex duplex;
+    bool ok;
+    {
+      RtAudio audio( RtAudio::LINUX_ALSA, []( RtAudioErrorType, const std::string & ) {} );
+      RtAudio::StreamParameters output, input;
+      output.deviceId = audio.getDefaultOutputDevice();
+      input.deviceId = audio.getDefaultInputDevice();
+      output.nChannels = input.nChannels = 2;
+      unsigned int frames = 256;
+      static float unused[512];
+      CHECK( audio.openStream( directions & OUTPUT ? &output : NULL, directions & INPUT ? &input : NULL, RTAUDIO_FLOAT32, 48000, &frames,
+                               []( void *out, void *in, unsigned int count, double time, RtAudioStreamStatus status, void *data ) {
+                                 return duplexCallback( out ? out : unused, in ? in : unused, count, time, status, data );
+                               }, &duplex ) == RTAUDIO_NO_ERROR );
+      CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      CHECK( waitFor( [&] { return duplex.callbacks > 30; } ) );
+      ok = duplex.underflows == 0 && duplex.overflows == 0;
+      duplex.sleep = ms;
+      const int before = duplex.callbacks;
+      CHECK( waitFor( [&] { return duplex.callbacks > before + 50; } ) );
+    }
+    card = nullptr;
+    std::cout << "  " << duplex.underflows << " and " << duplex.overflows << " reports; the output came too late " << simulated.empty
+              << " times, the input was damaged " << simulated.damaged << " times; " << simulated.begins << " starts" << std::endl;
+    ok = ok && ( duplex.underflows > 0 ) == ( ( directions & OUTPUT ) != 0 ) && ( duplex.overflows > 0 ) == ( ( directions & INPUT ) != 0 && lost );
+    if ( directions == ( OUTPUT | INPUT ) ) ok = ok && simulated.begins == ( lost ? 2 : 1 );
+    if ( ok ) break;
     std::cout << "  not right in round " << round << std::endl;
     if ( !CHECK( round < 3 ) ) break;
   }
@@ -743,6 +996,39 @@ int main()
   testErrors( false, 512 );
   testShort();
   testJustInTime();
+  testBeat( false );
+  testBeat( true );
+  testBeat( false, 3000 );
+  testBeat( false, 0, 768, 512 );
+  testBeat( false, 0, 512 );
+  for ( int linked = 0; linked < 2; linked++ ) {
+    testLate( linked, 1, 1, 1 );
+    testLate( linked, 1, 1, 2 );
+    testLate( linked, 48, 48, 1 );
+    testLate( linked, 1, 1, 0 );
+    testLate( linked, 1, 48, 0 );
+    testLate( linked, 48, 48, 0 );
+    testLate( linked, 256, 48, 0 );
+    testLate( linked, 48, 48, 0, 64, 256, 2600 );
+    testLate( linked, 48, 48, 0, 64 );
+    testLoad( linked, false );
+    testLoad( linked, true );
+    testLoad( linked, false, 4 );
+  }
+  testBlocks( 512, 512 );
+  testBlocks( 64, 320 );
+  for ( int linked = 0; linked < 2; linked++ ) {
+    testClocks( linked, 0.9985 );
+    testClocks( linked, 1.02 );
+  }
+  testClocks( false, 0.9985, 512 );
+  testClocks( false, 1.02, 512 );
+  testClocks( true, 0.9985, 48, 48 );
+  testClocks( true, 1.02, 48, 48 );
+  testStall( OUTPUT | INPUT, 12, false );
+  testStall( OUTPUT | INPUT, 40, true );
+  testStall( OUTPUT, 40, false );
+  testStall( INPUT, 40, true );
 
   std::cout << ( failures ? "failed" : "passed" ) << std::endl;
   return failures ? 1 : 0;

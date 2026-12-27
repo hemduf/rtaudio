@@ -81,7 +81,7 @@ jobs:
       run: timeout 200 tests/jacklost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
     - name: Lost device (ALSA)
       if: matrix.api == 'alsa'
-      run: timeout 120 bld-cmake/tests/alsalost
+      run: timeout 400 bld-cmake/tests/alsalost
     - name: Lost device and stops (PulseAudio)
       if: matrix.api == 'pulse'
       run: timeout 200 tests/pulselost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
