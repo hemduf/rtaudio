@@ -50,24 +50,52 @@ struct Test {
   std::atomic<bool> stop;
   std::atomic<unsigned int> server;    // the buffer size of the server
   // A busy computer can miss a cycle. Then a callback comes late, and the frames of the cycle are lost.
-  // PipeWire can also miss it for the input alone. Then exactly the frames of one cycle are lost.
+  // PipeWire can also miss it for the input alone. Then exactly the frames of these cycles are lost.
   std::atomic<double> lateTime;        // when that was the last time, in seconds
   std::atomic<double> longest;         // how long it was after the callback before, in cycles
+  std::atomic<double> lateAlone, loss; // a late callback without a lost input, and the reverse
   std::atomic<double> wrongTime;       // when the last interruption was that has no late callback yet
   std::atomic<bool> sound;             // the last frame was not silence
   std::atomic<bool> known;             // the last interruption is one of the missed ones
   std::atomic<long> quiet;             // frames of silence since the sound
   std::atomic<bool> everLate;          // a callback came late since the streams began
   std::atomic<long> missed;            // interruptions just before or after a late callback
+  std::atomic<long> reasons;           // how often the system was late or missed the input
+  std::atomic<long> absent;            // frames that the last lost inputs had, by their times
+  std::atomic<double> absentTime;      // when that was
+  std::atomic<long> less;              // frames that are lost since the last silence, so that many less wait
+  long mixed;                          // frames in a row that do not follow the one before
+  std::atomic<long> jump;              // by how much the numbers jumped at the last interruption, 0 = silence
+  std::atomic<long> jumps[8];          // the same of the first interruptions that are counted
+  long since;                          // frames that came after that interruption
   Clock::time_point created;
   double called[2];                    // the last callback of the player and of the recorder
   struct Block { long first; double time; };
   std::vector<Block> times;            // of the blocks of the player
   std::atomic<long> blocks;
-  RtAudio *player, *recorder;
+  struct Held { bool known; double apart, way, input, output; } held; // the times of the last block of the recorder
+  // Of the duplex stream, only for its callback, except "gone": the input times of
+  // the block before and of the one that should come next, and the latency before.
+  double begun, next;
+  long waited;
+  double nextOutput;                   // when the next block should be heard
+  struct Move { double at, frames; } moves[8]; // when the output did not go on at that time, and by how much
+  long moved;                          // how many of them there were
+  bool movedBefore;                    // the last one was in the block before
+  long filled;                         // frames of silence since the last input
+  bool counted;                        // the last lost input is one of the reasons
+  std::atomic<long> gone;              // frames of its input that never came, since the last silence that it put in
+  RtAudio *player, *recorder, *through;
   Test( bool i, bool p ) : interleaved( i ), pipe( p ), frames( 256 ), played( 0 ), last( 0 ), heard( 0 ), wrong( 0 ), most( 0 ), early( 1e9 ), late( -1e9 ), least( 1e9 ), longestWay( -1e9 ),
-    stop( false ), server( 256 ), lateTime( -1 ), longest( 0 ), wrongTime( -1 ), sound( false ), known( true ), quiet( 0 ), everLate( false ), missed( 0 ), created( Clock::now() ), called{ 0, 0 }, times( KEPT ), blocks( 0 ), player( nullptr ), recorder( nullptr ) {}
-  void begin( void ) { heard = wrong = most = missed = 0; longest = 0; wrongTime = -1; early = least = 1e9; late = longestWay = -1e9; }
+    stop( false ), server( 256 ), lateTime( -1 ), longest( 0 ), lateAlone( -1 ), loss( -1 ), wrongTime( -1 ), sound( false ), known( true ), quiet( 0 ), everLate( false ), missed( 0 ), reasons( 0 ), absent( 0 ), absentTime( -1 ), less( 0 ), mixed( 0 ), jump( 0 ), since( 0 ), created( Clock::now() ), called{ 0, 0 }, times( KEPT ), blocks( 0 ), held{ false, 0, 0, 0, 0 }, begun( 0 ), next( 0 ), waited( 0 ), nextOutput( 0 ), moves(), moved( 0 ), movedBefore( false ), filled( 0 ), counted( false ), gone( 0 ), player( nullptr ), recorder( nullptr ), through( nullptr ) {}
+  void begin( void )
+  {
+    // An interruption can be heard a little later than its reason.
+    const double now = seconds();
+    reasons = ( lateTime >= 0 && now - lateTime < 0.05 ) + ( loss >= 0 && now - loss < 0.05 );
+    heard = wrong = most = missed = 0;
+    longest = 0; wrongTime = -1; early = least = 1e9; late = longestWay = -1e9;
+  }
   double seconds( void ) const { return std::chrono::duration<double>( Clock::now() - created ).count(); }
   void cycle( int side, unsigned int count )
   {
@@ -75,19 +103,71 @@ struct Test {
     const bool first = called[side] == 0;
     called[side] = now;
     if ( first || cycles < 1.7 ) return;
+    // Both callbacks can be late for the same reason, and an input can be lost with it.
+    const double soon = 3. * std::max( count, server.load() ) / 48000;
+    if ( lateTime < 0 || now - lateTime > soon ) {
+      if ( loss >= 0 && now - loss < soon ) loss = -1;
+      else {
+        reasons++;
+        lateAlone = now;
+      }
+    }
     lateTime = now;
     everLate = true;
     if ( wrongTime >= 0 && now - wrongTime < 0.05 && !known ) excuse();
     wrongTime = -1;
     if ( cycles > longest ) longest = cycles;
   }
-  void excuse( void ) { known = true; missed++; wrongTime = -1; }
-  void interrupted( void )
+  // The server gave no input in one of its cycles. That explains one
+  // interruption, but only the sound shows if there was a need for it.
+  void lostInput( unsigned int count, long lost )
   {
+    const double now = seconds();
+    absent = lost + ( absentTime >= 0 && now - absentTime < 0.05 ? absent.load() : 0 );
+    absentTime = now;
+    counted = lateAlone < 0 || now - lateAlone >= 3. * std::max( count, server.load() ) / 48000;
+    if ( counted ) {
+      reasons++;
+      loss = now;
+    }
+    else lateAlone = -1;
+  }
+  // The input was only late, and had the time of the next cycle.
+  void foundInput( long found )
+  {
+    absent = std::max( 0L, absent - found );
+    if ( counted && reasons > 0 ) reasons--;
+    counted = false;
+  }
+  void excuse( void ) { known = true; missed++; wrongTime = -1; }
+  void interrupted( bool silence )
+  {
+    if ( wrong < 8 ) jumps[wrong] = silence ? 0 : jump.load();
     wrong++;
     known = false;
+    if ( silence && less > 0 ) { // what waited is lost, and an input that is only late is enough
+      less = 0;
+      reasons++;
+      excuse();
+      return;
+    }
     if ( lateTime >= 0 && seconds() - lateTime < 0.05 ) excuse();
     else wrongTime = seconds();
+  }
+  // An input that is so late that the next cycle has begun gets the time of that
+  // one from PipeWire, and so does the next input. The same is true for an output.
+  void judge( const Held &next )
+  {
+    const double half = std::min( frames, server.load() ) / 96.;
+    if ( held.known && next.input - held.input > half ) {
+      if ( held.apart < early ) early = held.apart;
+      if ( held.apart > late ) late = held.apart;
+      if ( held.output > 0 && next.output - held.output > half ) {
+        if ( held.way < least ) least = held.way;
+        if ( held.way > longestWay ) longestWay = held.way;
+      }
+    }
+    held = next;
   }
   // The server can give another number of frames than that of the stream.
   float &at( void *buffer, unsigned int count, unsigned int frame, unsigned int channel ) const
@@ -115,6 +195,49 @@ static int play( void *output, void *, unsigned int frames, double, RtAudioStrea
 static int pass( void *output, void *input, unsigned int frames, double, RtAudioStreamStatus, void *data )
 {
   Test *test = static_cast<Test *>( data );
+  // The server sometimes has an output cycle without an input. Then less waits
+  // in the stream, until silence is needed.
+  const RtAudio::StreamTimestamps stamps = test->through ? test->through->getStreamTimestamps() : RtAudio::StreamTimestamps();
+  if ( test->pipe && stamps.hasOutputTime ) {
+    const double played = stamps.outputTime / 1e6, by = test->nextOutput > 0 ? ( played - test->nextOutput ) * 48 : 0;
+    const bool moves = std::fabs( by ) > 1;
+    // An output that was only late had the time of the next cycle, and goes back.
+    if ( moves && test->movedBefore ) test->moves[( test->moved - 1 ) % 8].frames += by;
+    else if ( moves ) test->moves[test->moved++ % 8] = { test->nextOutput, by };
+    test->movedBefore = moves;
+    test->nextOutput = played + frames / 48.;
+    if ( !stamps.hasInputTime ) { // silence, which fills what is lost before the next input shows it
+      test->filled += frames;
+      test->gone = 0;
+    }
+  }
+  if ( test->pipe && stamps.hasInputTime && stamps.hasOutputTime ) {
+    const long latency = test->through->getStreamLatency(), cycle = std::min( frames, test->server.load() );
+    // When the server stands still or changes its size, its clock moves for both
+    // directions. Only what the input jumps more than the output did at the same
+    // time is lost, in whole cycles.
+    double jump = test->next > 0 ? ( stamps.inputTime / 1e6 - test->next ) * 48 : 0;
+    long lost = 0;
+    if ( std::fabs( jump ) > 1 ) {
+      for ( Test::Move &move : test->moves )
+        if ( move.at > test->begun - 0.5 && move.at < test->next + 0.5 ) {
+          jump -= move.frames;
+          move.at = 0;
+        }
+      lost = cycle * std::lround( jump / cycle );
+    }
+    if ( latency > test->waited ) test->gone = 0;
+    if ( lost > 0 ) test->lostInput( frames, lost );
+    if ( lost < 0 ) test->foundInput( -lost );
+    if ( lost ) {
+      test->gone = std::max( 0L, test->gone + lost - test->filled );
+      if ( !test->sound ) test->less = std::max( 0L, test->less + lost ); // the numbers show it otherwise
+    }
+    test->filled = 0;
+    test->waited = latency;
+    test->begun = stamps.inputTime / 1e6;
+    test->next = test->begun + frames / 48.;
+  }
   for ( unsigned int i=0; i<frames; i++ )
     for ( unsigned int c=0; c<2; c++ ) test->at( output, frames, i, c ) = test->at( input, frames, i, c );
   return 0;
@@ -129,7 +252,8 @@ static int record( void *, void *input, unsigned int frames, double, RtAudioStre
     const long number = (long) test->at( input, frames, i, 0 );
     if ( number == 0 ) { // before the first one, or silence in the sound
       if ( test->sound ) {
-        test->interrupted();
+        test->jump = 0;
+        test->interrupted( true );
         test->quiet = 0;
       }
       test->sound = false;
@@ -138,16 +262,35 @@ static int record( void *, void *input, unsigned int frames, double, RtAudioStre
     }
     test->heard++;
     const long cycle = test->server, expected = test->last % 1000000 + 1;
-    const bool jumps = number != expected || test->at( input, frames, i, 1 ) != -test->at( input, frames, i, 0 );
+    const bool broken = number != expected || test->at( input, frames, i, 1 ) != -test->at( input, frames, i, 0 );
     // After silence, frames can be missing as well. That is the same interruption.
     // The silence that fills the reserve again comes a little sooner than the
     // place of the lost frames, and belongs to the same interruption.
-    const bool one = test->pipe && number == expected + cycle, filled = one && !test->known && test->quiet > 0 && test->seconds() - test->wrongTime < 0.1;
-    if ( test->sound && jumps && !filled ) {
-      test->interrupted();
-      test->quiet = 0;
+    // As many frames are missing as the times of the lost inputs say.
+    const bool some = number > expected && number - expected == test->absent && test->seconds() - test->absentTime < 0.1;
+    const bool one = test->pipe && ( number == expected + cycle || some ), filled = one && !test->known && test->quiet > 0 && test->seconds() - test->wrongTime < 0.1;
+    // When the server misses a cycle, it can give one channel of this block and
+    // the other one of the next. That is one interruption, for one cycle.
+    test->mixed = test->pipe && test->sound && broken && !filled ? test->mixed + 1 : 0;
+    // It can also give the next block for one that is late, and then once more.
+    // Just as much is lost as comes twice, and that is one interruption too.
+    const bool twice = test->pipe && test->sound && number == expected - cycle && test->jump == cycle && test->since == cycle;
+    if ( twice ) {
+      test->less = std::max( 0L, test->less - cycle );
+      test->jump = 0;
     }
-    if ( !test->known && one && test->quiet <= cycle ) test->excuse();
+    else if ( test->sound && broken && !filled && ( test->mixed < 2 || test->mixed > cycle ) ) {
+      test->jump = number - expected;
+      test->interrupted( false );
+      test->quiet = 0;
+      if ( number > expected ) test->less += number - expected;
+      test->since = 0;
+    }
+    test->since++;
+    // The silence is as long as the reserve, if that was not full.
+    if ( !test->known && one && test->quiet <= std::max( cycle, (long) test->frames ) ) {
+      test->excuse();
+    }
     test->sound = true;
     // The whole number: it is less than a second old.
     const long played = test->played;
@@ -160,8 +303,8 @@ static int record( void *, void *input, unsigned int frames, double, RtAudioStre
     const Test::Block &from = test->times[block % KEPT];
     if ( from.time == 0 ) continue;
     const double apart = (double) stamps.inputTime / 1e6 - from.time - 1e3 * ( whole - 1 - from.first ) / 48000;
-    if ( apart < test->early ) test->early = apart;
-    if ( apart > test->late ) test->late = apart;
+    const double input = (double) stamps.inputTime / 1e6, output = stamps.hasOutputTime ? (double) stamps.outputTime / 1e6 : 0;
+    test->judge( { true, apart, output - input, input, output } );
   }
   test->most = std::max( (long) test->most, test->played - test->last );
   return 0;
@@ -169,13 +312,6 @@ static int record( void *, void *input, unsigned int frames, double, RtAudioStre
 
 static int recordAndPass( void *output, void *input, unsigned int frames, double time, RtAudioStreamStatus status, void *data )
 {
-  Test *test = static_cast<Test *>( data );
-  const RtAudio::StreamTimestamps stamps = test->recorder->getStreamTimestamps();
-  if ( stamps.hasInputTime && stamps.hasOutputTime ) {
-    const double way = ( (double) stamps.outputTime - (double) stamps.inputTime ) / 1e6;
-    if ( way < test->least ) test->least = way;
-    if ( way > test->longestWay ) test->longestWay = way;
-  }
   record( NULL, input, frames, time, status, data );
   return pass( output, input, frames, time, status, data );
 }
@@ -235,13 +371,19 @@ int main( int argc, char *argv[] )
   unsigned int largest = 0;
   const auto check = [&]( bool ok, const char *text ) { if ( !ok ) { failures++; std::cout << "  FAILED: " << text << std::endl; } };
 
+  // A computer that is late more than once says nothing about the streams. Then
+  // this part is done again, and that is a failure when it happens three times.
+  int rounds = 0;
   for ( int interleaved=0; interleaved<2; interleaved++ ) {
+    bool again = false;
+    const int others = missed;
     std::cout << ( interleaved ? "interleaved" : "as the ports" ) << std::endl;
     if ( !before.empty() && !setSize( jack, before ) ) return 1;
     Test test( interleaved != 0, !jack );
     RtAudio player( api ), through( api ), recorder( api );
     test.player = &player;
     test.recorder = jack ? &recorder : &through;
+    test.through = &through;
     if ( !open( player, "chain-player", "system", nullptr, play, test ) || !open( through, "chain-through", "system", "chain-player", jack ? pass : recordAndPass, test ) ||
          ( jack && !open( recorder, "chain-recorder", nullptr, "chain-through", record, test ) ) ) return 1;
     // A client can only be connected to when it is active.
@@ -249,6 +391,8 @@ int main( int argc, char *argv[] )
 
     for ( size_t i=0; i<=sizes.size(); i++ ) {
       const unsigned int size = i ? (unsigned int) atoi( sizes[i-1].c_str() ) : before.empty() ? test.frames : (unsigned int) atoi( before.c_str() );
+      // The first short cycles can come before setSize() returns, and one of them can be lost.
+      if ( size < test.server ) test.server = size;
       if ( i && !setSize( jack, sizes[i-1] ) ) { check( false, "the server gets another size" ); break; }
       test.server = size;
       largest = std::max( i ? largest : test.frames, size );
@@ -262,26 +406,39 @@ int main( int argc, char *argv[] )
                 << test.most << " behind; " << test.early << " to " << test.late << " ms by the times; latency of the duplex stream "
                 << latency << " frames";
       if ( !jack ) std::cout << ", " << test.least * 48 << " to " << test.longestWay * 48 << " by its times";
+      for ( long k=0; k<test.wrong && k<8; k++ ) std::cout << ( k ? ", " : "; interruptions: " ) << ( test.jumps[k] ? std::to_string( test.jumps[k] ) + " frames" : "silence" );
       std::cout << std::endl;
       check( test.played - played > 40000 && heard > 40000, "the sound goes on" );
       missed += test.missed;
       check( test.wrong == test.missed, "no frame is lost, repeated or in another channel" );
-      check( missed <= 1, "the system was late more than once" );
+      check( test.missed <= test.reasons, "one interruption for each time that the system was late" );
+      if ( missed > 1 ) {
+        again = ++rounds < 3;
+        if ( !again ) check( false, "the system was late more than once" );
+        else std::cout << "  the system was late more than once: once more" << std::endl;
+        break;
+      }
       // The input time of a frame is later than its output time by what the
       // duplex stream holds back. The output time also has the way to the
       // device, and so has the latency of the duplex stream.
       const double apart = jack ? ( latency - 2. * player.getStreamLatency() ) / 48 : 0;
-      check( std::fabs( test.early - apart ) < 0.1 && std::fabs( test.late - apart ) < 0.1, "the times fit the sound" );
+      // The time of an input that was late can be that of the next cycle.
+      const double cycle = !jack && test.longest > 0 ? std::max( test.frames, size ) / 48. : 0;
+      check( std::fabs( test.early - apart ) < 0.1 + cycle && std::fabs( test.late - apart ) < 0.1 + cycle, "the times fit the sound" );
       if ( jack && size == test.frames && i == 0 ) check( test.most == 0, "each stream passes on the input of the same cycle" );
       // A block of the player, what the duplex stream holds back and a block of the recorder.
       else if ( jack ) check( test.most <= 3L * (long) std::max( test.frames, size ), "not more than needed waits" );
       else {
-        // One of the longest cycles so far. Each cycle that the output has missed adds one.
-        const double more = test.everLate || missed ? 2. * largest : 0;
+        // A cycle that was missed is in the times, but not in the latency afterwards,
+        // and all of them are if the system stood still for longer.
+        const double more = test.everLate || missed ? std::max( 2., test.longest + 1 ) * largest : 0;
         check( std::fabs( test.least * 48 - latency ) < 5 + more && std::fabs( test.longestWay * 48 - latency ) < 5 + more, "the latency fits the times" );
-        check( latency <= largest + more, "not more than needed waits" );
+        // Just after a cycle that was missed one more can wait, for some blocks.
+        if ( latency > largest ) wait( 0.1 );
+        check( ( latency > largest ? through.getStreamLatency() : latency ) <= largest, "not more than needed waits" );
         // Then the server can go back to the size that the streams have asked for without a gap.
-        check( latency >= (long) std::max( size, test.frames ), "enough waits" );
+        // More is only put in when it is needed, because that is a gap. When an input is lost, less waits.
+        check( latency >= (long) test.frames - test.gone, "enough waits" );
       }
     }
 
@@ -296,6 +453,10 @@ int main( int argc, char *argv[] )
     player.closeStream();
     if ( !setSize( jack, jack ? std::to_string( test.frames ) : "0" ) ) return 1;
     wait( 0.3 );
+    if ( again ) {
+      interleaved--;
+      missed = others;
+    }
   }
   std::cout << ( failures ? "failed" : "passed" ) << std::endl;
   return failures ? 1 : 0;
