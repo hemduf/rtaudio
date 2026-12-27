@@ -18,13 +18,16 @@
 
 // The calls of the system that the test looks at or answers.
 static HRESULT testCreate( REFCLSID, LPUNKNOWN, DWORD, REFIID, void ** );
+static void testUninitialize( void );
 static void testInit( PROPVARIANT * );
 static HRESULT testClear( PROPVARIANT * );
 #define CoCreateInstance testCreate
+#define CoUninitialize testUninitialize
 #define PropVariantInit testInit
 #define PropVariantClear testClear
 #include "../RtAudio.cpp"
 #undef CoCreateInstance
+#undef CoUninitialize
 #undef PropVariantInit
 #undef PropVariantClear
 
@@ -50,6 +53,8 @@ enum Fault { NONE, NO_ITEM, NO_ID, GONE, NO_STORE, NO_VALUE, NO_NAME, NO_CLIENT,
 
 static int objects = 0;              // that RtAudio still holds
 static int cleared = 0;              // values that were cleared before they were set
+static bool late = false;            // an object was given back after COM had ended
+static bool ended = false;
 static std::set<const void *> values;
 
 static void testInit( PROPVARIANT *value )
@@ -69,6 +74,12 @@ static HRESULT testClear( PROPVARIANT *value )
   return PropVariantClear( value );
 }
 
+static void testUninitialize( void )
+{
+  ended = true;
+  CoUninitialize();
+}
+
 static wchar_t *copy( const std::wstring &text )
 {
   const size_t bytes = ( text.size() + 1 ) * sizeof( wchar_t );
@@ -81,7 +92,7 @@ template<class Interface> class Object : public Interface
 {
 public:
   Object() { objects++; }
-  virtual ~Object() { objects--; }
+  virtual ~Object() { objects--; if ( ended ) late = true; }
   STDMETHODIMP_( ULONG ) AddRef() { return ++count_; }
   STDMETHODIMP_( ULONG ) Release()
   {
@@ -311,6 +322,7 @@ int main( void )
     CHECK( errors == 0 && warnings == 0 );
   }
   CHECK( objects == 0 );
+  CHECK( !late );
 
   // One device fails, at each place of the list. It fails in the first list of
   // an object, or it comes later, and it is there when it works again.
@@ -322,6 +334,7 @@ int main( void )
       // gives an error, because it cannot say which one is the default.
       if ( faults[f] == NO_ID && ( endpoints[place].id == defaultOutput || endpoints[place].id == defaultInput ) ) continue;
       errors = warnings = 0;
+      ended = false;
       {
         RtAudio audio( RtAudio::WINDOWS_WASAPI, onError );
         endpoints[place].fault = faults[f];
@@ -348,6 +361,7 @@ int main( void )
 
   CHECK( cleared == 0 );
   CHECK( values.empty() );
+  CHECK( !late );
 
   // No device works, and no device is there.
   setEndpoints();

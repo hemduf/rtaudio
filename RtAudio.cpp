@@ -6741,6 +6741,9 @@ RtApiWasapi::~RtApiWasapi()
     MUTEX_LOCK( &stream_.mutex );
   }
 
+  // No object of COM may be left when COM ends.
+  deviceEnumerator_.Reset();
+
   // If this object previously called CoInitialize()
   if ( coInitialized_ )
     CoUninitialize();
