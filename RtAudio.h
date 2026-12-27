@@ -410,7 +410,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     - ALSA: the name of the PCM, with the ID of the card and not its number.
     - PulseAudio: the name of the sink, or of the source for a device
       without output.
-    - PipeWire: the name of the device (\c device.name).
+    - PipeWire: the name of the node (\c node.name). A card has one for each
+      of its outputs and inputs, and each of them is a device here.
     - Jack: the name of the client that has the ports.
     - All others: empty, which means that there is no such identifier.
   */

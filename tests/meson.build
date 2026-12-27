@@ -14,6 +14,7 @@ streamtimes = executable('streamtimes', 'streamtimes.cpp', dependencies: [rtaudi
 duplexgaps = executable('duplexgaps', 'duplexgaps.cpp', dependencies: rtaudio_dep)
 streamchain = executable('streamchain', 'streamchain.cpp', dependencies: rtaudio_dep)
 if pipe_dep.found()
+	pipedevices = executable('pipedevices', 'pipedevices.cpp', dependencies: rtaudio_dep)
 	pipecycles = executable('pipecycles', 'pipecycles.cpp', dependencies: rtaudio_dep)
 endif
 if alsa_dep.found() or pulse_dep.found()
