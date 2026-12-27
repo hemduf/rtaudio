@@ -1,0 +1,26 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { include: [ {v: new, k: tsan}, {v: new, k: asan}, {v: new, k: short}, {v: old, k: short}, {v: lock, k: short}, {v: wait, k: short}, {v: run, k: short}, {v: hold, k: short}, {v: nowait, k: short} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update -q >/dev/null; sudo apt-get install -yq g++ libasound2-dev >/dev/null 2>&1; echo installed $?
+    - run: |
+        set +e; [ ${{matrix.v}} = old ] && cp base/RtAudio.cpp base/RtAudio.h .
+        V=${{matrix.v}}
+        # lock: a callback waits for the lock; wait: it waits for the other callback; nowait: nobody waits for a callback
+        [ $V = lock ] && sed -i 's/if ( inAudioCallback ) locked_ = guard_->mutex.try_lock();/if ( guard_->inCallback() ) locked_ = guard_->mutex.try_lock();/' RtAudio.cpp
+        [ $V = wait ] && sed -i 's/^    if ( inAudioCallback ) return;$/    if ( !mark_own() ) return;/; s/^  CallbackMark() : calling( false ) {}$/  CallbackMark() : calling( false ) {} pthread_t who; bool mark_own() { return !( calling \&\& pthread_equal( who, pthread_self() ) ); }/; s/^      which.calling = true;$/      which.calling = true; which.who = pthread_self();/' RtAudio.cpp
+        [ $V = nowait ] && sed -i 's/^    while ( calling ) pthread_cond_wait( condition, mutex );$//' RtAudio.cpp
+        # run: a noted stop ends any run; hold: callbacks go on after a noted stop
+        [ $V = run ] && sed -i 's/else if ( run == guard_->run \&\& stream_.state/else if ( stream_.state/; s/    if ( guard->isNoted() ) {/    if ( guard->noted ) {/' RtAudio.cpp
+        [ $V = hold ] && sed -i 's/( stream_.state == STREAM_STOPPED || guard_->isNoted() ) )/stream_.state == STREAM_STOPPED )/; s/if ( stream_.state != STREAM_RUNNING || guard_->isNoted() ) {/if ( stream_.state != STREAM_RUNNING ) {/' RtAudio.cpp
+        git diff --stat
+        S=; [ ${{matrix.k}} = tsan ] && S="-fsanitize=thread"; [ ${{matrix.k}} = asan ] && S="-fsanitize=address,undefined"
+        sed -i '/^  testErrors( true, 1 );/,/^  testStall( INPUT/d' tests/alsalost.cpp
+        sudo sysctl -w vm.mmap_rnd_bits=28 >/dev/null
+        g++ -std=c++11 -g -O1 -Wall -Wextra -Wno-unused-function $S -D__LINUX_ALSA__ -I. RtAudio.cpp rtaudio_c.cpp tests/alsalost.cpp -o t -lasound -ldl -lpthread 2>&1 | grep -E "warning|error"
+        timeout 500 ./t ${{ matrix.v == 'new' && 60 || 5 }} > out 2>&1; echo "exit $?"; grep -c "WARNING: Thread" out; cut -c1-220 out | grep -v "^RtApi\|^$" | grep -v '^    #[6-9]\|^    #1' | head -260; exit 0
