@@ -243,7 +243,6 @@ struct TwoDevices {
   UInt32 frames;
   CoreBlocks blocks[2];         // of the output and of the input; they share no data
   CoreQueue queue;
-  std::vector<Float32> user;    // the buffer of the user
   long recorded, produced;
   long last;                    // number of the last frame that the callback got
   bool inOrder, timed, exact;
@@ -251,9 +250,12 @@ struct TwoDevices {
   long newest;                  // the largest number so far, also when some are lost
   int gaps;                     // places where input is missing
   long silent;                  // callbacks without input
+  bool begun;                   // false if the first input may be missing; true after the first
+  bool sound;                   // the last callback had input
+  bool told;                    // the queue has told each gap, and no other
 
   TwoDevices( UInt32 blockFrames, UInt32 largest )
-    : frames( blockFrames ), user( blockFrames ), recorded( 0 ), produced( 0 ), last( 0 ), inOrder( true ), timed( true ), exact( true ), whole( true ), newest( 0 ), gaps( 0 ), silent( 0 )
+    : frames( blockFrames ), recorded( 0 ), produced( 0 ), last( 0 ), inOrder( true ), timed( true ), exact( true ), whole( true ), newest( 0 ), gaps( 0 ), silent( 0 ), begun( true ), sound( false ), told( true )
   {
     const std::vector<UInt32> one( 1, 1 );
     for ( int side=0; side<2; side++ ) blocks[side].setup( side, 0, one, frames, 48000 );
@@ -267,19 +269,17 @@ struct TwoDevices {
     const AudioTimeStamp time = stampAt( recorded, blocks[1].ticks );
     recorded += count;
     auto store = [&]( const AudioBufferList *in, const AudioTimeStamp *inTime, const AudioBufferList *, const AudioTimeStamp * ) {
-      const bool queued = queue.used;
-      Float32 *to = queued ? (Float32 *) queue.slot() : user.data();
+      char *to = queue.slot();
       if ( to ) {
         memcpy( to, in->mBuffers[0].mData, frames * sizeof( Float32 ) );
-        if ( queued ) queue.pushed( inTime->mHostTime );
-        else queue.direct = true;
+        queue.pushed( inTime->mHostTime );
       }
       return CoreBlocks::NEXT;
     };
     queue.cycle[1] = count;
     if ( blocks[1].fits( cycle.list(), 1 ) ) store( cycle.list(), &time, NULL, NULL );
     else {
-      queue.used = true;
+      queue.uneven = true;
       blocks[1].run( cycle.list(), &time, NULL, NULL, true, false, store );
     }
   }
@@ -289,19 +289,22 @@ struct TwoDevices {
     Cycle cycle( 0, std::vector<UInt32>( 1, 1 ), count );
     const AudioTimeStamp time = stampAt( 0, blocks[0].ticks );
     auto callback = [&]( const AudioBufferList *, const AudioTimeStamp *, const AudioBufferList *, const AudioTimeStamp * ) {
-      const bool direct = queue.direct.exchange( false ), fromQueue = !direct && queue.used;
       UInt64 hostTime = 0;
-      if ( direct ) queue.given = true;
-      const Float32 *block = direct ? user.data() : (const Float32 *) ( fromQueue ? queue.next( hostTime, frames ) : queue.silence() );
+      const Float32 *block = (const Float32 *) queue.next( hostTime, frames );
+      told = told && queue.missing == ( sound && block[0] == 0 );
+      told = told && queue.lost == ( newest > 0 && block[0] != 0 && block[0] != (Float32) ( newest + 1 ) );
+      sound = block[0] != 0;
       if ( block[0] == 0 ) {
         ++silent;
         timed = timed && hostTime == 0;
         for ( UInt32 k=0; k<frames; k++ ) exact = exact && block[k] == 0;
       }
       else {
-        if ( fromQueue ) timed = timed && std::fabs( (double) hostTime - ( block[0] - 1 + 1e6 ) * blocks[0].ticks ) <= 2;
+        timed = timed && std::fabs( (double) hostTime - ( block[0] - 1 + 1e6 ) * blocks[0].ticks ) <= 2;
         const long first = (long) block[0];
         whole = whole && first > newest;
+        if ( !begun ) last = first - 1;
+        begun = true;
         if ( first != last + 1 ) {
           ++gaps;
           inOrder = false;
@@ -311,13 +314,13 @@ struct TwoDevices {
         newest = first + frames - 1;
         for ( UInt32 k=0; k<frames; k++ ) inOrder = block[k] == (Float32) ++last && inOrder;
       }
-      if ( fromQueue ) queue.taken();
+      queue.taken();
       return CoreBlocks::NEXT;
     };
     queue.cycle[0] = count;
     if ( blocks[0].fits( cycle.list(), 0 ) ) callback( NULL, NULL, cycle.list(), &time );
     else {
-      queue.used = true;
+      queue.uneven = true;
       blocks[0].run( NULL, NULL, cycle.list(), &time, false, true, callback );
     }
   }
@@ -356,6 +359,7 @@ static void testTwoDevices( std::mt19937 &random )
   CHECK( stream.whole );
   CHECK( stream.gaps <= smaller );
   CHECK( stream.timed );
+  CHECK( stream.told );
   CHECK( stream.exact );
   CHECK( silentOnlyAfterChange );
   CHECK( changes > 0 || stream.silent == 0 );
@@ -367,20 +371,16 @@ static void testLateOutput()
 {
   for ( int late : { 0, 5, 40, 400 } ) {
     TwoDevices stream( 256, 4096 );
+    stream.begun = false;
     for ( int i=0; i<late; i++ ) stream.input( 1024 );
     for ( int i=0; i<200; i++ ) {
       if ( i % 4 == 0 ) stream.input( 1024 );
-      stream.last = stream.last ? stream.last : -1;
       const long before = stream.silent;
-      if ( stream.last < 0 ) { // the first block says where the input begins
-        UInt64 time = 0;
-        const Float32 first = *(const Float32 *) stream.queue.next( time, 256 );
-        stream.last = first ? (long) first - 1 : 0;
-      }
       stream.output( 256 );
       if ( i > 100 ) CHECK( stream.silent == before );
     }
     CHECK( stream.inOrder );
+    CHECK( stream.told );
     CHECK( stream.recorded - stream.last <= 2 * 1024 + 3 * 256 );
   }
 }
@@ -398,6 +398,7 @@ static void testPausedOutput()
       stream.output( 4096 );
     }
     CHECK( stream.whole );
+    CHECK( stream.told );
     CHECK( stream.queue.head - stream.queue.tail <= 2 * CoreQueue::needed( 256, 512, 4096 ) + 2 );
     const long before = stream.silent;
     for ( int k=0; k<8; k++ ) stream.input( 512 );
@@ -407,6 +408,7 @@ static void testPausedOutput()
     // The old size again: the delay of the large one must not stay.
     for ( int i=0; i<400; i++ ) { stream.input( 512 ); stream.output( 512 ); }
     CHECK( stream.whole );
+    CHECK( stream.told );
     CHECK( stream.silent == before );
     CHECK( stream.queue.head - stream.queue.tail <= 2 * CoreQueue::needed( 256, 512, 512 ) + 2 );
   }
@@ -429,6 +431,7 @@ static void testUnsteadyOutput( std::mt19937 &random )
     most = std::max( most, stream.queue.head - stream.queue.tail );
   }
   CHECK( stream.whole );
+  CHECK( stream.told );
   CHECK( most <= 3 * CoreQueue::needed( 512, 512, 513 ) + 2 );
 }
 
@@ -446,7 +449,8 @@ static void testThreads()
   // When one thread is late, the queue may drop whole blocks or give
   // silence. It never gives a mixture of two blocks, or an old one.
   CHECK( stream.whole );
-  CHECK( stream.queue.used );
+  CHECK( stream.told );
+  CHECK( stream.queue.uneven );
   CHECK( stream.timed );
 }
 

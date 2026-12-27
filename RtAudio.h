@@ -179,6 +179,9 @@ static const RtAudioStreamFlags RTAUDIO_JACK_DONT_CONNECT = 0x20; // Do not auto
 
     - \e RTAUDIO_INPUT_OVERFLOW:   Input data was discarded because of an overflow condition at the driver.
     - \e RTAUDIO_OUTPUT_UNDERFLOW: The output buffer ran low, likely producing a break in the output sound.
+
+    With two CoreAudio devices, \e RTAUDIO_OUTPUT_UNDERFLOW also says that
+    the input came too late, so that the callback gets silence instead of it.
 */
 typedef unsigned int RtAudioStreamStatus;
 static const RtAudioStreamStatus RTAUDIO_INPUT_OVERFLOW = 0x1;    // Input data was discarded because of an overflow condition at the driver.
@@ -691,8 +694,10 @@ class RTAUDIO_DLL_PUBLIC RtAudio
       output runs empty at times and begins again.  If it is faster, some of
       the input is lost when the buffer of RtAudio is full.  Not every gap
       has a status.
-    - CoreAudio: some input is lost or missing from time to time, and no
-      status reports it.
+    - CoreAudio: each time that the clocks differ by one buffer, the callback
+      gets a buffer of silence if the input is slower, or one buffer of the
+      input is left out if it is faster.  With 1000 ppm that is every 5
+      seconds, and with 100 ppm every 53 seconds.  That callback gets a status.
     - PipeWire: the server converts the sample rate of one device to the clock
       of the other.  With 100 ppm in either direction nothing was lost in 37
       seconds.  With 500 ppm and more, which real devices do not have, some

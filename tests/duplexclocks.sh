@@ -6,11 +6,13 @@
 # this loads, so it must run as root, and needs aplay, arecord and amixer.
 # With PulseAudio it has a server of its own, whose source gets its sound faster
 # or slower.
+# With CoreAudio, the devices are BlackHole 2ch and BlackHole 16ch, virtual ones
+# that must be installed, and corepipe must be beside the program.
 #
 # OUTPUT and INPUT are the names of other ALSA devices for the stream, which must
 # lead to the same cables, as "default" with dmix and dsnoop.
 #
-# usage: duplexclocks.sh alsa|pulse <path of the duplexclocks program> [<ppm> [seconds] [frames] [stall ms]]
+# usage: duplexclocks.sh alsa|pulse|core <path of the duplexclocks program> [<ppm> [seconds] [frames] [stall ms]]
 
 api=$1
 program=$2
@@ -49,8 +51,18 @@ pulse)
     rm -f "$work/pipe"
   }
   ;;
+core)
+  pipe=$(dirname "$program")/corepipe
+  trap '"$pipe" clock BlackHole16ch_UID 0; rm -rf "$work"' EXIT
+  run() {
+    "$pipe" clock BlackHole16ch_UID $1 || exit 2
+    export COREPIPE_GAPS=$work/gaps
+    rm -f "$COREPIPE_GAPS"
+    "$program" core BlackHole2ch_UID BlackHole16ch_UID $1 "exec '$pipe' play BlackHole16ch_UID" "exec '$pipe' record BlackHole2ch_UID" "${@:2}" || failures=$((failures + 1))
+  }
+  ;;
 *)
-  echo "usage: duplexclocks.sh alsa|pulse <path of duplexclocks> [<ppm> [seconds] [frames] [stall ms]]"
+  echo "usage: duplexclocks.sh alsa|pulse|core <path of duplexclocks> [<ppm> [seconds] [frames] [stall ms]]"
   exit 2
   ;;
 esac

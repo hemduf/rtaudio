@@ -156,4 +156,14 @@ if (RTAUDIO_API_CORE)
     target_compile_definitions(coreblocks PRIVATE __MACOSX_CORE__)
     target_link_libraries(coreblocks ${LINKLIBS})
     add_test(NAME coreblocks COMMAND coreblocks)
+
+    # The same, and its functions take the place of those of the system.
+    add_executable(coregaps coregaps.cpp)
+    target_compile_definitions(coregaps PRIVATE __MACOSX_CORE__)
+    target_link_libraries(coregaps ${LINKLIBS})
+    add_test(NAME coregaps COMMAND coregaps)
+
+    # Only a tool for duplexclocks.sh.
+    add_executable(corepipe corepipe.cpp)
+    target_link_libraries(corepipe ${LINKLIBS})
 endif()

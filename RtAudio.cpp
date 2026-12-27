@@ -1505,7 +1505,7 @@ unsigned int RtApi :: getStreamSampleRate( void )
 // removed: for a device that is gone, AudioDeviceStop() fails and does
 // not wait for a callback that is running.
 struct CoreShared {
-  std::atomic<bool> xrun[2];   // set by the overload listener, read and cleared by callbackEvent()
+  std::atomic<bool> xrun[2];   // set by the overload listener, read and cleared by cycleEvent()
   std::atomic<bool> closing;   // from now on the callback does not touch the stream
   std::atomic<int> active;     // callbacks that are running
   std::mutex mutex;            // guards the two flags below
@@ -1542,11 +1542,12 @@ struct CoreBlocks {
   UInt32 first[2];               // stream of the device
   UInt32 fill[2];                // output: frames still to be played, input: frames that wait
   UInt32 single[2];              // channels if one stream is used, or 0. A cycle that fits needs only the members up to here
+  bool padded;                   // the reserve was put in; the user of the class sets it back
   std::vector<UInt32> channels[2];              // of each stream that is used
   std::vector< std::vector<Float32> > data[2];  // one block for each of them
   std::vector<char> list[2];                    // the AudioBufferList of the block
 
-  CoreBlocks() : frames( 0 ), ticks( 0 ), cycle( 0 ) { first[0] = first[1] = fill[0] = fill[1] = single[0] = single[1] = 0; }
+  CoreBlocks() : frames( 0 ), ticks( 0 ), cycle( 0 ), padded( false ) { first[0] = first[1] = fill[0] = fill[1] = single[0] = single[1] = 0; }
 
   // Throws std::bad_alloc.
   void setup( int side, UInt32 firstStream, const std::vector<UInt32> &streamChannels, UInt32 blockFrames, double sampleRate )
@@ -1569,7 +1570,7 @@ struct CoreBlocks {
     }
   }
 
-  void reset( void ) { cycle = fill[0] = fill[1] = 0; }
+  void reset( void ) { cycle = fill[0] = fill[1] = 0; padded = false; }
 
   AudioBufferList *buffers( int side ) { return (AudioBufferList *) list[side].data(); }
 
@@ -1671,6 +1672,7 @@ struct CoreBlocks {
           memset( block, 0, (size_t) missing * channels[1][i] * sizeof( Float32 ) );
         }
         fill[1] += missing;
+        padded = true;
       }
     }
     if ( hasInput && hasOutput ) cycle = count;
@@ -1712,24 +1714,64 @@ struct CoreBlocks {
   }
 };
 
+// Finds the gaps that a device has made, because a callback was too slow or
+// its thread was late. The device leaves out cycles then, and its sample
+// time jumps. The system gives a notice as well, on another thread. It
+// mostly comes just before the jump, but it can come after it.
+struct CoreCycles {
+  double next;   // sample time of the next cycle
+  bool known;    // there is one
+  bool told;     // only a notice was there before the last cycle
+  double since;  // frames since the last jump, or the start
+
+  CoreCycles() { reset(); }
+
+  void reset( void ) { next = 0; known = told = false; since = 0; }
+
+  // True if there is a gap before this cycle.
+  bool broken( const AudioTimeStamp *time, UInt32 frames, bool notice, unsigned int sampleRate )
+  {
+    if ( frames == 0 ) { // the device has no buffers now, which is one gap
+      const bool first = known;
+      known = told = false;
+      return first;
+    }
+    const bool valid = time && ( time->mFlags & kAudioTimeStampSampleTimeValid );
+    const bool jump = valid && known && std::fabs( time->mSampleTime - next ) > 0.5;
+    const bool wasTold = told;
+    known = valid;
+    if ( valid ) next = time->mSampleTime + frames;
+    since = jump ? 0 : since + frames;
+    // A notice soon after a jump is about the same gap, and one soon after
+    // the start can be about the time before it.
+    told = !jump && notice && since > 0.1 * sampleRate;
+    return told || ( jump && !wasTold );
+  }
+};
+
+// A gap in the input, for the next block that the callback gets. The first
+// block after the start only has one if there are frames in it from before the
+// gap, which can be when it comes from more than one cycle of the device.
+enum CoreGap { WHOLE, GAP_BEFORE, GAP_INSIDE };
+
 // The input of a duplex stream on two devices, on its way from the thread
 // of one to the thread of the other.
 //
-// While both devices have the buffer size of the stream, each block goes
-// over in the buffer of the user. After another size was set, one device
-// gives or needs several blocks at once, and they wait here from then on
-// until the stream stops. The callback gets silence once, until so many
-// blocks wait that neither device has to wait for the other.
+// While both devices have the buffer size of the stream, the callback gets
+// the newest block, or after a gap the one before. After another size was
+// set, one device gives or needs several blocks at once. From then on until
+// the stream stops, so many blocks wait that neither device has to wait for
+// the other. The callback gets silence once, until they are there.
 struct CoreQueue {
-  std::atomic<bool> used;         // set by the first device with another size
-  std::atomic<bool> direct;       // the buffer of the user has a block that the callback did not get
+  std::atomic<bool> uneven;       // set by the first device with another size
   std::atomic<UInt32> cycle[2];   // frames of the last cycle of each device
   std::atomic<UInt32> head, tail; // number of blocks put in and taken out
   UInt32 mask;                    // capacity - 1, a power of two
   size_t blockBytes;
   std::vector<char> data;         // the blocks, and one more for the silence
   std::vector<UInt64> times;      // of the first frame of each block
-  std::atomic<UInt64> directTime; // of the block in the buffer of the user
+  std::vector<CoreGap> breaks;    // where some input was lost
+  CoreGap broken;                 // the same for the next one; only for the input device
   // The rest is only for the output device.
   UInt32 reserve;                 // blocks that must wait before a cycle, 0 at the start
   UInt32 most, before;            // the largest need in this period, and in the last one
@@ -1737,10 +1779,13 @@ struct CoreQueue {
   UInt32 count, period;           // blocks of this period so far, and of a whole one, about a second
   bool filling;                   // the callback gets silence until the reserve waits
   bool given;                     // the callback has got a block since the start
+  bool cut;                       // some blocks before the next one were left out
+  bool missing, lost;             // the last block is the first silence after others, or some input before it was lost
+  bool late;                      // the output has a gap now, so what is too much can go
 
   CoreQueue() : mask( 0 ), blockBytes( 0 ), period( 0 ) { cycle[0] = cycle[1] = 0; reset(); }
 
-  void reset( void ) { used = direct = given = false; head = tail = 0; directTime = 0; reserve = most = before = least = count = 0; filling = false; }
+  void reset( void ) { broken = WHOLE; uneven = given = cut = missing = lost = late = filling = false; head = tail = 0; reserve = most = before = least = count = 0; }
 
   // Throws std::bad_alloc. The device can have cycles of up to "largest" frames.
   void setup( size_t bytes, UInt32 frames, UInt32 largest )
@@ -1752,6 +1797,7 @@ struct CoreQueue {
     period = 48000 / frames + 1;
     data.assign( bytes * ( capacity + 1 ), 0 );
     times.assign( capacity, 0 );
+    breaks.assign( capacity, WHOLE );
   }
 
   // Blocks that must wait before a cycle of the output, whenever the next
@@ -1760,28 +1806,46 @@ struct CoreQueue {
 
   // The place for the next block, or NULL if the output device has not
   // taken any for a long time. Followed by pushed().
-  char *slot( void ) { return head - tail > mask ? NULL : &data[( head & mask ) * blockBytes]; }
-  void pushed( UInt64 time ) { times[head & mask] = time; head++; }
+  char *slot( void )
+  {
+    if ( head - tail <= mask ) return &data[( head & mask ) * blockBytes];
+    broken = GAP_BEFORE; // also if the gap was inside of the block that is lost now
+    return NULL;
+  }
+  void pushed( UInt64 time )
+  {
+    times[head & mask] = time;
+    breaks[head & mask] = broken;
+    broken = WHOLE;
+    head++;
+  }
 
   // The next block for the callback, or silence. It stays as it is until
-  // taken() is called.
+  // taken() is called. Then "missing" and "lost" say if there is a gap
+  // before it.
   char *next( UInt64 &time, UInt32 frames )
   {
-    const UInt32 need = std::min( needed( frames, cycle[1], cycle[0] ), ( mask + 1 ) / 2 );
+    const bool wasFilling = filling;
+    const UInt32 need = uneven ? std::min( needed( frames, cycle[1], cycle[0] ), ( mask + 1 ) / 2 ) : 1;
     UInt32 waiting = head - tail;
-    if ( !given && waiting > need ) {
-      // The output device began later. What came before is too old, and
-      // if the queue was full, newer blocks are missing.
+    missing = lost = false;
+    if ( ( !given || late ) && waiting > need ) {
+      // The output device began later, or did not play for a while. What
+      // came before is too old, and if the queue was full, newer blocks are
+      // missing.
       const UInt32 keep = waiting > mask ? 0 : need;
       tail += waiting - keep;
       waiting = keep;
+      cut = given;
     }
+    late = false;
     most = std::max( most, need );
     if ( waiting == 0 || need > reserve ) {
       filling = waiting < need;
       reserve = need;
     }
     if ( filling && waiting < need ) {
+      missing = given && !wasFilling;
       time = 0;
       return silence();
     }
@@ -1792,15 +1856,23 @@ struct CoreQueue {
     if ( ++count >= period ) {
       reserve = most; // less than before, if a device has a smaller buffer again
       // The period in which a device gets a larger buffer does not say how
-      // much waits after it.
-      if ( least > 2 * reserve + 2 && most <= before ) tail += least - reserve;
+      // much waits after it. With one size, one block more may wait after
+      // a gap. Without it, threads that are a little late could make a gap
+      // each second when the cycles of both devices come at the same time.
+      const UInt32 enough = uneven ? reserve : reserve + 1;
+      if ( least > ( uneven ? 2 * reserve + 2 : enough ) && most <= before ) {
+        tail += least - enough;
+        cut = true;
+      }
       before = most;
       most = 0;
       least = mask;
       count = 0;
     }
-    given = true;
     const UInt32 index = tail & mask;
+    lost = cut || breaks[index] == GAP_INSIDE || ( given && breaks[index] == GAP_BEFORE );
+    cut = false;
+    given = true;
     time = times[index];
     return &data[index * blockBytes];
   }
@@ -1822,25 +1894,33 @@ struct CoreHandle {
   AudioDeviceIOProcID procId[2];
   UInt32 iStream[2];      // device stream index (or first if using multiple)
   UInt32 nStreams[2];     // number of streams to use
-  char *deviceBuffer;
+  char *deviceBuffer;     // of the input; the output uses the one of the stream, as two devices have two threads
   std::atomic<int> drainCounter;   // Tracks callback counts when draining
   std::atomic<bool> internalDrain; // Indicates if stop is initiated from callback or not.
   std::atomic<bool> drainHandled;  // The end of the drain was signaled, by one of the callbacks
   std::atomic<UInt64> hostTime[2]; // of the buffers of the current callback, 0 if the system gives none
   std::shared_ptr<CoreShared> shared;
   CoreBlocks blocks;      // used when the device has another buffer size than the stream
-  CoreQueue queued;       // the same for the input of a duplex stream on two devices
+  CoreQueue queued;       // the input of a duplex stream on two devices
+  CoreCycles cycles[2];   // of the output and the input
+  bool broken;            // there is a gap of the output before the next callback; only for the thread of the callback
+  CoreGap brokenInput;    // the same for the input, if it does not go through the queue
+  bool begun;             // there was a callback since the start
   dispatch_queue_t queue; // runs the listeners, one at a time
   AudioObjectPropertyListenerBlock xrunListener[2];
   AudioObjectPropertyListenerBlock disconnectListener[2];
 
   CoreHandle()
-    :deviceBuffer(0), drainCounter(0), internalDrain(false), drainHandled(false), shared(new CoreShared), queue(0)
+    :deviceBuffer(0), drainCounter(0), internalDrain(false), drainHandled(false), shared(new CoreShared), broken(false), brokenInput(WHOLE), begun(false), queue(0)
   {
     for ( int i=0; i<2; i++ ) {
       id[i] = 0; procId[i] = 0; hostTime[i] = 0; iStream[i] = 0; nStreams[i] = 1; xrunListener[i] = 0; disconnectListener[i] = 0;
     }
   }
+  ~CoreHandle() { free( deviceBuffer ); }
+
+  // Only for the thread of the input device.
+  CoreGap &gapOfInput( bool duplex ) { return duplex && id[0] != id[1] ? queued.broken : brokenInput; }
 };
 
 #if defined( MAC_OS_VERSION_12_0 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_12_0 )
@@ -2753,23 +2833,12 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // streams.
   if ( stream_.doConvertBuffer[mode] && handle->nStreams[mode] > 1 ) {
 
-    bool makeBuffer = true;
-    bufferBytes = stream_.nDeviceChannels[mode] * formatBytes( stream_.deviceFormat[mode] );
-    if ( mode == INPUT ) {
-      if ( stream_.mode == OUTPUT && stream_.deviceBuffer ) {
-        unsigned long bytesOut = stream_.nDeviceChannels[0] * formatBytes( stream_.deviceFormat[0] );
-        if ( bufferBytes <= bytesOut ) makeBuffer = false;
-      }
-    }
-
-    if ( makeBuffer ) {
-      bufferBytes *= *bufferSize;
-      if ( stream_.deviceBuffer ) free( stream_.deviceBuffer );
-      stream_.deviceBuffer = (char *) calloc( bufferBytes, 1 );
-      if ( stream_.deviceBuffer == NULL ) {
-        errorText_ = "RtApiCore::probeDeviceOpen: error allocating device buffer memory.";
-        goto error;
-      }
+    char *&deviceBuffer = mode == INPUT ? handle->deviceBuffer : stream_.deviceBuffer;
+    bufferBytes = stream_.nDeviceChannels[mode] * *bufferSize * formatBytes( stream_.deviceFormat[mode] );
+    deviceBuffer = (char *) calloc( bufferBytes, 1 );
+    if ( deviceBuffer == NULL ) {
+      errorText_ = "RtApiCore::probeDeviceOpen: error allocating device buffer memory.";
+      goto error;
     }
   }
 
@@ -2969,6 +3038,11 @@ RtAudioErrorType RtApiCore :: startStream( void )
   handle->hostTime[1] = 0;
   handle->blocks.reset();
   handle->queued.reset();
+  handle->cycles[0].reset();
+  handle->cycles[1].reset();
+  handle->broken = handle->begun = false;
+  handle->brokenInput = WHOLE;
+  handle->shared->xrun[0] = handle->shared->xrun[1] = false;
   {
     std::lock_guard<std::mutex> drainLock( handle->shared->mutex );
     handle->shared->drained = false;
@@ -3126,6 +3200,15 @@ void RtApiCore :: cycleEvent( AudioDeviceID deviceId,
   CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
   const bool hasOutput = stream_.mode == OUTPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[0] );
   const bool hasInput = stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[1] );
+
+  // One device has one listener for both directions. An input device that has
+  // its own thread marks the block after the gap.
+  const bool notice = handle->shared->xrun[hasOutput ? 0 : 1].exchange( false );
+  if ( hasOutput && handle->cycles[0].broken( outputTime, handle->blocks.available( outBufferList, 0 ), notice, stream_.sampleRate ) )
+    handle->broken = handle->queued.late = true;
+  if ( hasInput && handle->cycles[1].broken( inputTime, handle->blocks.available( inBufferList, 1 ), notice, stream_.sampleRate ) )
+    handle->gapOfInput( stream_.mode == DUPLEX ) = handle->blocks.fill[1] ? GAP_INSIDE : GAP_BEFORE;
+
   if ( ( !hasOutput || handle->blocks.fits( outBufferList, 0 ) ) && ( !hasInput || handle->blocks.fits( inBufferList, 1 ) ) ) {
     if ( stream_.mode == DUPLEX && hasInput != hasOutput ) handle->queued.cycle[hasInput] = stream_.bufferSize;
     callbackEvent( deviceId, inBufferList, inputTime, outBufferList, outputTime );
@@ -3134,7 +3217,7 @@ void RtApiCore :: cycleEvent( AudioDeviceID deviceId,
 
   if ( stream_.mode == DUPLEX && hasInput != hasOutput ) {
     handle->queued.cycle[hasInput] = hasInput ? handle->blocks.available( inBufferList, 1 ) : handle->blocks.available( outBufferList, 0 );
-    handle->queued.used = true;
+    handle->queued.uneven = true;
   }
   const unsigned long stream = guard_->stream;
   handle->blocks.run( inBufferList, inputTime, outBufferList, outputTime, hasInput, hasOutput,
@@ -3153,7 +3236,13 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
                                  const AudioBufferList *outBufferList,
                                  const AudioTimeStamp *outputTime )
 {
-  if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) return SUCCESS;
+  if ( stream_.state == STREAM_STOPPED || stream_.state == STREAM_STOPPING ) {
+    // Nobody gets this block, and so no gap in it. The devices already run
+    // while startStream() is not yet done.
+    CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
+    if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == handle->id[1] ) ) handle->gapOfInput( stream_.mode == DUPLEX ) = WHOLE;
+    return SUCCESS;
+  }
   if ( stream_.state == STREAM_CLOSED ) {
     errorText_ = "RtApiCore::callbackEvent(): the stream is closed ... this shouldn't happen!";
     error( RTAUDIO_WARNING );
@@ -3184,7 +3273,7 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     handle->hostTime[0] = validHostTime( outputTime );
   CoreQueue &queued = handle->queued;
   const bool twoDevices = stream_.mode == DUPLEX && inputDevice != outputDevice;
-  const bool queueInput = twoDevices && deviceId == inputDevice && queued.used;
+  const bool queueInput = twoDevices && deviceId == inputDevice;
   if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && inputDevice == outputDevice ) )
     handle->hostTime[1] = validHostTime( inputTime );
 
@@ -3192,7 +3281,8 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
   // callback receives the input of the current cycle, not the input
   // of the previous one. With two different devices, this function
   // is called separately for the input device and only stores the
-  // input here. Don't bother draining input.
+  // input here, at a place that a callback which still runs does not
+  // use. Don't bother draining input.
   char *inputBuffer = queueInput ? queued.slot() : stream_.userBuffer[1];
   if ( handle->drainCounter == 0 && inputBuffer &&
        ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && deviceId == inputDevice ) ) ) {
@@ -3211,7 +3301,7 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     }
     else { // read from multiple streams
       Float32 *outBuffer = (Float32 *) inputBuffer;
-      if ( stream_.doConvertBuffer[1] ) outBuffer = (Float32 *) stream_.deviceBuffer;
+      if ( stream_.doConvertBuffer[1] ) outBuffer = (Float32 *) handle->deviceBuffer;
 
       if ( stream_.deviceInterleaved[1] == false ) { // mono mode
         UInt32 bufferBytes = inBufferList->mBuffers[handle->iStream[1]].mDataByteSize;
@@ -3277,16 +3367,12 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
 
       if ( stream_.doConvertBuffer[1] ) { // convert from our internal "device" buffer
         convertBuffer( inputBuffer,
-                       stream_.deviceBuffer,
+                       handle->deviceBuffer,
                        stream_.convertInfo[1] );
       }
     }
 
     if ( queueInput ) queued.pushed( validHostTime( inputTime ) );
-    else if ( twoDevices ) {
-      queued.directTime = validHostTime( inputTime );
-      queued.direct = true;
-    }
   }
 
   // Invoke user callback to get fresh output data UNLESS we are
@@ -3296,36 +3382,30 @@ bool RtApiCore :: callbackEvent( AudioDeviceID deviceId,
     RtAudioCallback callback = info->callback;
     double streamTime = getStreamTime();
     RtAudioStreamStatus status = 0;
-    // Read and clear in one step, so that a notice in between is not lost.
-    // A duplex stream on one device has one listener for both directions.
-    const bool outputXrun = handle->shared->xrun[0].exchange( false );
-    const bool inputXrun = handle->shared->xrun[1].exchange( false ) || ( outputXrun && inputDevice == outputDevice );
-    if ( stream_.mode != INPUT && outputXrun ) status |= RTAUDIO_OUTPUT_UNDERFLOW;
-    if ( stream_.mode != OUTPUT && inputXrun ) status |= RTAUDIO_INPUT_OVERFLOW;
+    // The first device can already run while the other one starts. What it
+    // leaves out before the first callback is not a gap.
+    if ( handle->begun && ( handle->broken || handle->blocks.padded ) ) status |= RTAUDIO_OUTPUT_UNDERFLOW;
+    if ( handle->brokenInput == GAP_INSIDE || ( handle->begun && handle->brokenInput == GAP_BEFORE ) ) status |= RTAUDIO_INPUT_OVERFLOW;
+    handle->broken = handle->blocks.padded = false;
+    handle->brokenInput = WHOLE;
+    handle->begun = true;
 
-    // A block from before the change of the size comes first.
+    // The input device can be late, for example when it has just got a
+    // larger buffer. The last block is not given again.
     char *input = stream_.userBuffer[1];
-    bool fromQueue = false;
     if ( twoDevices ) {
       UInt64 time = 0;
-      if ( queued.direct.exchange( false ) ) {
-        time = queued.directTime;
-        queued.given = true;
-      }
-      else {
-        fromQueue = queued.used;
-        // The input device can be late, for example when it has just got a
-        // larger buffer. The last block is not given again.
-        input = fromQueue ? queued.next( time, stream_.bufferSize ) : queued.silence();
-      }
+      input = queued.next( time, stream_.bufferSize );
       handle->hostTime[1] = time;
+      if ( queued.missing ) status |= RTAUDIO_OUTPUT_UNDERFLOW;
+      if ( queued.lost ) status |= RTAUDIO_INPUT_OVERFLOW;
     }
 
     const unsigned long stream = guard_->stream;
     int cbReturnValue = callback( stream_.userBuffer[0], input,
                                   stream_.bufferSize, streamTime, status, info->userData );
     if ( guard_->stream != stream || stream_.apiHandle != handle ) return SUCCESS; // the callback has closed the stream
-    if ( fromQueue ) queued.taken();
+    if ( twoDevices ) queued.taken();
     if ( cbReturnValue == 2 ) {
       // If an external stopStream() started a drain meanwhile, it is
       // waiting; we are aborting, so wake it now.
