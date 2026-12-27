@@ -239,10 +239,16 @@ RTAUDIOAPI const char *rtaudio_api_display_name(rtaudio_api_t api);
 RTAUDIOAPI rtaudio_api_t rtaudio_compiled_api_by_name(const char *name);
 
 //! Returns the text of the last error, or NULL if there is none.  The
-//! text is valid until the next call of this function.
+//! text is valid until the next call of this function.  The last error is
+//! that of the instance, from any thread, and a function that can fail begins
+//! without one.  So when two threads call functions,
+//! it can be the error of the other one, or NULL; what a function returns is
+//! always its own.  Do not call it in the callback of a stream: it can wait
+//! there.  An error on the audio thread waits at most until another thread
+//! has copied one text.
 RTAUDIOAPI const char *rtaudio_error(rtaudio_t audio);
 
-//! Returns the type of the last error.  The loss of the open device is
+//! Returns the type of the last error, of the same one as rtaudio_error().  The loss of the open device is
 //! reported here at any time, also a moment after another stream was
 //! opened: rtaudio_is_stream_open() tells if the stream is lost.
 RTAUDIOAPI rtaudio_error_t rtaudio_error_type(rtaudio_t audio);
