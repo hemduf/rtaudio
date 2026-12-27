@@ -17,10 +17,13 @@
       end of the sound there. NEVER give a microphone:
       the signal is a strong ramp, and not for a
       real loudspeaker.
+      With a "-" before it, it is only opened and stopped,
+      and nothing but silence is played.
 */
 /******************************************/
 
 #include "RtAudio.h"
+#include "callbackend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -456,7 +459,7 @@ int main( int argc, char *argv[] )
   if ( argc > 3 ) outputUid = argv[3];
 
   std::thread( [seconds] { // a hang is a failure
-    std::this_thread::sleep_for( std::chrono::duration<double>( seconds + 90 ) );
+    std::this_thread::sleep_for( std::chrono::duration<double>( seconds + 230 ) ); // PulseAudio takes 120 s
     std::cout << "FAILED: hangs" << std::endl;
     std::_Exit( 1 );
   } ).detach();
@@ -475,11 +478,21 @@ int main( int argc, char *argv[] )
   testStopsInside();
   testCloseInside();
   testFailedOpen();
+  const auto device = []( RtAudio &audio ) { return find( audio, outputUid, false ); };
+  // Only an input that was given, because a microphone needs the consent of the user.
+  const std::string inputUid = argc > 4 ? argv[4] + ( argv[4][0] == '-' ) : "";
+  const auto input = [&]( RtAudio &audio ) { return inputUid.empty() ? 0 : find( audio, inputUid, true ); };
+  failures += callbackend::test( api, device );
+  failures += callbackend::testInput( api, device, input );
+  failures += callbackend::testStopElsewhere( api, device );
+  // The other systems wait for the callback before a stop returns.
+  if ( api == RtAudio::LINUX_ALSA || api == RtAudio::LINUX_PULSE || api == RtAudio::LINUX_OSS || api == RtAudio::WINDOWS_DS )
+    failures += callbackend::testHeld( api, device );
   testRandom( seconds );
 #if defined(_WIN32)
   testMemory();
 #endif
-  if ( argc > 4 ) {
+  if ( !inputUid.empty() && argv[4][0] != '-' ) {
     testEnd( argv[4], 1 );
     testEnd( argv[4], 2 );
     testEnd( argv[4], 3 );
