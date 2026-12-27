@@ -60,6 +60,9 @@ if core_dep.found()
 	# The same, and its functions take the place of those of the system.
 	coregaps = executable('coregaps', 'coregaps.cpp', cpp_args: '-D__MACOSX_CORE__', dependencies: [core_dep, dependency('threads')])
 	test('CoreAudio gaps', coregaps, timeout: 240)
+
+	coreprocess = executable('coreprocess', 'coreprocess.cpp', cpp_args: '-D__MACOSX_CORE__', dependencies: [core_dep, dependency('threads')])
+	test('CoreAudio settings of the process', coreprocess)
 	# Only a tool for duplexclocks.sh.
 	executable('corepipe', 'corepipe.cpp', dependencies: core_dep)
 endif

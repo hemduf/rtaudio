@@ -150,6 +150,11 @@ static const RtAudioFormat RTAUDIO_FLOAT64 = 0x20; // Normalized between plus/mi
     If the RTAUDIO_HOG_DEVICE flag is set, RtAudio will attempt to
     open the input and/or output stream device(s) for exclusive use.
     Note that this is not possible with all supported audio APIs.
+    With CoreAudio, the whole process gets the device.  It is given
+    back when the last stream with this flag closes, except if the
+    application had taken it by itself.  Two copies of RtAudio in one
+    process do not know of each other: the copy that took the device
+    first also gives it back.
 
     If the RTAUDIO_SCHEDULE_REALTIME flag is set, RtAudio will attempt 
     to select realtime scheduling (round-robin) for the callback thread.
@@ -472,6 +477,11 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     If the RTAUDIO_HOG_DEVICE flag is set, RtAudio will attempt to
     open the input and/or output stream device(s) for exclusive use.
     Note that this is not possible with all supported audio APIs.
+    With CoreAudio, the whole process gets the device.  It is given
+    back when the last stream with this flag closes, except if the
+    application had taken it by itself.  Two copies of RtAudio in one
+    process do not know of each other: the copy that took the device
+    first also gives it back.
 
     If the RTAUDIO_SCHEDULE_REALTIME flag is set, RtAudio will attempt 
     to select realtime scheduling (round-robin) for the callback thread.

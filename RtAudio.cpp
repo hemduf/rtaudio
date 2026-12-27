@@ -257,6 +257,7 @@ static void setTime( bool &has, unsigned long long &time, unsigned long long sys
 
 #include <CoreAudio/AudioHardware.h>
 #include <CoreAudio/HostTime.h>
+#include <map>
 
 class RtApiCore: public RtApi
 {
@@ -1890,6 +1891,79 @@ struct CoreQueue {
   }
 };
 
+#if defined( MAC_OS_VERSION_12_0 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_12_0 )
+  #define KAUDIOOBJECTPROPERTYELEMENT kAudioObjectPropertyElementMain
+#else
+  #define KAUDIOOBJECTPROPERTYELEMENT kAudioObjectPropertyElementMaster // deprecated with macOS 12
+#endif
+
+// Exclusive access to a device belongs to the whole process. This counts the
+// streams that want it, and gives the device back with the last one. A device
+// that the application has taken by itself is left alone.
+class CoreHog {
+public:
+  CoreHog() : id_( kAudioObjectUnknown ) {}
+  CoreHog( const CoreHog & ) = delete;
+  CoreHog &operator=( const CoreHog & ) = delete;
+  ~CoreHog()
+  {
+    if ( id_ == kAudioObjectUnknown ) return;
+    std::lock_guard<std::mutex> lock( mutex() );
+    std::map<AudioDeviceID, unsigned int>::iterator user = users().find( id_ );
+    if ( --user->second > 0 ) return;
+    users().erase( user );
+    pid_t owner = -1;
+    if ( get( id_, owner ) == noErr && owner == getpid() ) set( id_, -1 );
+  }
+
+  OSStatus take( AudioDeviceID id )
+  {
+    std::lock_guard<std::mutex> lock( mutex() );
+    pid_t owner = -1;
+    OSStatus result = get( id, owner );
+    if ( result != noErr ) return result;
+    if ( owner != getpid() ) {
+      result = set( id, getpid() );
+      if ( result != noErr ) return result;
+      if ( get( id, owner ) == noErr && owner != -1 && owner != getpid() ) return noErr; // another process keeps it
+    }
+    else if ( users().count( id ) == 0 ) return noErr; // the application has it
+    users()[id]++;
+    id_ = id;
+    return noErr;
+  }
+
+  void swap( CoreHog &other ) { std::swap( id_, other.id_ ); }
+
+private:
+  AudioDeviceID id_;
+
+  // These stay to the end, for a stream that the end of the program closes.
+  static std::mutex &mutex() { static std::mutex &object = *new std::mutex; return object; }
+  static std::map<AudioDeviceID, unsigned int> &users()
+  {
+    static std::map<AudioDeviceID, unsigned int> &object = *new std::map<AudioDeviceID, unsigned int>;
+    return object;
+  }
+
+  static AudioObjectPropertyAddress address()
+  {
+    AudioObjectPropertyAddress property = { kAudioDevicePropertyHogMode, kAudioObjectPropertyScopeGlobal, KAUDIOOBJECTPROPERTYELEMENT };
+    return property;
+  }
+  static OSStatus get( AudioDeviceID id, pid_t &owner )
+  {
+    UInt32 dataSize = sizeof( owner );
+    const AudioObjectPropertyAddress property = address();
+    return AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &owner );
+  }
+  static OSStatus set( AudioDeviceID id, pid_t owner )
+  {
+    const AudioObjectPropertyAddress property = address();
+    return AudioObjectSetPropertyData( id, &property, 0, NULL, sizeof( owner ), &owner );
+  }
+};
+
 // A structure to hold various information related to the CoreAudio API
 // implementation.
 struct CoreHandle {
@@ -1912,6 +1986,7 @@ struct CoreHandle {
   dispatch_queue_t queue; // runs the listeners, one at a time
   AudioObjectPropertyListenerBlock xrunListener[2];
   AudioObjectPropertyListenerBlock disconnectListener[2];
+  CoreHog hog[2];         // the devices that the stream has for itself
 
   CoreHandle()
     :deviceBuffer(0), drainCounter(0), internalDrain(false), drainHandled(false), shared(new CoreShared), broken(false), brokenInput(WHOLE), begun(false), queue(0)
@@ -1925,12 +2000,6 @@ struct CoreHandle {
   // Only for the thread of the input device.
   CoreGap &gapOfInput( bool duplex ) { return duplex && id[0] != id[1] ? queued.broken : brokenInput; }
 };
-
-#if defined( MAC_OS_VERSION_12_0 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_12_0 )
-  #define KAUDIOOBJECTPROPERTYELEMENT kAudioObjectPropertyElementMain
-#else
-  #define KAUDIOOBJECTPROPERTYELEMENT kAudioObjectPropertyElementMaster // deprecated with macOS 12
-#endif
 
 RtApiCore:: RtApiCore()
 {
@@ -2422,6 +2491,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
                                    RtAudioFormat format, unsigned int *bufferSize,
                                    RtAudio::StreamOptions *options )
 {
+  CoreHog hog; // until the stream has it
   AudioDeviceID id = 0;
   for ( unsigned int m=0; m<deviceList_.size(); m++ ) {
     if ( deviceList_[m].ID == deviceId ) {
@@ -2580,26 +2650,14 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   stream_.bufferSize = *bufferSize;
   stream_.nBuffers = 1;
 
-  // Try to set "hog" mode ... it's not clear to me this is working.
+  // Try to get exclusive access.  It is given back at the end of this
+  // function if the stream does not open.
   if ( options && options->flags & RTAUDIO_HOG_DEVICE ) {
-    pid_t hog_pid;
-    dataSize = sizeof( hog_pid );
-    property.mSelector = kAudioDevicePropertyHogMode;
-    result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &hog_pid );
+    result = hog.take( id );
     if ( result != noErr ) {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting 'hog' state!";
+      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting 'hog' state!";
       errorText_ = errorStream_.str();
       return FAILURE;
-    }
-
-    if ( hog_pid != getpid() ) {
-      hog_pid = getpid();
-      result = AudioObjectSetPropertyData( id, &property, 0, NULL, dataSize, &hog_pid );
-      if ( result != noErr ) {
-        errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting 'hog' state!";
-        errorText_ = errorStream_.str();
-        return FAILURE;
-      }
     }
   }
 
@@ -2795,6 +2853,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   handle->iStream[mode] = firstStream;
   handle->nStreams[mode] = streamCount;
   handle->id[mode] = id;
+  handle->hog[mode].swap( hog );
   updateLatency( mode );
   try {
     handle->blocks.setup( mode == INPUT ? 1 : 0, firstStream, streamSizes, *bufferSize, sampleRate );
