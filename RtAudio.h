@@ -717,7 +717,11 @@ class RTAUDIO_DLL_PUBLIC RtAudio
       seconds.  With 500 ppm and more, which real devices do not have, some
       input was lost.
     - JACK: all ports have the clock of the server.
-    - DirectSound and OSS were not measured, and do not correct it either.
+    - DirectSound was not measured, and does not correct it either.
+    - OSS does not correct it either, and it is not known when it gives a
+      status: it does so only if reading or writing fails, which need not
+      happen when the sound has a gap.  On FreeBSD 15.0, RtAudio found no OSS
+      device, so this could not be measured.
   */
   RtAudioErrorType openStream( RtAudio::StreamParameters *outputParameters,
                                RtAudio::StreamParameters *inputParameters,
