@@ -131,6 +131,43 @@ static inline bool testStops( Stream &stream, const char *name, int stops )
   return true;
 }
 
+// The callback ends the stream with its result while the application stops it,
+// or just before that, or alone. Then the next start works.
+static inline bool testResults( Stream &stream )
+{
+  double longest = 0;
+  for ( int i=0; i<12; i++ ) {
+    const int result = i % 2 + 1;
+    const int when = i / 2 % 3;
+    const bool aborts = i >= 6;
+    stream.held = stream.run + 1;
+    stream.result = result;
+    if ( !check( stream.start() && Stream::until( [&] { return stream.inside > 0; } ), "the stream runs" ) ) return false;
+    std::thread release( [&] { if ( when == 0 ) pause( 20000 ); stream.held = 0; } );
+    if ( when == 1 ) Stream::until( [&] { return stream.inside == 0; } );
+    if ( when == 2 ) check( Stream::until( [&] { return !stream.audio.isStreamRunning(); } ), "the callback ends the stream" );
+    const Clock::time_point begin = Clock::now();
+    if ( when != 2 ) {
+      if ( aborts ) stream.audio.abortStream();
+      else stream.audio.stopStream();
+    }
+    longest = std::max( longest, since( begin ) );
+    release.join();
+    const bool over = stream.audio.waitForCallbackEnd( 5000 );
+    stream.result = 0;
+    if ( !check( over, "true after the end of the stream" ) ) return false;
+    if ( !check( stream.start(), "start after a callback that ended the stream" ) ) return false;
+    // A late end of the last run would stop this one.
+    if ( !check( stream.calls( 3 ), "callbacks after that start" ) ) return false;
+    pause( 60000 );
+    if ( !check( stream.calls( 2 ) && stream.audio.isStreamRunning(), "the stream still runs after that" ) ) return false;
+    stream.audio.abortStream();
+    stream.audio.waitForCallbackEnd( 5000 );
+  }
+  std::cout << "  the longest stop with a result of the callback took " << longest * 1000 << " ms" << std::endl;
+  return true;
+}
+
 // "find" gives the number of the output device for an RtAudio object.
 template<typename Find> int test( RtAudio::Api api, Find find, int stops = 200 )
 {
@@ -152,7 +189,7 @@ template<typename Find> int test( RtAudio::Api api, Find find, int stops = 200 )
     if ( !check( stream.start() && Stream::until( [&] { return stream.inside > 0; } ), "the stream runs" ) ) return faults;
     std::thread release( [&] { pause( i * 41 % 3000 ); stream.held = 0; } );
     pause( i * 23 % 3000 );
-    // With DirectSound only stopStream() stops it when the callback has aborted it.
+    // Refused when the callback has just ended the stream itself.
     if ( stream.audio.abortStream() != RTAUDIO_NO_ERROR ) stream.audio.stopStream();
     const bool over = stream.audio.waitForCallbackEnd( 5000 );
     stream.result = 0;
@@ -164,12 +201,15 @@ template<typename Find> int test( RtAudio::Api api, Find find, int stops = 200 )
     stream.audio.waitForCallbackEnd( 5000 );
   }
 
+  if ( !testResults( stream ) ) return faults;
+
   check( stream.start() && stream.calls(), "the stream runs" );
   Clock::time_point begin = Clock::now();
   check( !stream.audio.waitForCallbackEnd( 5000 ) && since( begin ) < 1, "false at once while the stream runs" );
 
-  // Two callbacks, one of the stream itself and one of another stream.
-  {
+  // Two callbacks, one of the stream itself and one of another stream. Only one
+  // stream can be open with ASIO.
+  if ( api != RtAudio::WINDOWS_ASIO ) {
     Stream second( api );
     if ( check( second.open( find( second.audio ) ), "open a second stream" ) ) {
       check( second.start() && second.calls(), "the second stream runs" );
@@ -200,6 +240,7 @@ template<typename Find, typename Input> int testInput( RtAudio::Api api, Find fi
     }
     if ( !check( stream.open( duplex ? find( stream.audio ) : 0, id ), duplex ? "open a duplex stream" : "open an input stream" ) ) return faults;
     if ( !testStops( stream, duplex ? "duplex" : "input", stops ) ) return faults;
+    if ( !testResults( stream ) ) return faults;
   }
   return faults;
 }
@@ -247,7 +288,10 @@ template<typename Find> int testStopElsewhere( RtAudio::Api api, Find find )
       pause( 5000 );
       if ( begun != stream.begun ) late++;
     }
-    else stop.join();
+    else {
+      stop.join();
+      check( false, "true after the stop of another thread" );
+    }
   }
   std::cout << "  " << late << " callbacks after the answer in 40 stops" << std::endl;
   check( late == 0, "no callback begins after the answer" );

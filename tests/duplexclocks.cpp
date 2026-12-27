@@ -187,6 +187,7 @@ int main( int argc, char *argv[] )
   long breaks = 0, silence = 0;
   int untold = 0, alone = 0, foreign = 0;
   double longest = 0;
+  bool tooLong = false;
   for ( const Gap &gap : gaps ) {
     // Silence is an output that came too late, and if some of the sound is
     // missing, input was lost. With ALSA the output that came too late is
@@ -205,6 +206,9 @@ int main( int argc, char *argv[] )
     const bool told = reports > 0 && ( status & wanted ) == wanted;
     if ( !told ) ( other ? foreign : untold )++;
     longest = std::max( longest, gap.last - gap.first );
+    // A gap of the clocks can come just before the one that this test makes
+    // itself. hear() takes them for one within a quarter of a second.
+    if ( gap.last - gap.first >= ( gap.breaks > 1 ? 0.25 + std::max( 0.25, test.stall / 1000. + 0.1 ) : 0.5 ) ) tooLong = true;
     breaks += gap.breaks;
     silence += gap.silence;
     if ( !told || gaps.size() <= 12 || &gap - &gaps[0] < 6 )
@@ -222,7 +226,7 @@ int main( int argc, char *argv[] )
             << silence << " frames of silence, up to " << longest << " s; " << untold << " gaps without a report, " << test.reports.size() << " reports, " << alone << " without a gap; "
             << test.number << " frames of input, " << heard << " heard, latency up to " << latency << ", " << warnings << " warnings";
   if ( !others.empty() ) std::cout << "; " << others.size() << " gaps from the tools, " << foreign << " of them without a report";
-  bool good = heard > ( seconds - 4 ) * 0.9 * RATE && untold == 0 && alone == 0 && longest < 0.5;
+  bool good = heard > ( seconds - 4 ) * 0.9 * RATE && untold == 0 && alone == 0 && !tooLong;
   if ( alsa || core ) {
     // The time in which the clocks use up one buffer, or with ALSA the room of
     // five. The timer of snd-aloop has 4 ms, and takes half of that from it on

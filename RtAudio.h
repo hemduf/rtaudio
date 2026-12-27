@@ -787,7 +787,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     user-provided errorCallback function (or otherwise printed to
     stderr).  The audio callback should not call this function.  With
     WASAPI, JACK, ALSA, PulseAudio and PipeWire it then does nothing and gives
-    an RTAUDIO_WARNING.
+    an RTAUDIO_WARNING.  With ASIO it waits one second at most for a callback
+    that still runs: see waitForCallbackEnd().
   */
   void closeStream( void );
 
@@ -836,7 +837,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     none can begin before the next start.  It returns false
     - when the time has passed, for example because the callback does not return.
       Then the callback can still run: do not free what it uses, and do not start
-      the stream.  closeStream() and the destructor wait for it without a limit;
+      the stream.  closeStream() and the destructor wait for it without a limit,
+      except with ASIO (see below);
     - when the stream runs, because nobody has stopped it, or because another
       thread has started it again before this call;
     - at once in an audio callback, also in that of another stream (that of
@@ -858,19 +860,18 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     false a little before all of that is done.  So call this function then as
     well, before the next start.
 
-    Known faults with other APIs, hemduf/nativeui#2324:
-    - OSS: a start just after the stop can leave the stream without callbacks,
-      and closeStream() just after the stop can wait forever.
-    - DirectSound: when the callback returns 1 or 2 during a stop, stopStream()
-      can wait forever.  After a callback that returned 2, a start is refused
-      until stopStream() has been called.
-    - ASIO: when the callback returns 1 or 2 during or before a stop, the stop
-      can take more than a second, the next start can be refused, or the new run
-      can be stopped.
-
-    With ASIO the function was not run, because that needs a driver.  It knows
+    With ASIO the function was only run with a stand-in for a driver.  It knows
     the callback of the application, but not what the driver still does after
-    the stop.
+    the stop.  There, closeStream() and the destructor wait one second at most
+    for a callback that still runs after the driver has stopped.  After that
+    they unload the driver and free the buffers, and the destructor the object,
+    although the callback still uses them.  So if your callback can take longer,
+    call stopStream() and this function first, and close or destroy the stream
+    only when it has returned true.  That is not for the end of a process, where
+    Windows can have ended the thread of the callback.  After a callback that
+    has ended the stream they also wait for the thread that stops the driver, and
+    for as long as the driver needs.  The limit of one second for the callback
+    was tested with the stand-in too, and not with a real driver.
   */
   bool waitForCallbackEnd( unsigned int milliseconds );
 
