@@ -806,9 +806,9 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     processing. An RTAUDIO_WARNING is returned if a stream is not open
     or is already running.
 
-    With ALSA, it waits as stopStream() does if the callback that has
-    stopped the stream still runs.  An audio callback that calls it never
-    waits: if another thread starts, stops or closes the stream at that
+    With ALSA and PulseAudio, it waits as stopStream() does if the
+    callback that has stopped the stream still runs.  An audio callback
+    that calls it never waits: if another thread starts, stops or closes the stream at that
     moment, the stream is not started and an RTAUDIO_WARNING is returned.
   */
   RtAudioErrorType startStream( void );
@@ -819,8 +819,8 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     processing.  An RTAUDIO_WARNING is returned if a stream is not
     open or is already stopped.
 
-    With ALSA, stopStream() and abortStream() also wait until the audio
-    callback has ended if it runs at that moment.  So none runs when they
+    With ALSA and PulseAudio, stopStream() and abortStream() also wait
+    until the audio callback has ended if it runs at that moment.  So none runs when they
     have returned, unless a callback has started the stream again.  They
     do not return if the callback never ends.  Do not hold a lock that the
     callback or the error callback needs when you call them.
@@ -831,6 +831,11 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     at that moment, they return at once and the stream is stopped a little
     later, but not if it was started again until then.  No callback
     begins meanwhile, but isStreamRunning() can still be true.
+
+    They do not wait without end for a PulseAudio server that gives no
+    answer, but two seconds, and stopStream() also the time that the
+    output queue needs.  With an output the result is then an
+    RTAUDIO_SYSTEM_ERROR.
   */
   RtAudioErrorType stopStream( void );
 

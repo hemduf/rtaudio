@@ -3,10 +3,12 @@
 # card: a server of its own gets null sinks, and loses them.
 #
 # usage: pulselost.sh <path of the devicelost program> [path of streamstops]
+#                     [path of pulsestall]
 
 set -u
 program=$1
 stops=${2:-}
+stall=${3:-}
 work=$(mktemp -d)
 export XDG_RUNTIME_DIR="$work" PULSE_RUNTIME_PATH="$work/pulse" HOME="$work"
 unset PULSE_SERVER
@@ -59,6 +61,12 @@ if [ -n "$stops" ]; then
   echo "== stops"
   add_device > /dev/null
   "$stops" pulse 10 lost lost.monitor || failures=$((failures + 1))
+fi
+
+if [ -n "$stall" ]; then
+  echo "== a server that gives no answer"
+  add_device > /dev/null
+  "$stall" "$(cat "$PULSE_RUNTIME_PATH/pid")" lost lost.monitor || failures=$((failures + 1))
 fi
 
 [ $failures -eq 0 ] && echo passed || echo "$failures failed"

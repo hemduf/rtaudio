@@ -126,8 +126,11 @@ std::string convertCharPointerToStdString(const wchar_t* text)
   #define MUTEX_UNLOCK(A)     pthread_mutex_unlock(A)
 #endif
 
-#if defined(__LINUX_ALSA__)
+#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
+#if !defined(__APPLE__) // which has no semaphore for this
 #include <semaphore.h>
+#define RTAUDIO_SEMAPHORE
+#endif
 
 // True on a thread that is in an audio callback, of any stream and any API.
 static thread_local bool inAudioCallback = false;
@@ -175,7 +178,7 @@ struct CallbackMark {
 // Wakes the thread of a guard, see below. The audio callback does it too.
 class WorkSignal {
 public:
-#if defined(__LINUX_ALSA__) // without a lock
+#if defined(RTAUDIO_SEMAPHORE) // without a lock
   WorkSignal() { sem_init( &semaphore_, 0, 0 ); }
   ~WorkSignal() { sem_destroy( &semaphore_ ); }
   void post() { sem_post( &semaphore_ ); }
@@ -288,7 +291,7 @@ public:
     : guard_( guard ), locked_( !guard->inCallback() ) { if ( locked_ ) guard_->mutex.lock(); }
   ~StreamLock() { if ( locked_ ) guard_->mutex.unlock(); }
 
-#if defined(__LINUX_ALSA__)
+#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
   // For the functions that start and stop a stream. They hold the lock until
   // they return, also while they wait for the callback. So an audio callback,
   // of this or another stream, never waits for the lock: it only tries it.
@@ -315,7 +318,7 @@ public:
     : thread_( guard.callbackThread[slot] )
   {
     thread_ = std::this_thread::get_id();
-#if defined(__LINUX_ALSA__)
+#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
     before_ = inAudioCallback;
     inAudioCallback = true;
 #endif
@@ -323,7 +326,7 @@ public:
   ~CallbackScope()
   {
     thread_ = std::thread::id();
-#if defined(__LINUX_ALSA__)
+#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
     inAudioCallback = before_;
 #endif
   }
@@ -332,7 +335,7 @@ private:
   CallbackScope( const CallbackScope & );
   CallbackScope &operator=( const CallbackScope & );
   std::atomic<std::thread::id> &thread_;
-#if defined(__LINUX_ALSA__)
+#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
   bool before_;
 #endif
 };
@@ -648,6 +651,7 @@ public:
   DeviceWatch *watch_ = nullptr;
   void watchDevice( StreamMode mode, const char *name );
   void stopWatching( void );
+  void waitForCallback( void );
   RtAudioErrorType streamFailed( int paError );
 
   void probeDevices( void ) override;
@@ -1266,7 +1270,7 @@ void RtApi :: runWorker( std::shared_ptr<StreamGuard> guard )
 // nothing to do or to report.
 void RtApi :: endRun( unsigned long run, bool discard )
 {
-#if defined(__LINUX_ALSA__)
+#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
   StreamLock lock( guard_, StreamLock::TRY );
   if ( !lock.isLocked() ) guard_->noteStop( run, discard );
   else if ( run == guard_->run && stream_.state == STREAM_RUNNING ) {
@@ -12058,6 +12062,7 @@ public:
   {
     // Nothing else touches the rest once the thread has ended.
     if ( loop_ ) pa_threaded_mainloop_stop( loop_ );
+    freeLimit();
     if ( stream_ ) {
       pa_stream_disconnect( stream_ );
       pa_stream_unref( stream_ );
@@ -12067,6 +12072,30 @@ public:
       pa_context_unref( context_ );
     }
     if ( loop_ ) pa_threaded_mainloop_free( loop_ );
+  }
+
+  // A server can be there and give no answer. From now on until endLimit() the
+  // functions below give PA_ERR_TIMEOUT when it takes more than two seconds, and
+  // the time for what waits in the buffer if that is still to be played. A sink
+  // takes its blocks one after the other, so its latency can come twice; it is
+  // two seconds with a null sink. This also ends the wait of another thread.
+  void beginLimit( bool drains )
+  {
+    Lock lock( loop_ );
+    freeLimit();
+    pa_usec_t time = 2 * PA_USEC_PER_SEC;
+    if ( drains ) {
+      const pa_buffer_attr *attributes = pa_stream_get_buffer_attr( stream_ );
+      const pa_timing_info *info = pa_stream_get_timing_info( stream_ );
+      if ( attributes ) time += pa_bytes_to_usec( attributes->tlength, &spec_ );
+      if ( info ) time += 2 * std::max( info->sink_usec, info->configured_sink_usec );
+    }
+    limit_ = pa_context_rttime_new( context_, pa_rtclock_now() + time, expired, this );
+  }
+  void endLimit( void )
+  {
+    Lock lock( loop_ );
+    freeLimit();
   }
 
   // The functions return 0, or a negative value and the error.
@@ -12195,7 +12224,7 @@ private:
 
   explicit PulseStream( const pa_sample_spec &spec )
     : loop_( NULL ), context_( NULL ), stream_( NULL ), spec_( spec ), direction_( PA_STREAM_NODIRECTION ),
-      informed_( false ), flushed_( false ), drained_( false ), begun_( true ), end_( 0 ), gap_( false ), filled_( 0 ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
+      informed_( false ), flushed_( false ), drained_( false ), begun_( true ), end_( 0 ), gap_( false ), limit_( NULL ), expired_( false ), filled_( 0 ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
   PulseStream( const PulseStream & );
   PulseStream &operator=( const PulseStream & );
 
@@ -12243,8 +12272,9 @@ private:
   {
     const pa_context_state_t context = pa_context_get_state( context_ );
     const pa_stream_state_t stream = pa_stream_get_state( stream_ );
-    if ( PA_CONTEXT_IS_GOOD( context ) && PA_STREAM_IS_GOOD( stream ) ) return true;
-    if ( error ) *error = context == PA_CONTEXT_FAILED || stream == PA_STREAM_FAILED ? pa_context_errno( context_ ) : (int) PA_ERR_BADSTATE;
+    const bool good = PA_CONTEXT_IS_GOOD( context ) && PA_STREAM_IS_GOOD( stream );
+    if ( good && !expired_ ) return true;
+    if ( error ) *error = good ? (int) PA_ERR_TIMEOUT : context == PA_CONTEXT_FAILED || stream == PA_STREAM_FAILED ? pa_context_errno( context_ ) : (int) PA_ERR_BADSTATE;
     return false;
   }
 
@@ -12285,8 +12315,16 @@ private:
     pa_operation *operation = isGood( error ) ? function( stream_, succeeded, this ) : NULL;
     if ( !operation ) return failed( error );
     while ( pa_operation_get_state( operation ) == PA_OPERATION_RUNNING && isGood( error ) ) pa_threaded_mainloop_wait( loop_ );
+    if ( pa_operation_get_state( operation ) == PA_OPERATION_RUNNING ) pa_operation_cancel( operation ); // a late answer is not that of the next one
     pa_operation_unref( operation );
     return isGood( error ) && done_ ? 0 : failed( error );
+  }
+
+  void freeLimit( void )
+  {
+    if ( limit_ ) pa_threaded_mainloop_get_api( loop_ )->time_free( limit_ );
+    limit_ = NULL;
+    expired_ = false;
   }
 
   void signal( void ) { pa_threaded_mainloop_signal( loop_, 0 ); }
@@ -12305,6 +12343,11 @@ private:
     if ( stream->flushed_ || stream->drained_ ) return;
     const pa_buffer_attr *attributes = pa_stream_get_buffer_attr( stream->stream_ );
     if ( stream->begun_ || !attributes || pa_stream_get_underflow_index( stream->stream_ ) > stream->end_ + (int64_t) attributes->tlength ) stream->gap_ = true;
+  }
+  static void expired( pa_mainloop_api *, pa_time_event *, const struct timeval *, void *self )
+  {
+    static_cast<PulseStream *>( self )->expired_ = true;
+    static_cast<PulseStream *>( self )->signal();
   }
   static void started( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->begun_ = true; }
   static void informed( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = true; }
@@ -12330,6 +12373,8 @@ private:
   bool begun_;             // the server has said that it plays, since then
   int64_t end_;            // place of the last byte before that, as the server counts
   bool gap_;               // since the last call of gap()
+  pa_time_event *limit_;   // or NULL, if the functions wait as long as it takes
+  bool expired_;           // the limit is over
   size_t filled_;          // bytes written since the flush
   int done_;
   std::vector<char> ring_; // the input that read() has not given yet
@@ -12344,8 +12389,21 @@ struct PulseAudioHandle {
   bool inputRead; // the user buffer has the input of the last read
   pthread_t thread;
   pthread_cond_t runnable_cv;
-  bool runnable;
-  PulseAudioHandle() : s_play(0), s_rec(0), inputRead(false), runnable(false) { }
+  CallbackMark mark;
+  PulseAudioHandle() : s_play(0), s_rec(0), inputRead(false) { }
+
+  // While a stream is stopped or closed, neither this thread nor that of the
+  // callback waits without end for a server that gives no answer.
+  void beginLimit( bool drains )
+  {
+    if ( s_play ) s_play->beginLimit( drains );
+    if ( s_rec ) s_rec->beginLimit( false );
+  }
+  void endLimit( void )
+  {
+    if ( s_play ) s_play->endLimit();
+    if ( s_rec ) s_rec->endLimit();
+  }
 };
 
 // The following 3 functions are called by the device probing
@@ -13008,7 +13066,6 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
     if ( stream_.callbackInfo.isRunning ) {
       stream_.callbackInfo.isRunning = false;
       MUTEX_LOCK( &stream_.mutex );
-      pah->runnable = true;
       pthread_cond_signal( &pah->runnable_cv );
       MUTEX_UNLOCK( &stream_.mutex );
       pthread_join( pah->thread, 0 );
@@ -13050,11 +13107,9 @@ void RtApiPulse::closeStream( void )
 
   stream_.callbackInfo.isRunning = false;
   if ( pah ) {
+    pah->beginLimit( false );
     MUTEX_LOCK( &stream_.mutex );
-    if ( stream_.state == STREAM_STOPPED ) {
-      pah->runnable = true;
-      pthread_cond_signal( &pah->runnable_cv );
-    }
+    pthread_cond_signal( &pah->runnable_cv ); // the thread also waits when a stop was noted
     MUTEX_UNLOCK( &stream_.mutex );
 
     pthread_join( pah->thread, 0 );
@@ -13111,24 +13166,21 @@ void RtApiPulse::callbackEvent( void )
   CallbackScope scope( *guard_ );
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
 
-  if ( stream_.state == STREAM_STOPPED ) {
-    MUTEX_LOCK( &stream_.mutex );
-    while ( !pah->runnable )
-      pthread_cond_wait( &pah->runnable_cv, &stream_.mutex );
+  CallbackMark::Scope call = { &stream_.mutex, &pah->runnable_cv, NULL };
 
-    if ( stream_.state != STREAM_RUNNING ) {
-      MUTEX_UNLOCK( &stream_.mutex );
-      return;
-    }
+  MUTEX_LOCK( &stream_.mutex );
+  while ( stream_.callbackInfo.isRunning && ( stream_.state == STREAM_STOPPED || guard_->isNoted() ) )
+    pthread_cond_wait( &pah->runnable_cv, &stream_.mutex );
+
+  // The state is the one of this moment until the mark is set, so no callback
+  // begins after waitForCallback().
+  if ( stream_.state != STREAM_RUNNING || guard_->isNoted() ) {
     MUTEX_UNLOCK( &stream_.mutex );
-  }
-
-  if ( stream_.state == STREAM_CLOSED ) {
-    errorText_ = "RtApiPulse::callbackEvent(): the stream is closed ... "
-      "this shouldn't happen!";
-    error( RTAUDIO_WARNING );
     return;
   }
+  const unsigned long run = guard_->run;
+  call.begin( pah->mark );
+  MUTEX_UNLOCK( &stream_.mutex );
 
   RtAudioCallback callback = stream_.callbackInfo.callback;
   double streamTime = getStreamTime();
@@ -13144,7 +13196,7 @@ void RtApiPulse::callbackEvent( void )
   }
 
   if ( doStopStream == 2 ) {
-    abortStream();
+    endRun( run, true );
     return;
   }
 
@@ -13152,7 +13204,11 @@ void RtApiPulse::callbackEvent( void )
   void *pulse_in = stream_.doConvertBuffer[INPUT] ? stream_.deviceBuffer : stream_.userBuffer[INPUT];
   void *pulse_out = stream_.doConvertBuffer[OUTPUT] ? stream_.deviceBuffer : stream_.userBuffer[OUTPUT];
 
-  if ( stream_.state != STREAM_RUNNING )
+  if ( run != guard_->run ) { // stopped and started again since the callback began
+    MUTEX_UNLOCK( &stream_.mutex );
+    return;
+  }
+  if ( stream_.state != STREAM_RUNNING || guard_->isNoted() )
     goto unlock;
 
   int pa_error;
@@ -13170,6 +13226,7 @@ void RtApiPulse::callbackEvent( void )
 
     if ( pah->s_play->write( pulse_out, bytes, &pa_error ) < 0 ) {
       if ( pulseStreamIsLost( pa_error ) ) goto lost;
+      if ( pa_error == PA_ERR_TIMEOUT ) goto unlock; // the stream is being stopped or closed
       errorStream_ << "RtApiPulse::callbackEvent: audio write error, " <<
         pa_strerror( pa_error ) << ".";
       errorText_ = errorStream_.str();
@@ -13190,6 +13247,7 @@ void RtApiPulse::callbackEvent( void )
     if ( pah->s_rec->read( pulse_in, bytes, &pa_error ) < 0 ) {
       pah->inputRead = false;
       if ( pulseStreamIsLost( pa_error ) ) goto lost;
+      if ( pa_error == PA_ERR_TIMEOUT ) goto unlock; // the stream is being stopped or closed
       errorStream_ << "RtApiPulse::callbackEvent: audio read error, " <<
         pa_strerror( pa_error ) << ".";
       errorText_ = errorStream_.str();
@@ -13208,7 +13266,7 @@ void RtApiPulse::callbackEvent( void )
   RtApi::tickStreamTime();
 
   if ( doStopStream == 1 )
-    stopStream();
+    endRun( run, false );
   return;
 
  lost:
@@ -13218,18 +13276,24 @@ void RtApiPulse::callbackEvent( void )
   reportLostDevice( guard_, guard_->stream );
 }
 
+void RtApiPulse::waitForCallback( void )
+{
+  PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
+  if ( pah ) pah->mark.wait( &stream_.mutex, &pah->runnable_cv );
+}
+
 RtAudioErrorType RtApiPulse::startStream( void )
 {
-  StreamLock lock( guard_ );
+  StreamLock lock( guard_, StreamLock::TRY );
+  if ( !lock.isLocked() ) // only an audio callback, which must not wait
+    return warning( "RtApiPulse::startStream(): another thread starts, stops or closes the stream at this moment!" );
   if ( stream_.state != STREAM_STOPPED ) {
-    if ( stream_.state == STREAM_RUNNING )
-      errorText_ = "RtApiPulse::startStream(): the stream is already running!";
-    else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
-      errorText_ = "RtApiPulse::startStream(): the stream is stopping or closed!";
-    return error( RTAUDIO_WARNING );
+    return warning( stream_.state == STREAM_RUNNING ? "RtApiPulse::startStream(): the stream is already running!"
+                                                    : "RtApiPulse::startStream(): the stream is stopping or closed!" );
   }
   
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
+  waitForCallback(); // the one that has stopped the stream can still run
 
   MUTEX_LOCK( &stream_.mutex );
 
@@ -13239,10 +13303,10 @@ RtAudioErrorType RtApiPulse::startStream( void )
   #endif
   */
   
+  guard_->run++;
   stream_.state = STREAM_RUNNING;
 
   pah->inputRead = false;
-  pah->runnable = true;
   pthread_cond_signal( &pah->runnable_cv );
   MUTEX_UNLOCK( &stream_.mutex );
   return RTAUDIO_NO_ERROR;
@@ -13250,72 +13314,74 @@ RtAudioErrorType RtApiPulse::startStream( void )
 
 RtAudioErrorType RtApiPulse::stopStream( void )
 {
-  StreamLock lock( guard_ );
-  if ( stream_.state != STREAM_RUNNING && stream_.state != STREAM_STOPPING ) {
-    if ( stream_.state == STREAM_STOPPED )
-      errorText_ = "RtApiPulse::stopStream(): the stream is already stopped!";
-    else if ( stream_.state == STREAM_CLOSED )
-      errorText_ = "RtApiPulse::stopStream(): the stream is closed!";
-    return error( RTAUDIO_WARNING );
+  StreamLock lock( guard_, StreamLock::TRY );
+  const unsigned long run = guard_->run;
+  const StreamState state = stream_.state;
+  if ( state != STREAM_RUNNING && state != STREAM_STOPPING ) {
+    const RtAudioErrorType result = warning( state == STREAM_STOPPED ? "RtApiPulse::stopStream(): the stream is already stopped!"
+                                                                     : "RtApiPulse::stopStream(): the stream is closed!" );
+    if ( lock.isLocked() ) waitForCallback(); // it can be the one that has stopped the stream
+    return result;
   }
-    
+  if ( !lock.isLocked() ) { // only an audio callback, which must not wait
+    guard_->noteStop( run, false );
+    return RTAUDIO_NO_ERROR;
+  }
+
   PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
-
   stream_.state = STREAM_STOPPED;
+  pah->beginLimit( true );
   MUTEX_LOCK( &stream_.mutex );
-
-  if ( pah ) {
-    pah->runnable = false;
-    if ( pah->s_play ) {
-      int pa_error;
-      if ( pah->s_play->drain( &pa_error ) < 0 ) {
-        errorStream_ << "RtApiPulse::stopStream: error draining output device, " <<
-          pa_strerror( pa_error ) << ".";
-        errorText_ = errorStream_.str();
-        MUTEX_UNLOCK( &stream_.mutex );
-        return streamFailed( pa_error );
-      }
-    }
-  }
-
-  stream_.state = STREAM_STOPPED;
+  int result = 0, pa_error = 0;
+  if ( pah->s_play ) result = pah->s_play->drain( &pa_error );
   MUTEX_UNLOCK( &stream_.mutex );
-  return RTAUDIO_NO_ERROR;
+  pah->endLimit();
+
+  RtAudioErrorType failure = RTAUDIO_NO_ERROR;
+  if ( result < 0 ) {
+    errorStream_ << "RtApiPulse::stopStream: error draining output device, " <<
+      pa_strerror( pa_error ) << ".";
+    errorText_ = errorStream_.str();
+    failure = streamFailed( pa_error );
+  }
+  waitForCallback();
+  return failure;
 }
 
 RtAudioErrorType RtApiPulse::abortStream( void )
 {
-  StreamLock lock( guard_ );
-  if ( stream_.state != STREAM_RUNNING ) {
-    if ( stream_.state == STREAM_STOPPED )
-      errorText_ = "RtApiPulse::abortStream(): the stream is already stopped!";
-    else if ( stream_.state == STREAM_STOPPING || stream_.state == STREAM_CLOSED )
-      errorText_ = "RtApiPulse::abortStream(): the stream is stopping or closed!";
-    return error( RTAUDIO_WARNING );
+  StreamLock lock( guard_, StreamLock::TRY );
+  const unsigned long run = guard_->run;
+  const StreamState state = stream_.state;
+  if ( state != STREAM_RUNNING ) {
+    const RtAudioErrorType result = warning( state == STREAM_STOPPED ? "RtApiPulse::abortStream(): the stream is already stopped!"
+                                                                     : "RtApiPulse::abortStream(): the stream is stopping or closed!" );
+    if ( lock.isLocked() ) waitForCallback(); // it can be the one that has stopped the stream
+    return result;
   }
-  
-  PulseAudioHandle *pah = static_cast<PulseAudioHandle*>( stream_.apiHandle );
+  if ( !lock.isLocked() ) { // only an audio callback, which must not wait
+    guard_->noteStop( run, true );
+    return RTAUDIO_NO_ERROR;
+  }
 
+  PulseAudioHandle *pah = static_cast<PulseAudioHandle *>( stream_.apiHandle );
   stream_.state = STREAM_STOPPED;
+  pah->beginLimit( false );
   MUTEX_LOCK( &stream_.mutex );
-
-  if ( pah ) {
-    pah->runnable = false;
-    if ( pah->s_play ) {
-      int pa_error;
-      if ( pah->s_play->flush( &pa_error ) < 0 ) {
-        errorStream_ << "RtApiPulse::abortStream: error flushing output device, " <<
-          pa_strerror( pa_error ) << ".";
-        errorText_ = errorStream_.str();
-        MUTEX_UNLOCK( &stream_.mutex );
-        return streamFailed( pa_error );
-      }
-    }
-  }
-
-  stream_.state = STREAM_STOPPED;
+  int result = 0, pa_error = 0;
+  if ( pah->s_play ) result = pah->s_play->flush( &pa_error );
   MUTEX_UNLOCK( &stream_.mutex );
-  return RTAUDIO_NO_ERROR;
+  pah->endLimit();
+
+  RtAudioErrorType failure = RTAUDIO_NO_ERROR;
+  if ( result < 0 ) {
+    errorStream_ << "RtApiPulse::abortStream: error flushing output device, " <<
+      pa_strerror( pa_error ) << ".";
+    errorText_ = errorStream_.str();
+    failure = streamFailed( pa_error );
+  }
+  waitForCallback();
+  return failure;
 }
 
 //******************** End of __LINUX_PULSE__ *********************//

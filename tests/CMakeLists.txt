@@ -151,6 +151,10 @@ if (RTAUDIO_API_PULSE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(pulsedevices PRIVATE ${INCDIRS})
     target_link_libraries(pulsedevices ${LIBRTAUDIO} ${LINKLIBS})
     add_test(NAME pulsedevices COMMAND pulsedevices)
+
+    # Halts and ends a server of its own, see pulselost.sh.
+    add_executable(pulsestall pulsestall.cpp)
+    target_link_libraries(pulsestall ${LIBRTAUDIO} ${LINKLIBS})
 endif()
 
 if (RTAUDIO_API_WASAPI)

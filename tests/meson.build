@@ -37,6 +37,7 @@ endif
 if pulse_dep.found() and host_machine.system() == 'linux'
 	pulsedevices = executable('pulsedevices', 'pulsedevices.cpp', dependencies: [rtaudio_dep, pulse_dep])
 	test('PulseAudio devices', pulsedevices)
+	pulsestall = executable('pulsestall', 'pulsestall.cpp', dependencies: rtaudio_dep)
 endif
 
 if wasapi_found
