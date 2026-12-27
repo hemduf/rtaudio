@@ -1,0 +1,56 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy: { fail-fast: false, matrix: { include: [ {a: alsa, k: plain}, {a: alsa, k: tsan}, {a: alsa, k: asan}, {a: pulse, k: asan}, {a: pulse, k: plain}, {a: pulse, k: tsan}, {a: jack, k: plain}, {a: pipe, k: plain} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update -q >/dev/null; sudo apt-get install -yq g++ libasound2-dev libpulse-dev pulseaudio pulseaudio-utils libjack-jackd2-dev jackd2 >/dev/null 2>&1; [ ${{matrix.a}} = pipe ] && sudo apt-get install -yq libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null 2>&1; echo installed $?
+    - run: |
+        set +e; K=${{matrix.k}}; A=${{matrix.a}}
+        [ $K = now ] && sed -i 's/^    if ( over ) return true;/    return true;/' RtAudio.cpp
+        [ $K = early ] && sed -i '0,/^  if ( doStopStream == 2 ) {/s//  guard_->calling[0] = 0;\n  if ( doStopStream == 2 ) {/' RtAudio.cpp
+        [ $K = noscope ] && sed -i 's/^    calling_ = run;/    (void) run;/' RtAudio.cpp
+        [ $K = norun ] && sed -i 's/if ( calling > 0 \&\& calling <= stopped ) over = false;/if ( calling > 0 ) over = false;/' RtAudio.cpp
+        git diff --stat
+        S=; [ $K = tsan ] && S="-fsanitize=thread"; [ $K = asan ] && S="-fsanitize=address,undefined"
+        sudo sysctl -w vm.mmap_rnd_bits=28 >/dev/null
+        case $A in alsa) D=ALSA; L="-lasound -ldl";; pulse) D=PULSE; L=-lpulse;; jack) D=JACK; L=-ljack;; pipe) D=PIPE; L="$(pkg-config --cflags --libs libpipewire-0.3)";; oss) D=OSS; mkdir -p o/sys; curl -sSfL https://raw.githubusercontent.com/freebsd/freebsd-src/release/14.1.0/sys/sys/soundcard.h -o o/sys/soundcard.h; mkdir -p o/sys; printf "#include <sys/ioctl.h>\n#define __packed __attribute__((packed))\n" > o/sys/ioccom.h; mkdir -p o/machine; echo "#include <endian.h>" > o/machine/endian.h; L=-Io;; esac
+        [ $D = JACK ] && D=UNIX_JACK || D=LINUX_$D
+        T="devicelost streamstops"; [ $A = alsa ] && T=alsalost
+        for t in $T; do g++ -std=c++11 -g -O1 -Wall -Wextra -Wno-unused-function $S -D__${D}__ -I. RtAudio.cpp rtaudio_c.cpp tests/$t.cpp -o $t $L -lpthread 2>&1 | grep -E "warning: |error: " | sed "s/^/$t /" & done; wait; ls -la $T
+        printf "race:libpulsecommon\nrace:libpulse.so\n" > supp; export TSAN_OPTIONS="suppressions=$PWD/supp"
+        [ $A$K = pipeasan ] && export ASAN_OPTIONS=detect_leaks=0 # the modules that PipeWire loads leave memory behind, as on master
+        # the cases of a lost device have their own jobs
+        sed -i 's/^for mode in running stopped; do/for mode in; do/' tests/pulselost.sh
+        case $A in alsa) timeout 400 ./alsalost;; oss) echo RESULT compiles; ls -la streamstops;; pipe) timeout 400 dbus-run-session -- bash tests/pipelost.sh $PWD/devicelost $PWD/streamstops;; *) timeout 300 bash tests/${A}lost.sh $PWD/devicelost $PWD/streamstops;; esac > out 2>&1; echo "exit $?"; echo "RESULT threads $(grep -c 'WARNING: Thread' out)"; grep "stops: after" out | sed 's/^/RESULT/'; cut -c1-220 out | tail -220; exit 0
+  oss:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { k: [new, new2, new3, old, asan, tsan] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        set +e; K=${{matrix.k}}; sudo sysctl -w vm.mmap_rnd_bits=28 >/dev/null; S=
+        [ $K = old ] && cp base/before.cpp RtAudio.cpp; [ $K = tsan ] && S="-fsanitize=thread"; [ $K = asan ] && S="-fsanitize=address,undefined"
+        g++ -std=c++11 -g -O1 -Wall -Wextra $S -D__LINUX_OSS__ -I. -Iinclude tests/ossstops.cpp -o t -lpthread 2>&1 | grep -E "warning: |error: "
+        ./t > out 2>&1; E=$?; ./t close > out2 2>&1; echo "exit $E and $?"; echo "RESULT threads $(cat out out2 | grep -c 'WARNING: Thread')"; cat out out2 | cut -c1-220 | head -150; exit 0
+  win:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { include: [ {a: asio, v: new}, {a: asio, v: new, n: 2}, {a: asio, v: old}, {a: asio, v: mid}, {a: ds, v: new}, {a: ds, v: new, n: 2}, {a: ds, v: old}, {a: wasapi, v: new} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ilammy/msvc-dev-cmd@v1
+    - shell: pwsh
+      run: |
+        if ('${{matrix.a}}' -ne 'asio') { . base/cable.ps1 }
+        $L = 'ole32.lib winmm.lib mfplat.lib mfuuid.lib ksuser.lib wmcodecdspuuid.lib user32.lib advapi32.lib dsound.lib psapi.lib'.Split(' ')
+        $D = @{ ds = '/D__WINDOWS_DS__'; wasapi = '/D__WINDOWS_WASAPI__'; asio = '/D__WINDOWS_ASIO__' }['${{matrix.a}}']
+        if ('${{matrix.v}}' -eq 'old') { copy base/before.cpp RtAudio.cpp -Force }
+        if ('${{matrix.v}}' -eq 'mid') { copy base/mid.cpp RtAudio.cpp -Force }
+        if ('${{matrix.a}}' -eq 'asio') { cl /nologo /W3 /EHsc /std:c++14 /O2 /I. /Iinclude $D tests/asiostops.cpp /Fet.exe @L | Select-String ' error ',' warning ' }
+        else { copy base/wce.cpp t.cpp; cl /nologo /EHsc /std:c++14 /O2 /I. /Iinclude $D t.cpp RtAudio.cpp @L | Select-String ' error ',' warning ' }
+        ./t.exe ${{matrix.a}} 5 > out.txt; "exit $LASTEXITCODE"; Get-Content out.txt; Select-String 'stops: after' out.txt | % { "RESULT" + $_.Line }; exit 0
