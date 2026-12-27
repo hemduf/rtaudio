@@ -560,7 +560,8 @@ static void testErrorTexts( int directions )
   CHECK( wrong == 0 );
   CHECK( cut > 0 );
   CHECK( parts > 0 );
-  CHECK( mended == xruns && ( mended > 0 || directions == ( OUTPUT | INPUT ) ) );
+  // The last fault can come just when they end, and then has another state.
+  CHECK( std::abs( mended - xruns ) <= 1 && ( mended > 0 || directions == ( OUTPUT | INPUT ) ) );
   CHECK( entries[0].size() < 25 );
   CHECK( allocations == 0 );
   CHECK( functions == 0 );
@@ -604,10 +605,21 @@ static void testCFaults()
   // The errors of the audio thread are not those of this function, which waits for them.
   for ( int i=0; i<200; i++ ) CHECK( rtaudio_open_stream( audio, NULL, NULL, RTAUDIO_FORMAT_FLOAT32, 48000, &frames, countedCallback, NULL, NULL, cError ) == RTAUDIO_ERROR_INVALID_USE );
   faulty = false;
+  sleepMs( 20 );
   CHECK( rtaudio_stop_stream( audio ) == RTAUDIO_ERROR_NONE );
   std::cout << "  " << faults - before << " errors, " << cErrors - told << " reported, " << allocations << " allocations of the audio thread" << std::endl;
   CHECK( cErrors - told == faults - before + 200 );
   CHECK( allocations == 0 );
+  // Two threads: each function returns its own error. The stream is open and stopped.
+  std::atomic<int> wrong( 0 );
+  std::atomic<bool> stop( false );
+  std::thread other( [&] { while ( !stop ) if ( rtaudio_stop_stream( audio ) != RTAUDIO_ERROR_WARNING ) wrong++; } );
+  for ( int i=0; i<20000; i++ )
+    if ( rtaudio_open_stream( audio, NULL, NULL, RTAUDIO_FORMAT_FLOAT32, 48000, &frames, countedCallback, NULL, NULL, cError ) != RTAUDIO_ERROR_INVALID_USE ) wrong++;
+  stop = true;
+  other.join();
+  std::cout << "  " << wrong << " wrong results with two threads" << std::endl;
+  CHECK( wrong == 0 );
   rtaudio_destroy( audio );
   cErrors = 0;
 }

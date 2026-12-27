@@ -4,20 +4,13 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
-#include <thread>
 
 #define MAX_ERROR_MESSAGE_LENGTH 512
 
 struct rtaudio {
   RtAudio *audio;
 
-  // The audio thread, or a thread of its own for the loss of a device, reports
-  // an error at any time. It must not be taken for the result of the function
-  // that runs just then, so that function looks only at callerr, where only the
-  // errors of its own thread are written, and no loss.
   std::atomic<rtaudio_error_t> errtype;
-  std::atomic<rtaudio_error_t> callerr;
-  std::atomic<std::thread::id> caller;
 
   std::atomic<rtaudio_error_cb_t> errcb; // of the last rtaudio_open_stream(), or NULL
 
@@ -96,11 +89,36 @@ rtaudio_error_t rtaudio_error_type(rtaudio_t audio) {
   return audio->errtype;
 }
 
-static void begin_call(rtaudio_t audio) {
-  audio->caller = std::this_thread::get_id();
-  audio->errtype = RTAUDIO_ERROR_NONE;
-  audio->callerr = RTAUDIO_ERROR_NONE;
-}
+// Exists while a function runs that returns an error. The audio thread, a
+// thread of its own for the loss of a device, or another function of the
+// application can report an error at the same time. That is not the result of
+// this function, so only the errors of its own thread are written here, and no
+// loss.
+struct Call {
+  const rtaudio_t audio;
+  rtaudio_error_t error;
+  Call *const outer; // that one has called the error callback, which has called this one
+
+  static thread_local Call *current;
+
+  explicit Call(rtaudio_t a) : audio(a), error(RTAUDIO_ERROR_NONE), outer(current) {
+    audio->errtype = RTAUDIO_ERROR_NONE;
+    current = this;
+  }
+  ~Call() { current = outer; }
+
+  static void report(rtaudio_t audio, rtaudio_error_t type) {
+    Call *call = current;
+    while (call && call->audio != audio) call = call->outer;
+    if (call) call->error = type;
+  }
+
+private:
+  Call(const Call &);
+  Call &operator=(const Call &);
+};
+
+thread_local Call *Call::current = NULL;
 
 static void set_error(rtaudio_t audio, rtaudio_error_t type, const char *text) {
   std::lock_guard<std::mutex> lock(audio->mutex);
@@ -110,24 +128,23 @@ static void set_error(rtaudio_t audio, rtaudio_error_t type, const char *text) {
 
 // The C++ functions return the loss of the device without a call of the
 // error callback, which reports it on its own.
-static rtaudio_error_t end_call(rtaudio_t audio, RtAudioErrorType result) {
+static rtaudio_error_t end_call(const Call &call, RtAudioErrorType result) {
   if (result == RTAUDIO_DEVICE_DISCONNECT) {
-    set_error(audio, RTAUDIO_ERROR_DEVICE_DISCONNECT, "RtAudio: the stream device was disconnected (and closed)!");
+    set_error(call.audio, RTAUDIO_ERROR_DEVICE_DISCONNECT, "RtAudio: the stream device was disconnected (and closed)!");
     return RTAUDIO_ERROR_DEVICE_DISCONNECT;
   }
-  return audio->callerr;
+  return call.error;
 }
 
 rtaudio_t rtaudio_create(rtaudio_api_t api) { return rtaudio_create_with_flags(api, 0); }
 
 rtaudio_t rtaudio_create_with_flags(rtaudio_api_t api, rtaudio_instance_flags_t flags) {
   rtaudio_t audio = new struct rtaudio();
-  begin_call(audio);
+  Call call(audio);
   audio->audio = new RtAudio((RtAudio::Api)api,
     [audio](RtAudioErrorType type, const std::string &errorText){
       set_error(audio, (rtaudio_error_t)type, errorText.c_str());
-      if (type != RTAUDIO_DEVICE_DISCONNECT && audio->caller == std::this_thread::get_id())
-        audio->callerr = (rtaudio_error_t)type;
+      if (type != RTAUDIO_DEVICE_DISCONNECT) Call::report(audio, (rtaudio_error_t)type);
       const rtaudio_error_cb_t errcb = audio->errcb;
       // The last step: it may destroy the object for a lost device.
       if (errcb) errcb((rtaudio_error_t)type, errorText.c_str());
@@ -157,9 +174,9 @@ rtaudio_device_info_t rtaudio_get_device_info(rtaudio_t audio, unsigned int id) 
   rtaudio_device_info_t result;
   std::memset(&result, 0, sizeof(result));
 
-  begin_call(audio);
+  Call call(audio);
   RtAudio::DeviceInfo info = audio->audio->getDeviceInfo(id);
-  if (audio->callerr != RTAUDIO_ERROR_NONE)
+  if (call.error != RTAUDIO_ERROR_NONE)
       return result;
 
   result.id = info.ID;
@@ -184,9 +201,9 @@ unsigned int rtaudio_get_device_uid(rtaudio_t audio, unsigned int id,
   if (uid != NULL && size > 0)
     uid[0] = '\0';
 
-  begin_call(audio);
+  Call call(audio);
   RtAudio::DeviceInfo info = audio->audio->getDeviceInfo(id);
-  if (audio->callerr != RTAUDIO_ERROR_NONE)
+  if (call.error != RTAUDIO_ERROR_NONE)
     return 0;
 
   if (uid != NULL && size > info.uid.size())
@@ -211,7 +228,7 @@ rtaudio_error_t rtaudio_open_stream(rtaudio_t audio,
                         void *userdata, rtaudio_stream_options_t *options,
                         rtaudio_error_cb_t errcb)
 {
-  begin_call(audio);
+  Call call(audio);
   audio->errcb = errcb;
   RtAudio::StreamParameters *in = NULL;
   RtAudio::StreamParameters *out = NULL;
@@ -244,25 +261,25 @@ rtaudio_error_t rtaudio_open_stream(rtaudio_t audio,
     opts = &stream_opts;
   }
 
-  return end_call(audio, audio->audio->openStream(out, in, (RtAudioFormat)format, sample_rate,
+  return end_call(call, audio->audio->openStream(out, in, (RtAudioFormat)format, sample_rate,
                                                   buffer_frames, cb, (void *)userdata, opts)); //,  NULL);
 }
 
 void rtaudio_close_stream(rtaudio_t audio) { audio->audio->closeStream(); }
 
 rtaudio_error_t rtaudio_start_stream(rtaudio_t audio) {
-  begin_call(audio);
-  return end_call(audio, audio->audio->startStream());
+  Call call(audio);
+  return end_call(call, audio->audio->startStream());
 }
 
 rtaudio_error_t rtaudio_stop_stream(rtaudio_t audio) {
-  begin_call(audio);
-  return end_call(audio, audio->audio->stopStream());
+  Call call(audio);
+  return end_call(call, audio->audio->stopStream());
 }
 
 rtaudio_error_t rtaudio_abort_stream(rtaudio_t audio) {
-  begin_call(audio);
-  return end_call(audio, audio->audio->abortStream());
+  Call call(audio);
+  return end_call(call, audio->audio->abortStream());
 }
 
 int rtaudio_wait_for_callback_end(rtaudio_t audio, unsigned int milliseconds) {
