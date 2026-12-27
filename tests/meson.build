@@ -30,6 +30,19 @@ if alsa_dep.found()
 	test('ALSA device loss', alsalost, timeout: 400)
 endif
 
+# Counts what the audio threads allocate, with RtAudio in the program, in a library
+# that is loaded at run time, and in both. They have the source of the library in them.
+if core_dep.found() or (alsa_dep.found() and host_machine.system() == 'linux')
+	callbackmemory_args = core_dep.found() ? '-D__MACOSX_CORE__' : '-D__LINUX_ALSA__'
+	callbackmemory_deps = [core_dep.found() ? core_dep : alsa_dep, dependency('threads'), compiler.find_library('dl', required: false)]
+	callbackmemorylib = shared_module('callbackmemorylib', 'callbackmemorylib.cpp', cpp_args: callbackmemory_args, include_directories: '..', dependencies: callbackmemory_deps)
+	callbackmemory = executable('callbackmemory', ['callbackmemory.cpp', 'callbackmemorylib.cpp'], cpp_args: [callbackmemory_args, '-DCALLBACKMEMORY_INSIDE'], include_directories: '..', dependencies: callbackmemory_deps)
+	test('Memory of the audio threads', callbackmemory)
+	callbackmemoryloader = executable('callbackmemoryloader', 'callbackmemory.cpp', dependencies: callbackmemory_deps)
+	test('Memory of the audio threads, loaded at run time', callbackmemoryloader, args: callbackmemorylib)
+	test('Memory of the audio threads, in the program and loaded', callbackmemory, args: callbackmemorylib)
+endif
+
 # These two stand in front of the functions of the library, which works like this
 # with Linux.
 if jack_dep.found() and host_machine.system() == 'linux'

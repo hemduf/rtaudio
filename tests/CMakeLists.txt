@@ -143,6 +143,28 @@ if (RTAUDIO_API_ALSA)
     add_test(NAME alsalost COMMAND alsalost)
 endif()
 
+# Counts what the audio threads allocate, with RtAudio in the program, in a library
+# that is loaded at run time, and in both. They have the source of the library in them.
+if (RTAUDIO_API_CORE OR (RTAUDIO_API_ALSA AND CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    if (RTAUDIO_API_CORE)
+        set(CALLBACKMEMORY_API __MACOSX_CORE__)
+    else()
+        set(CALLBACKMEMORY_API __LINUX_ALSA__)
+    endif()
+    add_library(callbackmemorylib MODULE callbackmemorylib.cpp)
+    target_compile_definitions(callbackmemorylib PRIVATE ${CALLBACKMEMORY_API})
+    target_link_libraries(callbackmemorylib ${LINKLIBS})
+    add_executable(callbackmemory callbackmemory.cpp callbackmemorylib.cpp)
+    target_compile_definitions(callbackmemory PRIVATE ${CALLBACKMEMORY_API} CALLBACKMEMORY_INSIDE)
+    target_link_libraries(callbackmemory ${LINKLIBS} ${CMAKE_DL_LIBS})
+    add_executable(callbackmemoryloader callbackmemory.cpp)
+    target_link_libraries(callbackmemoryloader ${LINKLIBS} ${CMAKE_DL_LIBS})
+    add_test(NAME callbackmemory COMMAND callbackmemory)
+    add_test(NAME callbackmemory_loaded COMMAND callbackmemoryloader $<TARGET_FILE:callbackmemorylib>)
+    add_test(NAME callbackmemory_both COMMAND callbackmemory $<TARGET_FILE:callbackmemorylib>)
+    set_tests_properties(callbackmemory callbackmemory_loaded callbackmemory_both PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # These two stand in front of the functions of the library, which works like this
 # with Linux.
 if (RTAUDIO_API_JACK AND jack_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
