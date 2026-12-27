@@ -7,6 +7,8 @@
   The device is its "null" plug-in, and from a chosen moment on every call
   on it gives -ENODEV, as the kernel does for a card that was unplugged.
 
+  It also checks that no callback runs when the stream was stopped.
+
   For the last tests they play a sound card with an output and an input,
   which can report an underrun or an overrun, and whose input can have a
   clock of its own.
@@ -24,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -37,6 +40,9 @@ static std::atomic<bool> slowOpen( false );
 static std::atomic<bool> badDevice( false );
 static std::atomic<bool> noThreads( false );
 static std::atomic<int> opened( 0 );
+static std::atomic<int> stops( 0 ); // calls that stop a device
+static thread_local bool slowLocks = false; // this thread waits before it locks a mutex
+static std::atomic<bool> halted( false ); // the last call has stopped it, and nothing has prepared it since then
 
 template <typename Function> static Function next( const char *name )
 {
@@ -245,6 +251,13 @@ snd_pcm_sframes_t snd_pcm_readi( snd_pcm_t *, void *samples, snd_pcm_uframes_t f
 }
 
 
+int pthread_mutex_lock( pthread_mutex_t *mutex )
+{
+  if ( slowLocks ) std::this_thread::sleep_for( std::chrono::microseconds( 200 ) );
+  static auto original = next<int ( * )( pthread_mutex_t * )>( "pthread_mutex_lock" );
+  return original( mutex );
+}
+
 int pthread_create( pthread_t *thread, const pthread_attr_t *attributes, void *( *function )( void * ), void *data )
 {
   if ( noThreads ) return EAGAIN;
@@ -256,6 +269,7 @@ int snd_pcm_prepare( snd_pcm_t *pcm )
 {
   if ( gone ) return -ENODEV;
   if ( badDevice ) return -EINVAL;
+  halted = false;
   if ( Card *c = card ) {
     std::lock_guard<std::mutex> lock( c->mutex );
     c->reset( snd_pcm_stream( pcm ) );
@@ -267,6 +281,8 @@ int snd_pcm_prepare( snd_pcm_t *pcm )
 
 int snd_pcm_drain( snd_pcm_t *pcm )
 {
+  stops++;
+  halted = true;
   if ( gone ) return -ENODEV;
   if ( Card *c = card ) {
     std::lock_guard<std::mutex> lock( c->mutex );
@@ -279,6 +295,8 @@ int snd_pcm_drain( snd_pcm_t *pcm )
 
 int snd_pcm_drop( snd_pcm_t *pcm )
 {
+  stops++;
+  halted = true;
   if ( gone ) return -ENODEV;
   if ( Card *c = card ) {
     std::lock_guard<std::mutex> lock( c->mutex );
@@ -420,6 +438,241 @@ static void testFailedStart()
   const int callbacks = events.callbacks;
   CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
   CHECK( waitFor( [&] { return events.callbacks > callbacks + 5; } ) );
+}
+
+struct Stops {
+  std::atomic<int> callbacks, inside, sleepUs;
+  std::atomic<int> call, lateCall, result; // 1: stop, 2: abort; at the begin of a callback, at its end, and as its result
+  // The callback and the application can meet before both stop the stream.
+  std::atomic<int> meet;     // 0: the next callback waits, 1: it does, 2: the application stops the stream now, 3: no callback stops it
+  std::atomic<int> insideRun; // the run in which the callback began that is inside, or 0
+  std::atomic<int> run;      // starts of the stream so far
+  std::atomic<bool> stopped; // from the end of stopStream() to the next start
+  std::atomic<int> after;    // callbacks that ran then
+  std::atomic<int> old;      // callbacks that began in one run and ended in the next one
+  RtAudio *audio;
+  Stops() : callbacks( 0 ), inside( 0 ), sleepUs( 0 ), call( 0 ), lateCall( 0 ), result( 0 ), meet( 2 ), insideRun( 0 ), run( 0 ), stopped( false ), after( 0 ), old( 0 ), audio( NULL ) {}
+};
+
+static int stopsCallback( void *, void *, unsigned int, double, RtAudioStreamStatus, void *data )
+{
+  Stops *test = static_cast<Stops *>( data );
+  test->inside++;
+  const int run = test->run;
+  test->insideRun = run;
+  int call = test->call.exchange( 0 );
+  bool after = test->stopped;
+  if ( call == 1 ) test->audio->stopStream();
+  if ( call == 2 ) test->audio->abortStream();
+  std::this_thread::sleep_for( std::chrono::microseconds( test->sleepUs ) );
+  if ( test->stopped ) after = true;
+  const bool mayStop = test->meet == 0 || test->meet == 2;
+  if ( test->meet == 0 ) {
+    test->meet = 1;
+    while ( test->meet == 1 ) {}
+  }
+  call = mayStop ? test->lateCall.exchange( 0 ) : 0;
+  if ( call == 1 ) test->audio->stopStream();
+  if ( call == 2 ) test->audio->abortStream();
+  const int result = mayStop ? test->result.exchange( 0 ) : 0;
+  if ( after ) test->after++;
+  if ( run != test->run ) test->old++;
+  test->callbacks++;
+  test->insideRun = 0;
+  test->inside--;
+  return result;
+}
+
+static bool openStops( RtAudio &audio, Stops &test, int directions )
+{
+  RtAudio::StreamParameters output, input;
+  output.deviceId = audio.getDefaultOutputDevice();
+  input.deviceId = audio.getDefaultInputDevice();
+  output.nChannels = input.nChannels = 2;
+  unsigned int frames = 256;
+  test.audio = &audio;
+  return audio.openStream( directions & OUTPUT ? &output : NULL, directions & INPUT ? &input : NULL,
+                           RTAUDIO_FLOAT32, 48000, &frames, stopsCallback, &test ) == RTAUDIO_NO_ERROR;
+}
+
+// No callback runs when stopStream() or abortStream() has returned, and none of
+// the time before a start runs after it. A callback that stops the stream does
+// not wait for itself.
+static void testStops()
+{
+  const auto quiet = []( RtAudioErrorType, const std::string & ) {};
+  std::cout << "stops while a slow callback runs" << std::endl;
+  for ( int i=0; i<12; i++ ) {
+    const int directions = 1 + i % 3;
+    const bool abort = i % 2 != 0;
+    Stops test;
+    RtAudio audio( RtAudio::LINUX_ALSA, quiet );
+    CHECK( openStops( audio, test, directions ) );
+    test.sleepUs = 30000;
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return test.inside > 0; } ) );
+    CHECK( ( abort ? audio.abortStream() : audio.stopStream() ) == RTAUDIO_NO_ERROR );
+    test.stopped = true;
+    CHECK( test.inside == 0 );
+    sleepMs( 50 );
+    CHECK( test.after == 0 );
+  }
+
+  std::cout << "a start while the callback still runs that has stopped the stream" << std::endl;
+  for ( int i=0; i<12; i++ ) {
+    const bool start = i % 4 < 2;
+    Stops test;
+    RtAudio audio( RtAudio::LINUX_ALSA, quiet );
+    CHECK( openStops( audio, test, OUTPUT ) );
+    test.run = 1;
+    test.sleepUs = 30000;
+    test.call = 1 + i % 2;
+    test.result = i / 4; // would stop the next run as well
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( waitFor( [&] { return test.call == 0 && !audio.isStreamRunning(); } ) );
+    if ( !start ) { // it is stopped, but the callback still runs
+      CHECK( audio.stopStream() == RTAUDIO_WARNING );
+      CHECK( test.inside == 0 );
+    }
+    test.run = 2;
+    CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( test.insideRun != 1 );
+    const int callbacks = test.callbacks;
+    CHECK( waitFor( [&] { return test.callbacks > callbacks + 3; } ) );
+    CHECK( audio.isStreamRunning() );
+  }
+
+  std::cout << "two callbacks that stop the streams of each other" << std::endl;
+  for ( int i=0; i<20; i++ ) {
+    // Every other time the application stops both at the same time, and waits
+    // for the callbacks when they do it.
+    const bool waits = i % 2 != 0;
+    struct Pair { RtAudio *one, *two; std::atomic<int> callbacks, both; std::atomic<bool> go; } pair = { NULL, NULL, { 0 }, { 0 }, { false } };
+    RtAudio one( RtAudio::LINUX_ALSA, quiet ), two( RtAudio::LINUX_ALSA, quiet );
+    pair.one = &one;
+    pair.two = &two;
+    for ( RtAudio *audio : { &one, &two } ) {
+      RtAudio::StreamParameters output;
+      output.deviceId = audio->getDefaultOutputDevice();
+      output.nChannels = 2;
+      unsigned int frames = 256;
+      CHECK( audio->openStream( &output, NULL, RTAUDIO_FLOAT32, 48000, &frames, []( void *, void *, unsigned int, double, RtAudioStreamStatus, void *data ) {
+        Pair *streams = static_cast<Pair *>( data );
+        streams->both++;
+        while ( !streams->go ) sleepMs( 1 );
+        streams->one->stopStream();
+        streams->two->stopStream();
+        streams->callbacks++;
+        return 0;
+      }, &pair ) == RTAUDIO_NO_ERROR );
+    }
+    CHECK( one.startStream() == RTAUDIO_NO_ERROR );
+    CHECK( two.startStream() == RTAUDIO_NO_ERROR );
+    bool good = CHECK( waitFor( [&] { return pair.both == 2; } ) );
+    std::atomic<int> stopped( 0 ), early( 0 );
+    std::thread threads[2];
+    if ( waits ) {
+      for ( int k=0; k<2; k++ )
+        threads[k] = std::thread( [&, k] {
+          if ( ( k ? two : one ).stopStream() != RTAUDIO_NO_ERROR ) early++;
+          if ( !pair.go ) early++;
+          stopped++;
+        } );
+      good = CHECK( waitFor( [&] { return !one.isStreamRunning() && !two.isStreamRunning(); } ) ) && good;
+      sleepMs( 20 );
+    }
+    pair.go = true;
+    good = good && CHECK( waitFor( [&] { return pair.callbacks == 2 && ( !waits || stopped == 2 ); } ) );
+    if ( !good ) {
+      std::cout << "failed: the callbacks wait for each other" << std::endl;
+      std::_Exit( 1 ); // nothing can close these streams
+    }
+    for ( std::thread &thread : threads )
+      if ( thread.joinable() ) thread.join();
+    CHECK( early == 0 );
+    CHECK( !one.isStreamRunning() && !two.isStreamRunning() );
+  }
+
+  // It can do that at any moment of the stop. Then the stream runs with a
+  // device that runs, or both are stopped.
+  std::cout << "a callback that starts the stream again as soon as it is stopped" << std::endl;
+  {
+    struct Again { RtAudio *audio; std::atomic<bool> start; std::atomic<int> callbacks; } again = { NULL, { false }, { 0 } };
+    RtAudio audio( RtAudio::LINUX_ALSA, quiet );
+    again.audio = &audio;
+    RtAudio::StreamParameters output;
+    output.deviceId = audio.getDefaultOutputDevice();
+    output.nChannels = 2;
+    unsigned int frames = 256;
+    CHECK( audio.openStream( &output, NULL, RTAUDIO_FLOAT32, 48000, &frames, []( void *, void *, unsigned int, double, RtAudioStreamStatus, void *data ) {
+      Again *test = static_cast<Again *>( data );
+      test->callbacks++;
+      if ( test->start ) {
+        while ( test->audio->isStreamRunning() ) {}
+        test->start = false;
+        test->audio->startStream();
+      }
+      else sleepMs( 1 );
+      return 0;
+    }, &again ) == RTAUDIO_NO_ERROR );
+    int runs = 0, wrong = 0;
+    for ( int i=0; i<1000; i++ ) {
+      if ( !audio.isStreamRunning() ) CHECK( audio.startStream() == RTAUDIO_NO_ERROR );
+      const int callbacks = again.callbacks;
+      again.start = true;
+      if ( !CHECK( waitFor( [&] { return again.callbacks > callbacks; } ) ) ) break;
+      std::this_thread::sleep_for( std::chrono::microseconds( 1200 ) ); // the callback waits for the stop now
+      slowLocks = i % 4 < 2; // so that the callback is faster than the stop
+      if ( i % 2 ) audio.stopStream();
+      else audio.abortStream();
+      slowLocks = false;
+      const bool stoppedDevice = halted, running = audio.isStreamRunning();
+      if ( running ) runs++;
+      if ( running && stoppedDevice ) wrong++;
+    }
+    std::cout << "  " << runs << " of 1000 streams ran after it, " << wrong << " of them with a stopped device" << std::endl;
+    CHECK( wrong == 0 );
+    again.start = false;
+    audio.stopStream();
+  }
+
+  std::cout << "many stops and starts" << std::endl;
+  Stops test;
+  RtAudio audio( RtAudio::LINUX_ALSA, quiet );
+  CHECK( openStops( audio, test, OUTPUT ) );
+  test.meet = 3;
+  int ran = 0, twice = 0, failed = 0, both = 0;
+  for ( int i=0; i<4000; i++ ) {
+    test.sleepUs = i % 3 * 100;
+    test.stopped = false;
+    test.run++;
+    stops = 0;
+    if ( audio.startStream() != RTAUDIO_NO_ERROR ) failed++;
+    std::this_thread::sleep_for( std::chrono::microseconds( i * 7 % 900 ) );
+    // Every other time the callback stops the stream at the same moment.
+    if ( i % 4 == 1 ) test.lateCall = 1 + i / 4 % 2;
+    if ( i % 4 == 3 ) test.result = 1 + i / 4 % 2;
+    if ( i % 2 ) {
+      test.meet = 0;
+      if ( !waitFor( [&] { return test.meet == 1; } ) ) failed++;
+      test.meet = 2;
+      for ( volatile int k=0; k < i / 4 % 40; k = k + 1 ) {}
+    }
+    const RtAudioErrorType result = i % 8 < 4 ? audio.stopStream() : audio.abortStream();
+    test.stopped = true;
+    if ( test.inside > 0 ) ran++;
+    if ( result != RTAUDIO_NO_ERROR && ( i % 2 == 0 || result != RTAUDIO_WARNING ) ) failed++;
+    if ( stops != 1 ) twice++;
+    if ( i % 2 && test.lateCall == 0 && test.result == 0 && result == RTAUDIO_NO_ERROR ) both++;
+    test.lateCall = test.result = 0;
+    test.meet = 3;
+  }
+  sleepMs( 20 );
+  std::cout << "  " << both << " stops at the same moment as the callback, " << ran << " times a callback still ran, " << test.after << " callbacks after a stop, " << test.old << " that reached the next start, "
+            << twice << " times the device was not stopped once, " << failed << " results were wrong" << std::endl;
+  CHECK( ran == 0 && test.after == 0 && test.old == 0 );
+  CHECK( twice == 0 );
+  CHECK( failed == 0 );
 }
 
 static std::atomic<int> cLost( 0 ), cErrors( 0 );
@@ -935,6 +1188,7 @@ int main()
 
   testNoThreads();
   testFailedStart();
+  testStops();
   testCErrors();
   testC();
 
