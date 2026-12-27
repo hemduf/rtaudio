@@ -1,0 +1,27 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04], v: [master, loopon] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null
+        set +e; cp base/RtAudio.cpp base/RtAudio.h .
+        if [ ${{matrix.v}} = loopon ]; then python3 base/loopon.py; git diff --stat; fi
+        F="-std=c++11 -O2 -I. -D__LINUX_PIPE__"; L="$(pkg-config --cflags --libs libpipewire-0.3) -lpthread"
+        for t in block two; do g++ $F base/$t.cpp RtAudio.cpp -o $t $L 2>&1 | grep error: & done; wait
+        python3 -c "
+        import wave
+        for n,s in (('silence.wav',1),('long.wav',3)):
+          w=wave.open(n,'wb'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); w.writeframes(b'\0'*4*48000*s); w.close()"
+        cat > r.sh <<'E'
+        export XDG_RUNTIME_DIR=$(mktemp -d)
+        pipewire & sleep 1; wireplumber & sleep 2
+        pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=test.sink media.class=Audio/Sink object.linger=true audio.position=[FL FR] }' ; sleep 1
+        for i in 1 2; do ./block none 0; ./block opened 100; ./block stopped 0; ./block stopped 100; ./block stopped 1000; ./block stopped 7000; ./block during 100; done
+        ./two 0
+        E
+        timeout 700 dbus-run-session -- bash r.sh > out 2>&1; grep RESULT out; pipewire --version; exit 0
