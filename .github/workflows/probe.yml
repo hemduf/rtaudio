@@ -1,0 +1,16 @@
+name: probe
+on: push
+jobs:
+  win:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy: { fail-fast: false, matrix: { v: [new, new2, leakclose] } }
+    steps:
+    - uses: actions/checkout@v4
+    - uses: ilammy/msvc-dev-cmd@v1
+    - shell: pwsh
+      run: |
+        $L = 'ole32.lib winmm.lib user32.lib advapi32.lib'.Split(' ')
+        python base/late.py ${{matrix.v}}; if ($LASTEXITCODE -ne 0) { exit 1 }
+        cl /nologo /W3 /EHsc /std:c++14 /O2 /I. /Iinclude /D__WINDOWS_ASIO__ tests/asiostops.cpp /Fet.exe @L | Select-String ' error ',' warning '
+        ./t.exe > out.txt; "exit $LASTEXITCODE"; Get-Content out.txt; exit 0
