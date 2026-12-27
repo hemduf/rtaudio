@@ -2,6 +2,8 @@
 # Runs streamtimes without a sound card, on a server of its own whose device
 # plays nothing. The input hears the output, so both time stamps of the same
 # sound are compared.
+# On a busy computer JACK and PipeWire miss cycles, unless this script has the right
+# to run threads in real time ("ulimit -r" is not 0). It uses that if it can.
 # PipeWire needs pipewire, wireplumber, cc and pkg-config, and must run in
 # "dbus-run-session --".
 #
@@ -17,6 +19,7 @@ export XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
 work=$XDG_RUNTIME_DIR
 failures=0
+realtime=$(ulimit -r 2> /dev/null) || realtime=0 # not every system has this limit
 trap 'kill $(jobs -p) 2> /dev/null; rm -rf "$work"' EXIT
 
 run() { timeout 200 "$program" "$api" "$@" || failures=$((failures + 1)); }
@@ -26,7 +29,9 @@ formats() { [ -z "$formats" ] || timeout 100 "$formats" "$api" "$@" || failures=
 case $api in
 jack)
   export JACK_DEFAULT_SERVER="rtaudio-test-$$" JACK_NO_START_SERVER=1
-  jackd --no-realtime -d dummy -r 48000 -p 256 > "$work/log" 2>&1 &
+  how=--no-realtime
+  [ "$realtime" = 0 ] || how="--realtime -P 20"
+  jackd $how -d dummy -r 48000 -p 256 > "$work/log" 2>&1 &
   jack_wait -w -t 10 > /dev/null || { cat "$work/log"; exit 2; }
   run "" ""
   run "" RtApiJack 1 # the recorder is connected to the player itself
@@ -51,6 +56,8 @@ pipe)
   sleep 1
   wireplumber > /dev/null 2>&1 &
   sleep 3
+  # Before 1.4, the threads of a program only run in real time with this one.
+  if [ "$realtime" != 0 ] && [ -e /usr/share/pipewire/client-rt.conf ]; then export PIPEWIRE_CONFIG_NAME=client-rt.conf; fi
   mkfifo "$work/plug"
   "$work/device" < "$work/plug" > "$work/id" &
   exec 3> "$work/plug"

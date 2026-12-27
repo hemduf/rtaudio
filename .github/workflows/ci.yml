@@ -107,9 +107,12 @@ jobs:
       run: timeout 600 dbus-run-session -- tests/pipelost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
     - name: Meson
       run: meson bld-meson --prefix=$PWD/bld-meson/inst -Ddocs=true -Dalsa=disabled -Djack=disabled -Dpulse=disabled -Doss=false -Dpipe=disabled -D${{matrix.mesonapi}} && cd bld-meson && ninja -j1 -v install && find inst
+    # With the right to run threads in real time, as on a computer for audio. Without it, others on
+    # the shared computer let JACK and PipeWire miss cycles. With PulseAudio only the server would
+    # use it, and then its programs come too late more often.
     - name: Time stamps
       if: matrix.api != 'alsa'
-      run: timeout 400 ${{matrix.api == 'pipe' && 'dbus-run-session --' || ''}} tests/streamtimes.sh ${{matrix.api}} bld-cmake/tests/streamtimes bld-cmake/tests/streamchain bld-cmake/tests/formats bld-cmake/tests/pipecycles
+      run: ${{matrix.api != 'pulse' && 'sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40 &&' || ''}} timeout 400 ${{matrix.api == 'pipe' && 'dbus-run-session --' || ''}} tests/streamtimes.sh ${{matrix.api}} bld-cmake/tests/streamtimes bld-cmake/tests/streamchain bld-cmake/tests/formats bld-cmake/tests/pipecycles
 
   MacOS:
     runs-on: macOS-latest
