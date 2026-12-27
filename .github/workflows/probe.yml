@@ -1,0 +1,39 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 25
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04], v: [new], load: [0], n: [1, 2, 3, 4] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null
+        set +e; mkdir -p b; [ ${{matrix.v}} = old ] && cp base/RtAudio.cpp base/RtAudio.h . 
+        [ ${{matrix.v}} = old ] && sed -i 's/^  struct Fifo$/public:\n  struct Fifo/' RtAudio.cpp
+        F="-std=c++11 -O2 -I. -D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3) -lpthread"
+        python3 base/trace2.py patch
+        g++ $F tests/streamchain.cpp RtAudio.cpp -o b/streamchain $L
+        cat > b/wrap <<W
+        #!/bin/bash
+        t=\$(mktemp -d); TRACE=\$t/t $PWD/b/streamchain "\$@" > \$t/o 2>&1; r=\$?
+        cat \$t/o; python3 $PWD/base/trace2.py an \$t/o \$t/t; mkdir -p $PWD/keep; mv \$t/t $PWD/keep/\$(basename \$t).txt; cp \$t/o $PWD/keep/\$(basename \$t).out; rm -rf \$t; exit \$r
+        W
+        chmod +x b/wrap
+        python3 - <<'P'
+        s=open('tests/streamtimes.sh').read()
+        a=s.index('  run test.sink test.source\n'); s=s[:a]+s[a:].replace('  run test.sink test.source\n','',1)
+        a=s.index('  # Before 1.4, PipeWire'); b=s.index('  # The program calls the two directions')
+        s=s[:a]+'  for i in $(seq 24); do chain -128 256; done\n  for i in 1 2 3 4 5 6; do chain 128 1024 512 256; done\n'+s[b:]
+        s=s.replace('  chain 128 1024 512 256\n  ;;','  echo TWO LOOPS; for i in 1 2 3 4 5 6; do chain 128 1024 512 256; chain -128 256; done\n  ;;')
+        s=s.replace('timeout 100 "$chain"','timeout 60 "$chain"')
+        open('tests/chain.sh','w').write(s)
+        P
+        chmod +x tests/chain.sh; for i in $(seq ${{matrix.load}}); do (while :; do :; done) & done
+        timeout 1200 dbus-run-session -- tests/chain.sh pipe true $PWD/b/wrap > out.txt 2>&1
+        echo "RESULT passed $(grep -c '^passed' out.txt), failed $(grep -c '^failed' out.txt), once more $(grep -c 'once more' out.txt)"
+        grep 'FAILED:' out.txt | sort | uniq -c | sed 's/^/RESULT/'
+        grep -o 'latency of the duplex stream [0-9]*' out.txt | sort | uniq -c | sed 's/^/RESULT/'
+        grep TRACE out.txt | head -900; exit 0
+    - uses: actions/upload-artifact@v4
+      with: { name: 'calls-${{matrix.os}}-${{matrix.load}}-${{matrix.n}}', path: keep }
