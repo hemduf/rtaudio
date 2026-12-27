@@ -132,8 +132,10 @@ std::string convertCharPointerToStdString(const wchar_t* text)
 //
 // *************************************************** //
 
-// Is there an audio callback of any stream on this thread?
-static thread_local bool inAudioCallback = false;
+// The guard of the stream whose audio callback is on this thread, or null, and
+// which of its two audio threads this is.
+static thread_local const void *audioCallbackOf = NULL;
+static thread_local int audioThread = 0;
 
 // The system tells about a lost device on a thread of its own, at any
 // moment, also while the application opens, stops, closes or destroys the
@@ -241,11 +243,12 @@ public:
   {
     calling_ = run;
     runs_ = state == STREAM_RUNNING && guard.run == run;
-    inAudioCallback = true;
+    audioCallbackOf = &guard;
+    audioThread = slot;
   }
   ~RunScope()
   {
-    inAudioCallback = false;
+    audioCallbackOf = NULL;
     calling_ = 0;
   }
   bool runs() const { return runs_; } // or nobody may call the callback of the user
@@ -256,6 +259,126 @@ private:
   std::atomic<unsigned long> &calling_;
   bool runs_;
 };
+
+// The messages of the errors, and the function that gets them. The audio thread
+// neither allocates memory nor waits here: it has its own strings, and leaves
+// out what needs a lock that another thread has.
+struct RtApi::ErrorTexts {
+  static const size_t RESERVED = 500; // characters of a message of the audio thread
+
+  struct Entry {
+    std::thread::id thread;
+    std::string stream, text;
+  };
+
+  const std::string none;
+  const void *guard;                  // tells the audio threads of this stream
+  std::mutex mutex;                   // guards the four below, and is held only to read or write them
+  std::vector<std::unique_ptr<Entry> > entries; // of the threads that prepare a message now
+  std::string last;                   // the last message
+  std::vector<std::unique_ptr<const std::string> > given; // what getErrorText() has returned: a text never moves or changes
+  std::vector<std::shared_ptr<const RtAudioErrorCallback> > callbacks; // the last one is used, the others perhaps still run
+
+  Entry audio[2][2];                  // only for the two audio threads: the second one while the callback has the first
+  int reporting[2];                   // the callback runs on this audio thread
+  std::atomic<const RtAudioErrorCallback *> callback; // the last one of the list
+  std::atomic<int> calls;             // of "callback" by the audio threads, now
+
+  ErrorTexts() : guard( NULL ), callback( NULL ), calls( 0 )
+  {
+    for ( int i=0; i<4; i++ ) {
+      audio[i / 2][i % 2].stream.reserve( RESERVED );
+      audio[i / 2][i % 2].text.reserve( RESERVED );
+    }
+    last.reserve( RESERVED );
+    reporting[0] = reporting[1] = 0;
+  }
+
+  bool onAudioThread() const { return audioCallbackOf == guard; }
+  Entry &audioEntry() { return audio[audioThread][reporting[audioThread] ? 1 : 0]; }
+
+  // The entry of this thread, or null. No other thread removes or changes it.
+  Entry *find()
+  {
+    if ( onAudioThread() ) return &audioEntry();
+    std::lock_guard<std::mutex> lock( mutex );
+    for ( const std::unique_ptr<Entry> &entry : entries )
+      if ( entry->thread == std::this_thread::get_id() ) return entry.get();
+    return NULL;
+  }
+
+  Entry &get()
+  {
+    Entry *entry = find();
+    if ( entry ) return *entry;
+    std::unique_ptr<Entry> added( new Entry );
+    added->thread = std::this_thread::get_id();
+    std::lock_guard<std::mutex> lock( mutex );
+    entries.push_back( std::move( added ) );
+    return *entries.back();
+  }
+
+  void add( std::string &to, const char *text, size_t length )
+  {
+    if ( onAudioThread() ) length = std::min( length, RESERVED - to.size() );
+    to.append( text, length );
+  }
+
+  void set( const char *text, size_t length )
+  {
+    Entry &entry = get();
+    if ( text != entry.text.data() ) {
+      entry.text.clear();
+      add( entry.text, text, length );
+    }
+    std::unique_lock<std::mutex> lock( mutex, std::defer_lock );
+    if ( !onAudioThread() ) lock.lock();
+    else if ( !lock.try_lock() ) return;
+    last.assign( entry.text.data(), entry.text.size() ); // it always has the reserved memory
+  }
+
+  void clear()
+  {
+    if ( onAudioThread() ) {
+      audioEntry().stream.clear();
+      audioEntry().text.clear();
+      return;
+    }
+    std::lock_guard<std::mutex> lock( mutex );
+    entries.erase( std::remove_if( entries.begin(), entries.end(), []( const std::unique_ptr<Entry> &entry ) { return entry->thread == std::this_thread::get_id(); } ), entries.end() );
+  }
+
+  void setCallback( const RtAudioErrorCallback &function )
+  {
+    std::shared_ptr<const RtAudioErrorCallback> next( function ? new RtAudioErrorCallback( function ) : NULL );
+    std::vector<std::shared_ptr<const RtAudioErrorCallback> > old; // freed without the lock
+    std::lock_guard<std::mutex> lock( mutex );
+    callback = next.get();
+    // An audio thread that begins a call from here on finds the new one.
+    if ( calls == 0 ) old.swap( callbacks );
+    callbacks.push_back( next );
+  }
+
+  std::shared_ptr<const RtAudioErrorCallback> getCallback()
+  {
+    std::lock_guard<std::mutex> lock( mutex );
+    return callbacks.empty() ? std::shared_ptr<const RtAudioErrorCallback>() : callbacks.back();
+  }
+};
+
+#if defined(__LINUX_ALSA__) || defined(__LINUX_PULSE__)
+// For an error of the system that has no text on the audio thread.
+static const char *errorNumber( int code )
+{
+  static thread_local char text[24];
+  char *begin = text + sizeof( text ) - 1;
+  unsigned int rest = code < 0 ? 0 - (unsigned int) code : (unsigned int) code;
+  do *--begin = (char) ( '0' + rest % 10 ); while ( rest /= 10 );
+  static const char before[] = "error ";
+  begin -= sizeof( before ) - 1;
+  return (const char *) memcpy( begin, before, sizeof( before ) - 1 );
+}
+#endif
 
 // Exists while the callback of the user runs.
 class RtApi::TimesScope {
@@ -1095,11 +1218,11 @@ RtAudioErrorType RtAudio :: openStream( RtAudio::StreamParameters *outputParamet
 // *************************************************** //
 
 RtApi :: RtApi()
-  : guard_( new StreamGuard( this ) )
+  : errorTexts_( new ErrorTexts ), errorStream_( *errorTexts_ ), errorText_( *errorTexts_ ), guard_( new StreamGuard( this ) )
 {
+  errorTexts_->guard = guard_.get();
   clearStreamInfo();
   MUTEX_INITIALIZE( &stream_.mutex );
-  errorCallback_ = 0;
   showWarnings_ = true;
   currentDeviceId_ = 129;
 }
@@ -1113,7 +1236,7 @@ RtApi :: ~RtApi()
 void RtApi :: setErrorCallback( RtAudioErrorCallback errorCallback )
 {
   StreamLock lock( guard_ );
-  errorCallback_ = errorCallback;
+  errorTexts_->setCallback( errorCallback );
 }
 
 // Called first in the destructor of a backend that has a worker thread.
@@ -1204,10 +1327,10 @@ void RtApi :: closeLostStream( StreamGuard &guard, unsigned long stream )
   // Report without the lock and without touching the object again: the
   // callback may open another stream or destroy the object.
   const std::string text = "RtAudio: the stream device was disconnected (and closed)!";
-  RtAudioErrorCallback callback = api->errorCallback_;
+  const std::shared_ptr<const RtAudioErrorCallback> callback = api->errorTexts_->getCallback();
   lock.unlock();
 
-  if ( callback ) callback( RTAUDIO_DEVICE_DISCONNECT, text );
+  if ( callback ) ( *callback )( RTAUDIO_DEVICE_DISCONNECT, text );
   else std::cerr << '\n' << text << "\n\n";
 }
 
@@ -1220,7 +1343,7 @@ void RtApi :: reportLostDevice( std::shared_ptr<StreamGuard> guard, unsigned lon
 
 bool RtApi :: waitForCallbackEnd( unsigned int milliseconds )
 {
-  if ( inAudioCallback ) return false; // it would wait for itself, or two callbacks for each other
+  if ( audioCallbackOf ) return false; // it would wait for itself, or two callbacks for each other
   const std::shared_ptr<StreamGuard> guard = guard_;
   const unsigned long run = guard->run;
   if ( stream_.state == STREAM_RUNNING && guard->run == run ) return false; // nobody has stopped it
@@ -2603,7 +2726,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   property.mSelector = kAudioDevicePropertyStreamConfiguration;
   OSStatus result = AudioObjectGetPropertyDataSize( id, &property, 0, NULL, &dataSize );
   if ( result != noErr || dataSize == 0 ) {
-    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting stream configuration info for device (" << deviceId << ").";
+    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting stream configuration info for the device.";
     errorText_ = errorStream_.str();
     return FAILURE;
   }
@@ -2618,7 +2741,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, bufferList );
   if (result != noErr || dataSize == 0) {
     free( bufferList );
-    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting stream configuration for device (" << deviceId << ").";
+    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting stream configuration for the device.";
     errorText_ = errorStream_.str();
     return FAILURE;
   }
@@ -2644,7 +2767,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
   if ( deviceChannels < ( channels + firstChannel ) ) {
     free( bufferList );
-    errorStream_ << "RtApiCore::probeDeviceOpen: the device (" << deviceId << ") does not support the requested channel count.";
+    errorStream_ << "RtApiCore::probeDeviceOpen: the device does not support the requested channel count.";
     errorText_ = errorStream_.str();
     return FAILURE;
   }
@@ -2699,7 +2822,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &bufferRange );
 
   if ( result != noErr ) {
-    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting buffer size range for device (" << deviceId << ").";
+    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting buffer size range for the device.";
     errorText_ = errorStream_.str();
     return FAILURE;
   }
@@ -2716,7 +2839,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   result = AudioObjectSetPropertyData( id, &property, 0, NULL, dataSize, &theSize );
 
   if ( result != noErr ) {
-    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting the buffer size for device (" << deviceId << ").";
+    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting the buffer size for the device.";
     errorText_ = errorStream_.str();
     return FAILURE;
   }
@@ -2725,7 +2848,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   // MUST be the same in both directions!
   *bufferSize = theSize;
   if ( stream_.mode == OUTPUT && mode == INPUT && *bufferSize != stream_.bufferSize ) {
-    errorStream_ << "RtApiCore::probeDeviceOpen: system error setting buffer size for duplex stream on device (" << deviceId << ").";
+    errorStream_ << "RtApiCore::probeDeviceOpen: system error setting buffer size for duplex stream on the device.";
     errorText_ = errorStream_.str();
     return FAILURE;
   }
@@ -2761,7 +2884,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     nominalRate = (Float64) sampleRate;
     result = AudioObjectSetPropertyData( id, &property, 0, NULL, dataSize, &nominalRate );
     if ( result != noErr ) {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting sample rate for device (" << deviceId << ").";
+      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting sample rate for the device.";
       errorText_ = errorStream_.str();
       return FAILURE;
     }
@@ -2782,7 +2905,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
 
     if ( microCounter > 2000000 ) {
-      errorStream_ << "RtApiCore::probeDeviceOpen: timeout waiting for sample rate update for device (" << deviceId << ").";
+      errorStream_ << "RtApiCore::probeDeviceOpen: timeout waiting for sample rate update for the device.";
       errorText_ = errorStream_.str();
       return FAILURE;
     }
@@ -2795,7 +2918,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   property.mSelector = kAudioStreamPropertyVirtualFormat;
   result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &description );
   if ( result != noErr ) {
-    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting stream format for device (" << deviceId << ").";
+    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting stream format for the device.";
     errorText_ = errorStream_.str();
     return FAILURE;
   }
@@ -2817,7 +2940,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   if ( updateFormat ) {
     result = AudioObjectSetPropertyData( id, &property, 0, NULL, dataSize, &description );
     if ( result != noErr ) {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting sample rate or data format for device (" << deviceId << ").";
+      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting sample rate or data format for the device.";
       errorText_ = errorStream_.str();
       return FAILURE;
     }
@@ -2827,7 +2950,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   property.mSelector = kAudioStreamPropertyPhysicalFormat;
   result = AudioObjectGetPropertyData( id, &property, 0, NULL,  &dataSize, &description );
   if ( result != noErr ) {
-    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting stream physical format for device (" << deviceId << ").";
+    errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting stream physical format for the device.";
     errorText_ = errorStream_.str();
     return FAILURE;
   }
@@ -2882,7 +3005,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     }
 
     if ( !setPhysicalFormat ) {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting physical data format for device (" << deviceId << ").";
+      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting physical data format for the device.";
       errorText_ = errorStream_.str();
       return FAILURE;
     }
@@ -3009,7 +3132,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   else {
     result = addCallbacks( id, mode );
     if ( result != noErr ) {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting callback and listeners for device (" << deviceId << ").";
+      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting callback and listeners for the device.";
       errorText_ = errorStream_.str();
       goto error;
     }
@@ -3078,7 +3201,7 @@ void RtApiCore :: updateLatency( StreamMode mode )
     stream_.latency[mode] = (unsigned long) buffer + safetyOffset + device + streamMax;
   else {
     stream_.latency[mode] = 0;
-    errorStream_ << "RtApiCore::updateLatency: system error (" << getErrorCode( result ) << ") getting the latency of device (" << stream_.deviceId[mode] << ").";
+    errorStream_ << "RtApiCore::updateLatency: system error (" << getErrorCode( result ) << ") getting the latency of the device.";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
   }
@@ -3202,7 +3325,7 @@ RtAudioErrorType RtApiCore :: startStream( void )
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
     result = AudioDeviceStart( handle->id[0], handle->procId[0] );
     if ( result != noErr ) {
-      errorStream_ << "RtApiCore::startStream: system error (" << getErrorCode( result ) << ") starting callback procedure on device (" << stream_.deviceId[0] << ").";
+      errorStream_ << "RtApiCore::startStream: system error (" << getErrorCode( result ) << ") starting callback procedure on the device.";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -3219,7 +3342,7 @@ RtAudioErrorType RtApiCore :: startStream( void )
     result = AudioDeviceStart( handle->id[1], handle->procId[1] );
     if ( result != noErr ) {
       if ( stream_.mode == DUPLEX ) AudioDeviceStop( handle->id[0], handle->procId[0] );
-      errorStream_ << "RtApiCore::startStream: system error starting input callback procedure on device (" << stream_.deviceId[1] << ").";
+      errorStream_ << "RtApiCore::startStream: system error starting input callback procedure on the device.";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -3241,8 +3364,8 @@ bool RtApiCore :: streamIsLost( void )
   CoreHandle *handle = (CoreHandle *) stream_.apiHandle;
   if ( !( handle->procId[0] && deviceIsGone( handle->id[0] ) ) &&
        !( handle->procId[1] && deviceIsGone( handle->id[1] ) ) ) return false;
-  errorStream_.str("");
   errorText_ = "RtApiCore: the stream device was disconnected!";
+  errorText_.clear();
   return true;
 }
 
@@ -3275,7 +3398,7 @@ RtAudioErrorType RtApiCore :: stopStream( void )
 
     result = AudioDeviceStop( handle->id[0], handle->procId[0] );
     if ( result != noErr ) {
-      errorStream_ << "RtApiCore::stopStream: system error (" << getErrorCode( result ) << ") stopping callback procedure on device (" << stream_.deviceId[0] << ").";
+      errorStream_ << "RtApiCore::stopStream: system error (" << getErrorCode( result ) << ") stopping callback procedure on the device.";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -3284,7 +3407,7 @@ RtAudioErrorType RtApiCore :: stopStream( void )
   if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && stream_.deviceId[0] != stream_.deviceId[1] ) ) {
     result = AudioDeviceStop( handle->id[1], handle->procId[1] );
     if ( result != noErr ) {
-      errorStream_ << "RtApiCore::stopStream: system error (" << getErrorCode( result ) << ") stopping input callback procedure on device (" << stream_.deviceId[1] << ").";
+      errorStream_ << "RtApiCore::stopStream: system error (" << getErrorCode( result ) << ") stopping input callback procedure on the device.";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -4060,8 +4183,10 @@ bool RtApiJack :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     else
       client = jack_client_open( "RtApiJack", jackoptions, status );
     if ( client == 0 ) {
-      errorText_ = "RtApiJack::probeDeviceOpen: Jack server not found or connection error!";
+      const char *text = "RtApiJack::probeDeviceOpen: Jack server not found or connection error!";
+      errorText_ = text;
       error( RTAUDIO_WARNING );
+      errorText_ = text; // openStream() reports it once more
       return FAILURE;
     }
   }
@@ -4492,6 +4617,7 @@ static void jackSignalDrained( JackHandle *handle, pthread_mutex_t *mutex )
 RtAudioErrorType RtApiJack :: deviceIsLost( void )
 {
   errorText_ = "RtApiJack: the JACK server is gone.";
+  errorText_.clear();
   return RTAUDIO_DEVICE_DISCONNECT;
 }
 
@@ -5479,7 +5605,7 @@ void RtApiAsio :: closeStream()
   // The driver should have ended the callback with the stop. The limit is for
   // the end of the process, where the callback can be on a thread that was killed.
   end = std::chrono::steady_clock::now() + std::chrono::seconds( 1 );
-  while ( guard_->calling[0] > 0 && !inAudioCallback && std::chrono::steady_clock::now() < end ) Sleep( 1 );
+  while ( guard_->calling[0] > 0 && !audioCallbackOf && std::chrono::steady_clock::now() < end ) Sleep( 1 );
   if ( stream_.state == STREAM_STOPPING ) ASIOStop(); // there was no such thread
 
   stream_.state = STREAM_CLOSED;
@@ -5672,7 +5798,8 @@ void RtApiAsio :: stopFromDriver( unsigned long run )
 void RtApiAsio :: stopAfterCallback( void )
 {
   const std::shared_ptr<StreamGuard> guard = guard_;
-  asioStopThread = inAudioCallback = true; // a wait in the error callback would wait for this thread
+  asioStopThread = true;
+  audioCallbackOf = this; // not the audio thread, but a wait in the error callback would wait for this thread
   stopStream();
   guard->calling[1] = 0; // the last use of this object
 }
@@ -7750,8 +7877,11 @@ bool RtApiWasapi::probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     errorText_ = text;
   }
 
-  if ( !errorText_.empty() )
+  if ( !errorText_.empty() ) {
+    const std::string text = errorText_;
     error( errorType );
+    if ( methodResult == FAILURE ) errorText_ = text; // openStream() reports it once more
+  }
 
   MUTEX_UNLOCK( &stream_.mutex );
   return methodResult;
@@ -11429,6 +11559,29 @@ RtAudioErrorType RtApiAlsa :: startStream()
   return RTAUDIO_NO_ERROR;
 }
 
+// snd_strerror() translates its text. For that it can take a lock, allocate
+// memory and read a file, so the audio thread has the usual texts here.
+static const char *alsaErrorText( int code )
+{
+  if ( !audioCallbackOf ) return snd_strerror( code );
+  switch ( -code ) {
+  case EPIPE: return "Broken pipe";
+#if defined(ESTRPIPE) && ESTRPIPE != EPIPE
+  case ESTRPIPE: return "Streams pipe error";
+#endif
+  case EIO: return "Input/output error";
+  case EAGAIN: return "Resource temporarily unavailable";
+#if defined(EBADFD)
+  case EBADFD: return "File descriptor in bad state";
+#endif
+  case EBUSY: return "Device or resource busy";
+  case EINVAL: return "Invalid argument";
+  case ENODEV: return "No such device";
+  case ENOMEM: return "Cannot allocate memory";
+  }
+  return errorNumber( code );
+}
+
 RtAudioErrorType RtApiAlsa :: stopStream()
 {
   StreamLock lock( guard_ );
@@ -11452,7 +11605,7 @@ RtAudioErrorType RtApiAlsa :: stopStream()
     else
       result = snd_pcm_drain( handle[0] );
     if ( result < 0 ) {
-      errorStream_ << "RtApiAlsa::stopStream: error draining output pcm device, " << snd_strerror( result ) << ".";
+      errorStream_ << "RtApiAlsa::stopStream: error draining output pcm device, " << alsaErrorText( result ) << ".";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -11461,7 +11614,7 @@ RtAudioErrorType RtApiAlsa :: stopStream()
   if ( ( stream_.mode == INPUT || stream_.mode == DUPLEX ) && !apiInfo->synchronized ) {
     result = snd_pcm_drop( handle[1] );
     if ( result < 0 ) {
-      errorStream_ << "RtApiAlsa::stopStream: error stopping input pcm device, " << snd_strerror( result ) << ".";
+      errorStream_ << "RtApiAlsa::stopStream: error stopping input pcm device, " << alsaErrorText( result ) << ".";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -11495,7 +11648,7 @@ RtAudioErrorType RtApiAlsa :: abortStream()
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
     result = snd_pcm_drop( handle[0] );
     if ( result < 0 ) {
-      errorStream_ << "RtApiAlsa::abortStream: error aborting output pcm device, " << snd_strerror( result ) << ".";
+      errorStream_ << "RtApiAlsa::abortStream: error aborting output pcm device, " << alsaErrorText( result ) << ".";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -11504,7 +11657,7 @@ RtAudioErrorType RtApiAlsa :: abortStream()
   if ( ( stream_.mode == INPUT || stream_.mode == DUPLEX ) && !apiInfo->synchronized ) {
     result = snd_pcm_drop( handle[1] );
     if ( result < 0 ) {
-      errorStream_ << "RtApiAlsa::abortStream: error aborting input pcm device, " << snd_strerror( result ) << ".";
+      errorStream_ << "RtApiAlsa::abortStream: error aborting input pcm device, " << alsaErrorText( result ) << ".";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -11524,7 +11677,7 @@ RtAudioErrorType RtApiAlsa :: streamFailed( int result )
   AlsaHandle *apiInfo = (AlsaHandle *) stream_.apiHandle;
   for ( int i=0; i<2; i++ ) {
     if ( apiInfo->handles[i] && alsaDeviceIsLost( apiInfo->handles[i], result ) ) {
-      errorStream_.str("");
+      errorText_.clear();
       reportLostDevice( guard_, guard_->stream );
       return RTAUDIO_DEVICE_DISCONNECT;
     }
@@ -11786,19 +11939,21 @@ void RtApiAlsa :: callbackEvent()
           result = stream_.mode == DUPLEX ? alsaBeginAgain( apiInfo ) : snd_pcm_prepare( handle[0] );
           again = stream_.mode == DUPLEX && result >= 0;
           if ( result < 0 ) {
-            errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after underrun, " << snd_strerror( result ) << ".";
+            errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after underrun, " << alsaErrorText( result ) << ".";
             errorText_ = errorStream_.str();
           }
           else
             errorText_ =  "RtApiAlsa::callbackEvent: audio write error, underrun.";
         }
         else {
-          errorStream_ << "RtApiAlsa::callbackEvent: error, current state is " << snd_pcm_state_name( state ) << ", " << snd_strerror( result ) << ".";
+          errorStream_ << "RtApiAlsa::callbackEvent: error, current state is " << snd_pcm_state_name( state ) << ", " << alsaErrorText( result ) << ".";
           errorText_ = errorStream_.str();
         }
       }
+      else if ( result >= 0 )
+        errorText_ = "RtApiAlsa::callbackEvent: audio write error, only a part of the buffer was written.";
       else {
-        errorStream_ << "RtApiAlsa::callbackEvent: audio write error, " << snd_strerror( result ) << ".";
+        errorStream_ << "RtApiAlsa::callbackEvent: audio write error, " << alsaErrorText( result ) << ".";
         errorText_ = errorStream_.str();
       }
       error( RTAUDIO_WARNING );
@@ -11908,17 +12063,21 @@ void RtApiAlsa :: callbackEvent()
           apiInfo->xrun[1] = true;
           result = stream_.mode == DUPLEX ? alsaBeginAgain( apiInfo ) : snd_pcm_prepare( handle[1] );
           if ( result < 0 ) {
-            errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after overrun, " << snd_strerror( result ) << ".";
+            errorStream_ << "RtApiAlsa::callbackEvent: error preparing device after overrun, " << alsaErrorText( result ) << ".";
             errorText_ = errorStream_.str();
           }
+          else
+            errorText_ = "RtApiAlsa::callbackEvent: audio read error, overrun.";
         }
         else {
-          errorStream_ << "RtApiAlsa::callbackEvent: error, current state is " << snd_pcm_state_name( state ) << ", " << snd_strerror( result ) << ".";
+          errorStream_ << "RtApiAlsa::callbackEvent: error, current state is " << snd_pcm_state_name( state ) << ", " << alsaErrorText( result ) << ".";
           errorText_ = errorStream_.str();
         }
       }
+      else if ( result >= 0 )
+        errorText_ = "RtApiAlsa::callbackEvent: audio read error, only a part of the buffer was read.";
       else {
-        errorStream_ << "RtApiAlsa::callbackEvent: audio read error, " << snd_strerror( result ) << ".";
+        errorStream_ << "RtApiAlsa::callbackEvent: audio read error, " << alsaErrorText( result ) << ".";
         errorText_ = errorStream_.str();
       }
       error( RTAUDIO_WARNING );
@@ -11974,7 +12133,7 @@ void RtApiAlsa :: callbackEvent()
   result = alsaBeginAgain( apiInfo );
   if ( result >= 0 ) goto unlock;
   if ( !alsaDeviceIsLost( handle[0], result ) && !alsaDeviceIsLost( handle[1], result ) ) {
-    errorStream_ << "RtApiAlsa::callbackEvent: error preparing devices after a gap, " << snd_strerror( result ) << ".";
+    errorStream_ << "RtApiAlsa::callbackEvent: error preparing devices after a gap, " << alsaErrorText( result ) << ".";
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
     goto unlock;
@@ -13107,7 +13266,7 @@ void RtApiPulse::closeStream( void )
 RtAudioErrorType RtApiPulse::streamFailed( int paError )
 {
   if ( !pulseStreamIsLost( paError ) ) return error( RTAUDIO_SYSTEM_ERROR );
-  errorStream_.str("");
+  errorText_.clear();
   reportLostDevice( guard_, guard_->stream );
   return RTAUDIO_DEVICE_DISCONNECT;
 }
@@ -13120,6 +13279,23 @@ RtAudio::StreamTimestamps RtApiPulse::getStreamTimestamps( void ) const
     if ( pah->s_play ) setTime( times.hasOutputTime, times.outputTime, pah->s_play->time(), 0 );
     if ( pah->s_rec && pah->inputRead ) setTime( times.hasInputTime, times.inputTime, pah->s_rec->time(), 0 );
   } );
+}
+
+// pa_strerror() translates its text, as snd_strerror() does.
+static const char *pulseErrorText( int code )
+{
+  if ( !audioCallbackOf ) return pa_strerror( code );
+  switch ( code ) {
+  case PA_ERR_CONNECTIONTERMINATED: return "Connection terminated";
+  case PA_ERR_KILLED: return "Entity killed";
+  case PA_ERR_BADSTATE: return "Bad state";
+  case PA_ERR_TIMEOUT: return "Timeout";
+  case PA_ERR_PROTOCOL: return "Protocol error";
+  case PA_ERR_INTERNAL: return "Internal error";
+  case PA_ERR_INVALID: return "Invalid argument";
+  case PA_ERR_IO: return "Input/Output error";
+  }
+  return errorNumber( code );
 }
 
 void RtApiPulse::callbackEvent( void )
@@ -13192,7 +13368,7 @@ void RtApiPulse::callbackEvent( void )
     if ( pah->s_play->write( pulse_out, bytes, &pa_error ) < 0 ) {
       if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio write error, " <<
-        pa_strerror( pa_error ) << ".";
+        pulseErrorText( pa_error ) << ".";
       errorText_ = errorStream_.str();
       error( RTAUDIO_WARNING );
     }
@@ -13212,7 +13388,7 @@ void RtApiPulse::callbackEvent( void )
       pah->inputRead = false;
       if ( pulseStreamIsLost( pa_error ) ) goto lost;
       errorStream_ << "RtApiPulse::callbackEvent: audio read error, " <<
-        pa_strerror( pa_error ) << ".";
+        pulseErrorText( pa_error ) << ".";
       errorText_ = errorStream_.str();
       error( RTAUDIO_WARNING );
     }
@@ -13292,7 +13468,7 @@ RtAudioErrorType RtApiPulse::stopStream( void )
       int pa_error;
       if ( pah->s_play->drain( &pa_error ) < 0 ) {
         errorStream_ << "RtApiPulse::stopStream: error draining output device, " <<
-          pa_strerror( pa_error ) << ".";
+          pulseErrorText( pa_error ) << ".";
         errorText_ = errorStream_.str();
         MUTEX_UNLOCK( &stream_.mutex );
         return streamFailed( pa_error );
@@ -13327,7 +13503,7 @@ RtAudioErrorType RtApiPulse::abortStream( void )
       int pa_error;
       if ( pah->s_play->flush( &pa_error ) < 0 ) {
         errorStream_ << "RtApiPulse::abortStream: error flushing output device, " <<
-          pa_strerror( pa_error ) << ".";
+          pulseErrorText( pa_error ) << ".";
         errorText_ = errorStream_.str();
         MUTEX_UNLOCK( &stream_.mutex );
         return streamFailed( pa_error );
@@ -14097,7 +14273,7 @@ RtAudioErrorType RtApiOss :: stopStream()
 
     result = ioctl( handle->id[0], SNDCTL_DSP_HALT, 0 );
     if ( result == -1 ) {
-      errorStream_ << "RtApiOss::stopStream: system error stopping callback procedure on device (" << stream_.deviceId[0] << ").";
+      errorStream_ << "RtApiOss::stopStream: system error stopping callback procedure on the device.";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -14107,7 +14283,7 @@ RtAudioErrorType RtApiOss :: stopStream()
   if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && handle->id[0] != handle->id[1] ) ) {
     result = ioctl( handle->id[1], SNDCTL_DSP_HALT, 0 );
     if ( result == -1 ) {
-      errorStream_ << "RtApiOss::stopStream: system error stopping input callback procedure on device (" << stream_.deviceId[0] << ").";
+      errorStream_ << "RtApiOss::stopStream: system error stopping input callback procedure on the device.";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -14144,7 +14320,7 @@ RtAudioErrorType RtApiOss :: abortStream()
   if ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) {
     result = ioctl( handle->id[0], SNDCTL_DSP_HALT, 0 );
     if ( result == -1 ) {
-      errorStream_ << "RtApiOss::abortStream: system error stopping callback procedure on device (" << stream_.deviceId[0] << ").";
+      errorStream_ << "RtApiOss::abortStream: system error stopping callback procedure on the device.";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -14154,7 +14330,7 @@ RtAudioErrorType RtApiOss :: abortStream()
   if ( stream_.mode == INPUT || ( stream_.mode == DUPLEX && handle->id[0] != handle->id[1] ) ) {
     result = ioctl( handle->id[1], SNDCTL_DSP_HALT, 0 );
     if ( result == -1 ) {
-      errorStream_ << "RtApiOss::abortStream: system error stopping input callback procedure on device (" << stream_.deviceId[0] << ").";
+      errorStream_ << "RtApiOss::abortStream: system error stopping input callback procedure on the device.";
       errorText_ = errorStream_.str();
       goto unlock;
     }
@@ -15059,6 +15235,7 @@ RtAudioErrorType RtApiPipe :: startStream( void )
     pw_thread_loop_unlock( loop );
 
     errorText_ = "RtApiPipe::startStream: the device is gone.";
+    errorText_.clear(); // it stays for getErrorText()
 
     return RTAUDIO_DEVICE_DISCONNECT;
   }
@@ -15194,6 +15371,8 @@ RtAudioErrorType RtApiPipe :: deactivate( bool flush )
 
   if ( result )
   {
+    errorText_.clear();
+
     return RTAUDIO_SYSTEM_ERROR;
   }
 
@@ -16258,20 +16437,97 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
 // This method can be modified to control the behavior of error
 // message printing.
+RtApi::ErrorStream &RtApi::ErrorStream :: operator<<( const char *text )
+{
+  if ( text ) texts_.add( texts_.get().stream, text, strlen( text ) );
+  return *this;
+}
+
+RtApi::ErrorStream &RtApi::ErrorStream :: operator<<( const std::string &text )
+{
+  texts_.add( texts_.get().stream, text.data(), text.size() );
+  return *this;
+}
+
+RtApi::ErrorStream &RtApi::ErrorStream :: operator<<( long long number )
+{
+  char digits[24];
+  char *begin = digits + sizeof( digits );
+  *--begin = 0;
+  unsigned long long rest = number < 0 ? 0 - (unsigned long long) number : (unsigned long long) number;
+  do *--begin = (char) ( '0' + rest % 10 ); while ( rest /= 10 );
+  if ( number < 0 ) *--begin = '-';
+  return *this << begin;
+}
+
+const std::string &RtApi::ErrorStream :: str() const
+{
+  const ErrorTexts::Entry *entry = texts_.find();
+  return entry ? entry->stream : texts_.none;
+}
+
+RtApi::ErrorText &RtApi::ErrorText :: operator=( const char *text )
+{
+  texts_.set( text, strlen( text ) );
+  return *this;
+}
+
+RtApi::ErrorText &RtApi::ErrorText :: operator=( const std::string &text )
+{
+  texts_.set( text.data(), text.size() );
+  return *this;
+}
+
+RtApi::ErrorText :: operator const std::string &() const
+{
+  const ErrorTexts::Entry *entry = texts_.find();
+  return entry ? entry->text : texts_.none;
+}
+
+bool RtApi::ErrorText :: empty() const { return static_cast<const std::string &>( *this ).empty(); }
+
+void RtApi::ErrorText :: clear() { texts_.clear(); }
+
+const std::string &RtApi :: getErrorText( void ) const
+{
+  std::lock_guard<std::mutex> lock( errorTexts_->mutex );
+  const std::string &last = errorTexts_->last;
+  for ( const std::unique_ptr<const std::string> &text : errorTexts_->given )
+    if ( *text == last ) return *text;
+  errorTexts_->given.push_back( std::unique_ptr<const std::string>( new std::string( last.data(), last.size() ) ) );
+  return *errorTexts_->given.back();
+}
+
 RtAudioErrorType RtApi :: error( RtAudioErrorType type )
 {
-  errorStream_.str(""); // clear the ostringstream to avoid repeated messages
+  // The callback of the application may destroy this object.
+  const std::shared_ptr<ErrorTexts> texts = errorTexts_;
 
   // Don't output warnings if showWarnings_ is false
-  if ( type == RTAUDIO_WARNING && showWarnings_ == false ) return type;
-  
-  if ( errorCallback_ ) {
-    //const std::string errorMessage = errorText_;
-    //errorCallback_( type, errorMessage );
-    errorCallback_( type, errorText_ );
+  if ( type == RTAUDIO_WARNING && showWarnings_ == false ) {
+    texts->clear();
+    return type;
   }
-  else
-    std::cerr << '\n' << errorText_ << "\n\n";
+
+  if ( texts->onAudioThread() ) {
+    const int thread = audioThread;
+    const std::string &text = errorText_;
+    texts->reporting[thread]++;
+    texts->calls++;
+    const RtAudioErrorCallback *callback = texts->callback;
+    if ( callback ) ( *callback )( type, text );
+    else std::cerr << '\n' << text << "\n\n";
+    texts->calls--;
+    texts->reporting[thread]--;
+    texts->clear();
+    return type;
+  }
+
+  const std::string text = errorText_;
+  texts->clear();
+  const std::shared_ptr<const RtAudioErrorCallback> callback = texts->getCallback();
+  if ( callback ) ( *callback )( type, text );
+  else std::cerr << '\n' << text << "\n\n";
   return type;
 }
 

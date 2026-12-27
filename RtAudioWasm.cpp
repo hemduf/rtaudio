@@ -9,9 +9,14 @@
 
 #include <emscripten/em_macros.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <list>
+#include <memory>
+#include <set>
+#include <string>
 
 using namespace rt::audio;
 
@@ -165,18 +170,134 @@ RtAudioErrorType RtAudio::openStream( RtAudio::StreamParameters *outputParameter
                              userData, options );
 }
 
+// The messages of the errors. A call on a wrong thread, for example
+// stopStream() in the callback, is an error with a message as well. So each
+// thread prepares its own, as in RtAudio.cpp. This lock does not need the
+// threads of the C++ library, which are not in each build. After such a wrong
+// call in the callback, the audio thread can wait here for a moment.
+struct RtApi::ErrorTexts {
+  struct Entry {
+    const void *thread;
+    std::string stream, text;
+  };
+
+  class Lock {
+  public:
+    explicit Lock( ErrorTexts &texts ) : busy_( texts.busy ) { while ( busy_.test_and_set( std::memory_order_acquire ) ) {} }
+    ~Lock() { busy_.clear( std::memory_order_release ); }
+
+  private:
+    Lock( const Lock & );
+    Lock &operator=( const Lock & );
+    std::atomic_flag &busy_;
+  };
+
+  const std::string none;
+  std::atomic_flag busy;       // guards the rest, and is held only to read or write it
+  std::list<Entry> entries;    // of the threads that prepare a message now
+  std::string last;            // the last message
+  std::set<std::string> given; // what getErrorText() has returned: an entry never moves or changes
+  RtAudioErrorCallback callback;
+
+  ErrorTexts() { busy.clear(); }
+
+  static const void *thisThread()
+  {
+    static thread_local char place;
+    return &place;
+  }
+
+  // The entry of this thread, or null. No other thread removes or changes it.
+  Entry *find()
+  {
+    Lock lock( *this );
+    for ( Entry &entry : entries )
+      if ( entry.thread == thisThread() ) return &entry;
+    return nullptr;
+  }
+
+  Entry &get()
+  {
+    Entry *entry = find();
+    if ( entry ) return *entry;
+    Lock lock( *this );
+    entries.push_back( Entry() );
+    entries.back().thread = thisThread();
+    return entries.back();
+  }
+
+  void clear()
+  {
+    Lock lock( *this );
+    entries.remove_if( []( const Entry &entry ) { return entry.thread == thisThread(); } );
+  }
+};
+
+RtApi::ErrorStream &RtApi::ErrorStream::operator<<( const char *text )
+{
+  if ( text ) texts_.get().stream += text;
+  return *this;
+}
+
+RtApi::ErrorStream &RtApi::ErrorStream::operator<<( const std::string &text )
+{
+  texts_.get().stream += text;
+  return *this;
+}
+
+RtApi::ErrorStream &RtApi::ErrorStream::operator<<( long long number )
+{
+  texts_.get().stream += std::to_string( number );
+  return *this;
+}
+
+const std::string &RtApi::ErrorStream::str() const
+{
+  const ErrorTexts::Entry *entry = texts_.find();
+  return entry ? entry->stream : texts_.none;
+}
+
+RtApi::ErrorText &RtApi::ErrorText::operator=( const char *text ) { return *this = std::string( text ); }
+
+RtApi::ErrorText &RtApi::ErrorText::operator=( const std::string &text )
+{
+  ErrorTexts::Entry &entry = texts_.get();
+  entry.text = text;
+  ErrorTexts::Lock lock( texts_ );
+  texts_.last = entry.text;
+  return *this;
+}
+
+RtApi::ErrorText::operator const std::string &() const
+{
+  const ErrorTexts::Entry *entry = texts_.find();
+  return entry ? entry->text : texts_.none;
+}
+
+bool RtApi::ErrorText::empty() const { return static_cast<const std::string &>( *this ).empty(); }
+
+void RtApi::ErrorText::clear() { texts_.clear(); }
+
+const std::string &RtApi::getErrorText() const
+{
+  ErrorTexts::Lock lock( *errorTexts_ );
+  return *errorTexts_->given.insert( errorTexts_->last ).first;
+}
+
 RtApi::RtApi()
+  : errorTexts_( std::make_shared<ErrorTexts>() ), errorStream_( *errorTexts_ ), errorText_( *errorTexts_ )
 {
   clearStreamInfo();
   pthread_mutex_init( &stream_.mutex, nullptr );
-  errorCallback_ = 0;
   showWarnings_ = true;
   currentDeviceId_ = 129;
 }
 
 void RtApi::setErrorCallback( RtAudioErrorCallback errorCallback )
 {
-  errorCallback_ = errorCallback;
+  // The old function is freed after the lock.
+  ErrorTexts::Lock lock( *errorTexts_ );
+  errorTexts_->callback.swap( errorCallback );
 }
 
 RtApi::~RtApi()
@@ -429,19 +550,24 @@ void RtApi::clearStreamInfo()
 
 RtAudioErrorType RtApi::error( RtAudioErrorType type )
 {
-  if ( errorText_.empty() && !errorStream_.str().empty() )
-    errorText_ = errorStream_.str();
-
-  errorStream_.str( "" );
-  errorStream_.clear();
+  // The callback of the application may destroy this object, replace itself or
+  // cause another error.
+  const std::shared_ptr<ErrorTexts> texts = errorTexts_;
+  const std::string text = errorText_.empty() ? errorStream_.str() : errorText_;
+  RtAudioErrorCallback callback;
+  {
+    ErrorTexts::Lock lock( *texts );
+    callback = texts->callback;
+  }
+  errorText_.clear();
 
   if ( type == RTAUDIO_WARNING && !showWarnings_ ) return type;
 
-  if ( errorCallback_ ) {
-    errorCallback_( type, errorText_ );
+  if ( callback ) {
+    callback( type, text );
   }
   else if ( type != RTAUDIO_NO_ERROR ) {
-    std::cerr << '\n' << errorText_ << '\n' << std::endl;
+    std::cerr << '\n' << text << '\n' << std::endl;
   }
 
   return type;

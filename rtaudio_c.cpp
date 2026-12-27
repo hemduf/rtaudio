@@ -4,21 +4,27 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 #define MAX_ERROR_MESSAGE_LENGTH 512
 
 struct rtaudio {
   RtAudio *audio;
 
-  // The loss of a device is reported on a thread of its own, at any time. It
-  // must not be taken for the result of the function that runs just then, so
-  // that function looks only at callerr, where a loss is not written.
+  // The audio thread, or a thread of its own for the loss of a device, reports
+  // an error at any time. It must not be taken for the result of the function
+  // that runs just then, so that function looks only at callerr, where only the
+  // errors of its own thread are written, and no loss.
   std::atomic<rtaudio_error_t> errtype;
   std::atomic<rtaudio_error_t> callerr;
+  std::atomic<std::thread::id> caller;
 
+  std::atomic<rtaudio_error_cb_t> errcb; // of the last rtaudio_open_stream(), or NULL
+
+  // An error can come on the audio thread. So nothing is allocated for it, and
+  // the lock is only held to copy a text.
   std::mutex mutex;     // guards the two members below
-  std::string errtext;
-  rtaudio_error_cb_t errcb; // of the last rtaudio_open_stream(), or NULL
+  char errtext[MAX_ERROR_MESSAGE_LENGTH];
   char errmsg[MAX_ERROR_MESSAGE_LENGTH]; // what rtaudio_error() returned last
 };
 
@@ -82,7 +88,7 @@ const char *rtaudio_error(rtaudio_t audio) {
     return NULL;
   }
   std::lock_guard<std::mutex> lock(audio->mutex);
-  strncpy(audio->errmsg, audio->errtext.c_str(), sizeof(audio->errmsg) - 1);
+  std::memcpy(audio->errmsg, audio->errtext, sizeof(audio->errmsg));
   return audio->errmsg;
 }
 
@@ -91,13 +97,14 @@ rtaudio_error_t rtaudio_error_type(rtaudio_t audio) {
 }
 
 static void begin_call(rtaudio_t audio) {
+  audio->caller = std::this_thread::get_id();
   audio->errtype = RTAUDIO_ERROR_NONE;
   audio->callerr = RTAUDIO_ERROR_NONE;
 }
 
-static void set_error(rtaudio_t audio, rtaudio_error_t type, const std::string &text) {
+static void set_error(rtaudio_t audio, rtaudio_error_t type, const char *text) {
   std::lock_guard<std::mutex> lock(audio->mutex);
-  audio->errtext = text;
+  strncpy(audio->errtext, text, sizeof(audio->errtext) - 1);
   audio->errtype = type;
 }
 
@@ -118,14 +125,10 @@ rtaudio_t rtaudio_create_with_flags(rtaudio_api_t api, rtaudio_instance_flags_t 
   begin_call(audio);
   audio->audio = new RtAudio((RtAudio::Api)api,
     [audio](RtAudioErrorType type, const std::string &errorText){
-      set_error(audio, (rtaudio_error_t)type, errorText);
-      if (type != RTAUDIO_DEVICE_DISCONNECT)
+      set_error(audio, (rtaudio_error_t)type, errorText.c_str());
+      if (type != RTAUDIO_DEVICE_DISCONNECT && audio->caller == std::this_thread::get_id())
         audio->callerr = (rtaudio_error_t)type;
-      rtaudio_error_cb_t errcb;
-      {
-        std::lock_guard<std::mutex> lock(audio->mutex);
-        errcb = audio->errcb;
-      }
+      const rtaudio_error_cb_t errcb = audio->errcb;
       // The last step: it may destroy the object for a lost device.
       if (errcb) errcb((rtaudio_error_t)type, errorText.c_str());
     }, flags);
@@ -209,10 +212,7 @@ rtaudio_error_t rtaudio_open_stream(rtaudio_t audio,
                         rtaudio_error_cb_t errcb)
 {
   begin_call(audio);
-  {
-    std::lock_guard<std::mutex> lock(audio->mutex);
-    audio->errcb = errcb;
-  }
+  audio->errcb = errcb;
   RtAudio::StreamParameters *in = NULL;
   RtAudio::StreamParameters *out = NULL;
   RtAudio::StreamOptions *opts = NULL;
