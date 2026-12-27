@@ -1,0 +1,22 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy: { fail-fast: false, matrix: { a: [pulse, jack, pipe] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update -q >/dev/null; sudo apt-get install -yq g++ libpulse-dev pulseaudio pulseaudio-utils libjack-jackd2-dev jackd2 libpipewire-0.3-dev pipewire pipewire-bin wireplumber dbus >/dev/null 2>&1; echo installed $?
+    - run: |
+        set +e; export XDG_RUNTIME_DIR=$(mktemp -d); A=${{matrix.a}}
+        case $A in pulse) F="-D__LINUX_PULSE__"; L="-lpulse";; jack) F="-D__UNIX_JACK__"; L="-ljack";; pipe) F="-D__LINUX_PIPE__ -isystem /usr/include/spa-0.2 $(pkg-config --cflags libpipewire-0.3)"; L=$(pkg-config --libs libpipewire-0.3);; esac
+        g++ -std=c++11 -O1 $F -I. RtAudio.cpp base/after.cpp -o after $L -lpthread || exit 1
+        case $A in
+        pulse) pulseaudio -n --daemonize=no --exit-idle-time=-1 --load=module-native-protocol-unix --load="module-null-sink sink_name=x rate=48000" >/dev/null 2>&1 & sleep 2; timeout 100 ./after pulse;;
+        jack) jackd --no-realtime -d dummy -r 48000 -p 256 >/dev/null 2>&1 & sleep 2; timeout 100 ./after jack;;
+        pipe) cat > r.sh <<'S'
+        pipewire >/dev/null 2>&1 & sleep 1; wireplumber >/dev/null 2>&1 & sleep 2
+        pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=x media.class=Audio/Sink object.linger=true audio.position=[FL FR] }" >/dev/null; sleep 2; timeout 100 ./after pipe
+        S
+        dbus-run-session -- bash r.sh;; esac; echo "exit $?"; exit 0
