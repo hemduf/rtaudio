@@ -519,6 +519,7 @@ public:
 
  private:
   std::vector< PaDeviceInfo > paDeviceList_;
+  void updateDevices( const struct PaDeviceProbeInfo &probed );
 
   // Watches the device of the open stream.
   struct DeviceWatch;
@@ -11779,16 +11780,24 @@ static void *alsaCallbackHandler( void *ptr )
 #include <pulse/error.h>
 #include <cstdio>
 
+// A sink or a source, as the server gives it.
+struct PaDevice {
+  std::string name;        // what a stream asks for
+  std::string description; // two equal sound cards have the same one
+  uint32_t card;           // PA_INVALID_INDEX if it belongs to none
+  bool monitor;            // gives the sound of a sink
+  unsigned int channels;
+  unsigned int rate;
+};
+
 // A structure needed to pass variables for device probing.
 struct PaDeviceProbeInfo {
   pa_mainloop_api *paMainLoopApi;
   std::string defaultSinkName;
   std::string defaultSourceName;
   int defaultRate;
-  unsigned int *currentDeviceId;
-  std::vector< std::string > deviceNames;
-  std::vector< RtApiPulse::PaDeviceInfo > *paDeviceList;
-  std::vector< RtAudio::DeviceInfo > *rtDeviceList;
+  std::vector< PaDevice > sinks;
+  std::vector< PaDevice > sources;
 };
 
 static const unsigned int SUPPORTED_SAMPLERATES[] = { 8000, 16000, 22050, 32000,
@@ -12135,35 +12144,32 @@ static void rt_pa_set_server_info( pa_context *context, const pa_server_info *in
   if ( info->default_source_name ) paProbeInfo->defaultSourceName = info->default_source_name;
 }
 
+// Takes what a sink and a source have in common.
+template <typename Info> static PaDevice rt_pa_device( const Info *i, bool monitor )
+{
+  // The server does not have to give a description.  The property of the same
+  // name can be the one of the whole card with PipeWire.
+  const PaDevice device = { i->name, i->description ? i->description : i->name, i->card, monitor, i->sample_spec.channels, i->sample_spec.rate };
+  return device;
+}
+
+// A stream asks for a name. With PipeWire two of them can have the same one,
+// and only the first can be reached.
+static void rt_pa_add( std::vector<PaDevice> &devices, const PaDevice &device )
+{
+  for ( size_t n=0; n<devices.size(); n++ )
+    if ( devices[n].name == device.name ) return;
+  devices.push_back( device );
+}
+
 // Used to get output device information.
 static void rt_pa_set_sink_info( pa_context * /*c*/, const pa_sink_info *i,
                                  int eol, void *userdata )
 {
-  if ( eol ) return;
-
   PaDeviceProbeInfo *paProbeInfo = static_cast<PaDeviceProbeInfo *>( userdata );
-  std::string name = pa_proplist_gets( i->proplist, "device.description" );
-  paProbeInfo->deviceNames.push_back( name );
-  for ( size_t n=0; n<paProbeInfo->rtDeviceList->size(); n++ )
-    if ( paProbeInfo->rtDeviceList->at(n).name == name ) return; // we've already probed this one
-  
-  RtAudio::DeviceInfo info;
-  info.name = name;
-  info.uid = i->name;
-  info.outputChannels = i->sample_spec.channels;
-  info.preferredSampleRate = i->sample_spec.rate;
-  info.isDefaultOutput = ( paProbeInfo->defaultSinkName == i->name );
-  for ( const unsigned int *sr = SUPPORTED_SAMPLERATES; *sr; ++sr )
-    info.sampleRates.push_back( *sr );
-  for ( const rtaudio_pa_format_mapping_t *fm = supported_sampleformats; fm->rtaudio_format; ++fm )
-    info.nativeFormats |= fm->rtaudio_format;
-  info.ID = *(paProbeInfo->currentDeviceId);
-  *(paProbeInfo->currentDeviceId) = info.ID + 1;
-  paProbeInfo->rtDeviceList->push_back( info );
-
-  RtApiPulse::PaDeviceInfo painfo;
-  painfo.sinkName = i->name;
-  paProbeInfo->paDeviceList->push_back( painfo );
+  if ( eol < 0 ) paProbeInfo->paMainLoopApi->quit( paProbeInfo->paMainLoopApi, 1 ); // the list is not complete
+  if ( eol ) return;
+  rt_pa_add( paProbeInfo->sinks, rt_pa_device( i, false ) );
 }
 
 // Used to get input device information.
@@ -12172,51 +12178,40 @@ static void rt_pa_set_source_info_and_quit( pa_context * /*c*/, const pa_source_
 {
   PaDeviceProbeInfo *paProbeInfo = static_cast<PaDeviceProbeInfo *>( userdata );
   if ( eol ) {
-    paProbeInfo->paMainLoopApi->quit( paProbeInfo->paMainLoopApi, 0 );
+    paProbeInfo->paMainLoopApi->quit( paProbeInfo->paMainLoopApi, eol < 0 ? 1 : 0 );
     return;
   }
-
-  std::string name = pa_proplist_gets( i->proplist, "device.description" );
-  paProbeInfo->deviceNames.push_back( name );
-  for ( size_t n=0; n<paProbeInfo->rtDeviceList->size(); n++ ) {
-    if ( paProbeInfo->rtDeviceList->at(n).name == name ) {
-      // Check if we've already probed this as an output.
-      if ( !paProbeInfo->paDeviceList->at(n).sinkName.empty() ) {
-        // This must be a duplex device. Update the device info.
-        paProbeInfo->paDeviceList->at(n).sourceName = i->name;
-        paProbeInfo->rtDeviceList->at(n).inputChannels = i->sample_spec.channels;
-        paProbeInfo->rtDeviceList->at(n).isDefaultInput = ( paProbeInfo->defaultSourceName == i->name );
-        paProbeInfo->rtDeviceList->at(n).duplexChannels = 
-          (paProbeInfo->rtDeviceList->at(n).inputChannels < paProbeInfo->rtDeviceList->at(n).outputChannels)
-          ? paProbeInfo->rtDeviceList->at(n).inputChannels : paProbeInfo->rtDeviceList->at(n).outputChannels;
-      }
-      return; // we already have this
-    }
-  }
-
-  RtAudio::DeviceInfo info;
-  info.name = name;
-  info.uid = i->name;
-  info.inputChannels = i->sample_spec.channels;
-  info.preferredSampleRate = i->sample_spec.rate;
-  info.isDefaultInput = ( paProbeInfo->defaultSourceName == i->name );
-  for ( const unsigned int *sr = SUPPORTED_SAMPLERATES; *sr; ++sr )
-    info.sampleRates.push_back( *sr );
-  for ( const rtaudio_pa_format_mapping_t *fm = supported_sampleformats; fm->rtaudio_format; ++fm )
-    info.nativeFormats |= fm->rtaudio_format;
-  info.ID = *(paProbeInfo->currentDeviceId);
-  *(paProbeInfo->currentDeviceId) = info.ID + 1;
-  paProbeInfo->rtDeviceList->push_back( info );
-
-  RtApiPulse::PaDeviceInfo painfo;
-  painfo.sourceName = i->name;
-  paProbeInfo->paDeviceList->push_back( painfo );
+  rt_pa_add( paProbeInfo->sources, rt_pa_device( i, i->monitor_of_sink != PA_INVALID_INDEX ) );
 }
 
-// The context keeps an operation until it is done. We do not need it.
-static void rt_pa_release( pa_operation *operation )
+static bool rt_pa_is_same_device( const PaDevice &sink, const PaDevice &source )
+{
+  return !source.monitor && sink.description == source.description && sink.card == source.card;
+}
+
+// Finds the sink that is one device with a source: they have the same
+// description, and belong to the same card. If more than one fits, nobody knows
+// which of them it is. Returns the number of sinks if there is none.
+static size_t rt_pa_find_sink( const std::vector<PaDevice> &sinks, const std::vector<PaDevice> &sources, const PaDevice &source )
+{
+  size_t found = sinks.size(), fits = 0;
+  for ( size_t n=0; n<sinks.size(); n++ ) {
+    if ( !rt_pa_is_same_device( sinks[n], source ) ) continue;
+    found = n;
+    fits++;
+  }
+  if ( fits != 1 ) return sinks.size();
+  for ( size_t n=0; n<sources.size(); n++ )
+    if ( rt_pa_is_same_device( sinks[found], sources[n] ) ) fits++;
+  return fits == 2 ? found : sinks.size();
+}
+
+// The context keeps an operation until it is done. We do not need it. Returns
+// false if there is none, because the connection has just ended.
+static bool rt_pa_release( pa_operation *operation )
 {
   if ( operation ) pa_operation_unref( operation );
+  return operation != NULL;
 }
 
 // This is the initial function that is called when the callback is
@@ -12232,9 +12227,10 @@ static void rt_pa_context_state_callback( pa_context *context, void *userdata )
       break;
 
     case PA_CONTEXT_READY:
-      rt_pa_release( pa_context_get_server_info( context, rt_pa_set_server_info, userdata ) ); // server info
-      rt_pa_release( pa_context_get_sink_info_list( context, rt_pa_set_sink_info, userdata ) ); // output info ... needs to be before input
-      rt_pa_release( pa_context_get_source_info_list( context, rt_pa_set_source_info_and_quit, userdata ) ); // input info
+      if ( !rt_pa_release( pa_context_get_server_info( context, rt_pa_set_server_info, userdata ) ) || // server info
+           !rt_pa_release( pa_context_get_sink_info_list( context, rt_pa_set_sink_info, userdata ) ) || // output info ... needs to be before input
+           !rt_pa_release( pa_context_get_source_info_list( context, rt_pa_set_source_info_and_quit, userdata ) ) ) // input info
+        paProbeInfo->paMainLoopApi->quit( paProbeInfo->paMainLoopApi, 1 );
       break;
 
     case PA_CONTEXT_TERMINATED:
@@ -12381,6 +12377,67 @@ RtApiPulse::~RtApiPulse()
     closeStream();
 }
 
+// Makes the list from what the server has given. A device that was there
+// before keeps its ID.
+void RtApiPulse :: updateDevices( const PaDeviceProbeInfo &probed )
+{
+  std::vector< PaDeviceInfo > paDevices;
+  std::vector< RtAudio::DeviceInfo > devices;
+  RtAudio::DeviceInfo common;
+  for ( const unsigned int *sr = SUPPORTED_SAMPLERATES; *sr; ++sr )
+    common.sampleRates.push_back( *sr );
+  for ( const rtaudio_pa_format_mapping_t *fm = supported_sampleformats; fm->rtaudio_format; ++fm )
+    common.nativeFormats |= fm->rtaudio_format;
+
+  for ( const PaDevice &sink : probed.sinks ) {
+    RtAudio::DeviceInfo info = common;
+    info.name = sink.description;
+    info.uid = sink.name;
+    info.outputChannels = sink.channels;
+    info.preferredSampleRate = sink.rate;
+    info.isDefaultOutput = probed.defaultSinkName == sink.name;
+    devices.push_back( info );
+    PaDeviceInfo painfo;
+    painfo.sinkName = sink.name;
+    paDevices.push_back( painfo );
+  }
+
+  for ( const PaDevice &source : probed.sources ) {
+    size_t n = rt_pa_find_sink( probed.sinks, probed.sources, source );
+    if ( n == probed.sinks.size() ) { // a device without output
+      n = devices.size();
+      devices.push_back( common );
+      devices[n].name = source.description;
+      devices[n].uid = source.name;
+      devices[n].preferredSampleRate = source.rate;
+      paDevices.push_back( PaDeviceInfo() );
+    }
+    RtAudio::DeviceInfo &info = devices[n];
+    info.inputChannels = source.channels;
+    info.duplexChannels = std::min( info.inputChannels, info.outputChannels );
+    info.isDefaultInput = probed.defaultSourceName == source.name;
+    paDevices[n].sourceName = source.name;
+  }
+
+  // Look for the outputs first: a device can get or lose one of its directions.
+  std::vector<bool> used( deviceList_.size(), false );
+  std::string PaDeviceInfo::*const names[] = { &PaDeviceInfo::sinkName, &PaDeviceInfo::sourceName };
+  for ( std::string PaDeviceInfo::*name : names ) {
+    for ( size_t n=0; n<devices.size(); n++ ) {
+      for ( size_t m=0; m<deviceList_.size() && devices[n].ID == 0; m++ ) {
+        if ( used[m] || ( paDevices[n].*name ).empty() || paDeviceList_[m].*name != paDevices[n].*name ) continue;
+        devices[n].ID = deviceList_[m].ID;
+        used[m] = true;
+      }
+    }
+  }
+  for ( RtAudio::DeviceInfo &info : devices )
+    if ( info.ID == 0 ) info.ID = currentDeviceId_++;
+
+  deviceList_.swap( devices );
+  paDeviceList_.swap( paDevices );
+}
+
 void RtApiPulse :: probeDevices( void )
 {
   // See list of required functionality in RtApi::probeDevices().
@@ -12390,22 +12447,25 @@ void RtApiPulse :: probeDevices( void )
   char *server = NULL;
   int ret = 1;
   PaDeviceProbeInfo paProbeInfo;
-  if (!(ml = pa_mainloop_new())) {
-    errorStream_ << "RtApiPulse::probeDevices: pa_mainloop_new() failed.";
+  // Without a server there are no devices, also not those from before.
+  const auto failed = [this]() {
+    deviceList_.clear();
+    paDeviceList_.clear();
     errorText_ = errorStream_.str();
     error( RTAUDIO_WARNING );
+  };
+
+  if (!(ml = pa_mainloop_new())) {
+    errorStream_ << "RtApiPulse::probeDevices: pa_mainloop_new() failed.";
+    failed();
     goto quit;
   }
 
   paProbeInfo.paMainLoopApi = pa_mainloop_get_api( ml );
-  paProbeInfo.currentDeviceId = &currentDeviceId_;
-  paProbeInfo.paDeviceList = &paDeviceList_;
-  paProbeInfo.rtDeviceList = &deviceList_;
 
   if (!(context = pa_context_new_with_proplist( paProbeInfo.paMainLoopApi, NULL, NULL ))) {
     errorStream_ << "RtApiPulse::probeDevices: pa_context_new() failed.";
-    errorText_ = errorStream_.str();
-    error( RTAUDIO_WARNING );
+    failed();
     goto quit;
   }
 
@@ -12414,40 +12474,24 @@ void RtApiPulse :: probeDevices( void )
   if (pa_context_connect( context, server, PA_CONTEXT_NOFLAGS, NULL ) < 0) {
     errorStream_ << "RtApiPulse::probeDevices: pa_context_connect() failed: "
       << pa_strerror(pa_context_errno(context));
-    errorText_ = errorStream_.str();
-    error( RTAUDIO_WARNING );
+    failed();
     goto quit;
   }
 
   if (pa_mainloop_run( ml, &ret ) < 0) {
     errorStream_ << "RtApiPulse::probeDevices: pa_mainloop_run() failed.";
-    errorText_ = errorStream_.str();
-    error( RTAUDIO_WARNING );
+    failed();
     goto quit;
   }
 
   if (ret != 0) {
     errorStream_ << "RtApiPulse::probeDevices: could not get server info.";
-    errorText_ = errorStream_.str();
-    error( RTAUDIO_WARNING );
+    failed();
     goto quit;
   }
 
-  // Check for devices that have been unplugged.
-  unsigned int m;
-  for ( std::vector<RtAudio::DeviceInfo>::iterator it=deviceList_.begin(); it!=deviceList_.end(); ) {
-    for ( m=0; m<paProbeInfo.deviceNames.size(); m++ ) {
-      if ( (*it).name == paProbeInfo.deviceNames[m] ) {
-        ++it;
-        break;
-      }
-    }
-    if ( m == paProbeInfo.deviceNames.size() ) { // not found so remove it from our list
-      it = deviceList_.erase( it );
-      paDeviceList_.erase( paDeviceList_.begin() + distance(deviceList_.begin(), it ) );
-    }
-  }
-  
+  updateDevices( paProbeInfo );
+
 quit:
   if (context)
     pa_context_unref(context);

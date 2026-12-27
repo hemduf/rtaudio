@@ -26,11 +26,16 @@ if alsa_dep.found()
 	test('ALSA device loss', alsalost)
 endif
 
-# This one stands in front of the functions of the library, which works like this
+# These two stand in front of the functions of the library, which works like this
 # with Linux.
 if jack_dep.found() and host_machine.system() == 'linux'
 	jackdevices = executable('jackdevices', 'jackdevices.cpp', dependencies: [rtaudio_dep, jack_dep])
 	test('JACK devices', jackdevices)
+endif
+
+if pulse_dep.found() and host_machine.system() == 'linux'
+	pulsedevices = executable('pulsedevices', 'pulsedevices.cpp', dependencies: [rtaudio_dep, pulse_dep])
+	test('PulseAudio devices', pulsedevices)
 endif
 
 if wasapi_found

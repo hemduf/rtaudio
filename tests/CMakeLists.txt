@@ -135,13 +135,20 @@ if (RTAUDIO_API_ALSA)
     add_test(NAME alsalost COMMAND alsalost)
 endif()
 
-# This one stands in front of the functions of the library, which works like this
+# These two stand in front of the functions of the library, which works like this
 # with Linux.
 if (RTAUDIO_API_JACK AND jack_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(jackdevices jackdevices.cpp)
     target_include_directories(jackdevices PRIVATE ${INCDIRS})
     target_link_libraries(jackdevices ${LIBRTAUDIO} ${LINKLIBS})
     add_test(NAME jackdevices COMMAND jackdevices)
+endif()
+
+if (RTAUDIO_API_PULSE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(pulsedevices pulsedevices.cpp)
+    target_include_directories(pulsedevices PRIVATE ${INCDIRS})
+    target_link_libraries(pulsedevices ${LIBRTAUDIO} ${LINKLIBS})
+    add_test(NAME pulsedevices COMMAND pulsedevices)
 endif()
 
 if (RTAUDIO_API_WASAPI)
