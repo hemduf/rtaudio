@@ -1,0 +1,21 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null
+        set +e; cp base/RtAudio.cpp base/RtAudio.h .
+        g++ -std=c++11 -O2 -I. -D__LINUX_PIPE__ base/two.cpp RtAudio.cpp -o two $(pkg-config --cflags --libs libpipewire-0.3) -lpthread 2>&1 | grep error
+        pipewire --version
+        cat > r.sh <<'E'
+        export XDG_RUNTIME_DIR=$(mktemp -d)
+        pipewire & sleep 1; wireplumber & sleep 2
+        pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=test.sink media.class=Audio/Sink object.linger=true audio.position=[FL FR] }' ; sleep 1
+        ./two 0; ./two 40; ./two 0; ./two 40
+        E
+        timeout 700 dbus-run-session -- bash r.sh > out 2>&1; grep RESULT out | sort | uniq -c | sort -rn | head -70; grep -v RESULT out | cut -c1-200 | tail -60; exit 0
