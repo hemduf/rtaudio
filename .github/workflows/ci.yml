@@ -129,7 +129,7 @@ jobs:
     - name: CMake
       run: cmake -B bld-cmake -DRTAUDIO_BUILD_TESTING=ON && cmake --build bld-cmake --config Release
     - name: Tests without a device
-      run: cd bld-cmake && ctest -C Release --output-on-failure -R 'apinames|wasapiclock|wasapidevices'
+      run: cd bld-cmake && ctest -C Release --output-on-failure -R 'apinames|wasapiclock|wasapidevices|wasapinamespace'
 
   MinGW:
     runs-on: ubuntu-latest

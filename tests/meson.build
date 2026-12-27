@@ -27,11 +27,13 @@ if alsa_dep.found()
 endif
 
 if wasapi_found
-	# Both have the source of the library in them, for what is not in the interface.
+	# These have the source of the library in them, to reach what is inside of it.
 	wasapiclock = executable('wasapiclock', 'wasapiclock.cpp', cpp_args: '-D__WINDOWS_WASAPI__', include_directories: '../include', dependencies: deps)
 	test('WASAPI clock', wasapiclock)
 	wasapidevices = executable('wasapidevices', 'wasapidevices.cpp', cpp_args: '-D__WINDOWS_WASAPI__', include_directories: '../include', dependencies: deps)
 	test('WASAPI devices', wasapidevices)
+	wasapinamespace = executable('wasapinamespace', 'wasapinamespace.cpp', cpp_args: '-D__WINDOWS_WASAPI__', include_directories: '../include', dependencies: deps)
+	test('WASAPI in a namespace', wasapinamespace)
 endif
 
 if core_dep.found()

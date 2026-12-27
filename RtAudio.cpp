@@ -414,10 +414,13 @@ public:
 #endif
 
 #if defined(__WINDOWS_WASAPI__)
+// The headers of WASAPI must define their identifiers, also this first one.
+#ifndef INITGUID
+  #define INITGUID
+#endif
+#include <mmdeviceapi.h>
 #include <wrl/client.h>
 using Microsoft::WRL::ComPtr;
-
-struct IMMDeviceEnumerator;
 
 class RtApiWasapi : public RtApi
 {
@@ -5737,10 +5740,6 @@ static const char* getAsioErrorString( ASIOError result )
 // - Aims to deliver bit streams to and from hardware at the lowest possible latency, via the absolute minimum buffer sizes required
 // - Provides flexible stream configuration to an otherwise strict and inflexible WASAPI interface
 // - Includes automatic internal conversion of sample rate and buffer size between hardware and the user
-
-#ifndef INITGUID
-  #define INITGUID
-#endif
 
 #include <mfapi.h>
 #include <mferror.h>
