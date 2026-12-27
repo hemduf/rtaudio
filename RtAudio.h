@@ -180,8 +180,21 @@ static const RtAudioStreamFlags RTAUDIO_JACK_DONT_CONNECT = 0x20; // Do not auto
     - \e RTAUDIO_INPUT_OVERFLOW:   Input data was discarded because of an overflow condition at the driver.
     - \e RTAUDIO_OUTPUT_UNDERFLOW: The output buffer ran low, likely producing a break in the output sound.
 
+    A status says that the sound was probably broken here, or shortly before.
+    The number of statuses is not a count of the gaps, with any API, and a
+    status does not say how long a gap was.  With ALSA and ASIO, the system can
+    give one without a gap.  PipeWire never gives a status, so there it is not
+    known if the sound was broken.
+
     With two CoreAudio devices, \e RTAUDIO_OUTPUT_UNDERFLOW also says that
     the input came too late, so that the callback gets silence instead of it.
+
+    With WASAPI, a status can come some callbacks after the gap, because the
+    system tells it only when the sound after it is played.  If several
+    callbacks in a row take too long, there can be fewer or more statuses than
+    gaps.  Rarely, there is none for all of these gaps, or one without a gap.
+    If not the callback but the whole system was late, there can be more than
+    one for a gap, and rarely none.
 */
 typedef unsigned int RtAudioStreamStatus;
 static const RtAudioStreamStatus RTAUDIO_INPUT_OVERFLOW = 0x1;    // Input data was discarded because of an overflow condition at the driver.
@@ -690,10 +703,11 @@ class RTAUDIO_DLL_PUBLIC RtAudio
       faster, it is heard later until the buffer of RtAudio is full, and then
       some of it is left out: about 100 frames every 2 seconds with 1000 ppm.
       The next callback gets a status each time.
-    - WASAPI, from the code and not measured: if the input is slower, the
-      output runs empty at times and begins again.  If it is faster, some of
-      the input is lost when the buffer of RtAudio is full.  Not every gap
-      has a status.
+    - WASAPI: if the input is slower, the output runs empty at times and
+      begins again: 7 gaps of about 20 ms in 120 seconds with 1000 ppm, and 3
+      with 300 ppm.  If it is faster, it is heard later until all buffers are
+      full, and then some of it is lost: 8 times in 120 seconds with 1000 ppm.
+      The callback gets a status each time.
     - CoreAudio: each time that the clocks differ by one buffer, the callback
       gets a buffer of silence if the input is slower, or one buffer of the
       input is left out if it is faster.  With 1000 ppm that is every 5

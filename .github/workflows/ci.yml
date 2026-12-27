@@ -122,6 +122,15 @@ jobs:
     - name: Meson
       run: meson bld-meson --prefix=$PWD/bld-meson/inst && cd bld-meson && ninja -j1 -v install && find inst
 
+  Windows:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: CMake
+      run: cmake -B bld-cmake -DRTAUDIO_BUILD_TESTING=ON && cmake --build bld-cmake --config Release
+    - name: Tests without a device
+      run: cd bld-cmake && ctest -C Release --output-on-failure -R 'apinames|wasapiclock'
+
   MinGW:
     runs-on: ubuntu-latest
     strategy:

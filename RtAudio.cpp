@@ -6217,8 +6217,66 @@ static unsigned int wasapiReserve( unsigned int buffer, unsigned int period, uns
   return buffer - period + 2 * ( inputPeriod ? ( unsigned int ) ceil( inputPeriod * ratio ) : period );
 }
 
-// Says when an output plays its next frame. The clock of the output knows it as
-// long as its buffer never ran empty. When WASAPI had not enough frames, it has
+// Finds the places where WASAPI has lost input. As measured with Windows Server
+// 2025, one loss marks two packets: the rest of the input before it, which has
+// the right position, and then the first one after it. If the whole system was
+// late, each packet that has waited is marked, but not always the first one
+// after the loss. So marks that follow each other are one event, and only the
+// positions tell if input was lost in it, and how often. Without them, the mark
+// counts, once. The first packet after a start is always marked.
+class WasapiInputGaps
+{
+public:
+  // Call this for each packet that is taken. The place is the number of frames
+  // that were taken before it.
+  void packet( DWORD flags, UINT64 position, unsigned int frames, unsigned long long place, unsigned int period )
+  {
+    const bool marked = ( flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY ) != 0;
+    const bool known = !( flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR );
+    if ( marked && !marks_ ) {
+      marks_ = true;
+      told_ = first_;
+    }
+    if ( marks_ && ( known && known_ ? position > next_ : ( marked || !known ) && !told_ ) ) {
+      add( place );
+      told_ = true;
+    }
+    else if ( !marked && since_ >= period ) marks_ = false;
+    since_ = marked ? frames : since_ + frames;
+    first_ = false;
+    known_ = known;
+    next_ = position + frames;
+  }
+
+  // True once for each gap, if the frames before this place are used now.
+  bool before( unsigned long long place )
+  {
+    unsigned int n = 0;
+    while ( n < count_ && places_[n] < place ) n++;
+    for ( unsigned int i=n; i<count_; i++ ) places_[i-n] = places_[i];
+    count_ -= n;
+    return n > 0;
+  }
+
+private:
+  void add( unsigned long long place ) { if ( count_ < MOST ) places_[count_++] = place; }
+
+  enum { MOST = 8 };                // more than the buffers have room for
+  unsigned long long places_[MOST]; // gaps that the callback has not yet reached
+  unsigned int count_ = 0;
+  bool marks_ = false;              // there were packets with the mark, just before
+  bool told_ = false;               // and a gap was found there
+  unsigned int since_ = 0;          // frames since the start of the last one
+  bool first_ = true;
+  bool known_ = false;              // the last position
+  UINT64 next_ = 0;                 // position of the next packet
+};
+
+//-----------------------------------------------------------------------------
+
+// Says when an output plays its next frame, and if there was silence between
+// two of them. The clock of the output knows the time as long as its buffer
+// never ran empty. When WASAPI had not enough frames, it has
 // played silence, and nobody knows how much of that its clock counts. Then
 // there is no time until the client starts again.
 class WasapiOutputClock
@@ -6229,7 +6287,8 @@ public:
   {
     client_ = client;
     clock_.Reset();
-    // Without it, there are no time stamps.
+    // Without it, there are no time stamps, and silence of whole periods is
+    // only found if it is long, see reserve().
     client->GetService( __uuidof( IAudioClock ), ( void** ) &clock_ );
     if ( clock_ && ( clock_->GetFrequency( &frequency_ ) != S_OK || frequency_ == 0 ) ) clock_.Reset();
     LARGE_INTEGER counts;
@@ -6262,8 +6321,15 @@ public:
   void begin( HANDLE event, bool wait )
   {
     if ( wait ) WaitForSingleObject( event, 100 );
-    released_ = 0;
+    // To start again makes a gap, unless only silence was played.
+    for ( unsigned int i=0; i<places_; i++ )
+      if ( place_[i].least > 0 ) tell( place_[i] );
+    released_ = releasedBefore_ = taken_ = first_ = 0;
     padding_ = phase_ = 0;
+    places_ = 0;
+    hasOffset_ = filled_ = lateTold_ = false;
+    moved_ = 0;
+    late_ = lateTime_ = 0;
     zeros_ = 0;
     checkTime_ = now();
     emptyTime_ = silenceTime_ = 0;
@@ -6279,6 +6345,8 @@ public:
     HRESULT hr = client_->GetCurrentPadding( &padding );
     if ( FAILED( hr ) ) return hr;
     const double time = now();
+    const unsigned long long takenBefore = taken_;
+    taken_ = released_ - padding;
     checkTime_ = before;
     padding_ = padding;
     if ( padding > 0 ) silent_ = false;
@@ -6286,13 +6354,32 @@ public:
     // WASAPI takes whole periods. If it got less, it has filled the period with
     // silence, and we see it here also if the buffer is full again.
     const unsigned int phase = period_ ? ( unsigned int ) ( ( released_ - padding ) % period_ ) : 0;
-    const bool filled = clock_ && phase != phase_;
+    const unsigned int phaseBefore = phase_;
+    const bool filled = clock_ && phase != phaseBefore;
     phase_ = phase;
     // Without that, there can be silence since the one time, and there surely
-    // is since the other one.
+    // is some time after the other one.
+    const bool surely = padding == 0 && before > silenceTime_ + reserve();
     if ( filled || ( padding == 0 && time > emptyTime_ ) ) gap_ = true;
-    if ( padding == 0 && ( ( filled && !ranEmpty_ ) || before > silenceTime_ ) ) silent_ = true;
+    if ( padding == 0 && ( ( filled && !ranEmpty_ ) || surely ) ) silent_ = true;
+    if ( filled ) {
+      filled_ = true;
+      // Silence before the last frames that were released, or after them. It
+      // is after them if the frames before were whole periods. If both can be,
+      // the later one is sure.
+      const bool earlier = ranEmpty_ && releasedBefore_ % period_ != phaseBefore;
+      Place &found = place( padding == 0 && !( earlier && phase == releasedBefore_ % period_ ) ? released_ : ranEmpty_ ? releasedBefore_ : takenBefore );
+      if ( !found.filled ) found.most++; // the clock can show it as one more
+      found.filled = true;
+      tell( found );
+    }
     ranEmpty_ = false;
+    if ( padding == 0 && time > emptyTime_ ) {
+      Place &last = place( released_ );
+      if ( before > silenceTime_ ) last.least = 1;
+      if ( surely ) tell( last );
+    }
+    checkOffset();
     return hr;
   }
 
@@ -6305,7 +6392,17 @@ public:
     // The buffer may have run empty since check(). Then the next one sees a
     // silence that is over.
     ranEmpty_ = released_ > 0 && time > std::max( emptyTime_, checkTime_ + playTime( padding_ ) - margin() );
-    if ( ranEmpty_ ) gap_ = true;
+    if ( ranEmpty_ ) {
+      gap_ = true;
+      place( released_ );
+    }
+    if ( places_ > 0 && place_[places_ - 1].frame == released_ ) {
+      Place &last = place_[places_ - 1];
+      const double periods = rate_ / ( double ) period_;
+      if ( last.least > 0 ) last.least += ( int ) ( ( checkTime_ - silenceTime_ ) * periods );
+      last.most = 1 + ( int ) std::max( 0., ( time - emptyTime_ ) * periods ) + last.filled;
+    }
+    releasedBefore_ = released_;
     released_ += frames;
     emptyTime_ = checkTime_ + playTime( padding_ + frames ) - margin();
     silenceTime_ = time + playTime( padding_ + frames + period_ ) + margin();
@@ -6336,6 +6433,25 @@ public:
   // The frames that WASAPI takes at once.
   unsigned int period() const { return period_; }
 
+  // The stream starts. The client can still have frames from the time before.
+  void start()
+  {
+    underflows_ = 0;
+    first_ = released_;
+    hasOffset_ = false;
+    moved_ = 0;
+    late_ = lateTime_ = 0;
+    lateTold_ = false;
+  }
+
+  // True once for each time that there was silence after a frame of this start.
+  bool underflow()
+  {
+    if ( underflows_ == 0 ) return false;
+    underflows_--;
+    return true;
+  }
+
   // A time in nanoseconds, or zero, and the seconds from then until the next
   // frame that is released is played.
   unsigned long long time( double &seconds )
@@ -6357,6 +6473,123 @@ public:
   }
 
 private:
+  // A place where there is silence, or where there can be: after so many frames.
+  struct Place {
+    unsigned long long frame;
+    bool told;       // there is, and the callback gets a status
+    bool filled;     // it has filled a part of a period
+    int least, most; // periods that the clock stands still there, by the time
+  };
+
+  // There may be silence after this frame. If it fills a part of a period, the
+  // next check() sees it. If not, the clock tells it later, because it stands
+  // still in whole periods of silence. The time alone tells it much later, see
+  // reserve(). If several callbacks in a row are too slow, the places are so
+  // near to each other that the clock cannot always tell them apart.
+  Place &place( unsigned long long frame )
+  {
+    for ( unsigned int i=0; i<places_; i++ )
+      if ( place_[i].frame == frame ) return place_[i];
+    if ( places_ == MOST ) removePlaces( 1 );
+    const Place added = { frame, false, false, 0, 1 };
+    return place_[places_++] = added;
+  }
+
+  void removePlaces( unsigned int number )
+  {
+    places_ -= number;
+    for ( unsigned int i=0; i<places_; i++ ) place_[i] = place_[i + number];
+  }
+
+  void tell( Place &place )
+  {
+    if ( !place.told && place.frame > first_ ) underflows_++;
+    place.told = true;
+  }
+
+  // Compares the clock with the time.
+  void checkOffset()
+  {
+    UINT64 value = 0, counter = 0;
+    if ( !clock_ || clock_->GetPosition( &value, &counter ) != S_OK || value == 0 ) return;
+    const double position = ( double ) value / frequency_ * rate_;
+    if ( position >= released_ ) return;
+    const double offset = counter * 1e-7 * rate_ - position;
+    // After a period that silence has filled, the position is not exact: it can
+    // be wrong by nearly a period, in both directions.
+    const double error = filled_ ? period_ : 1;
+    unsigned int reached = 0, passed = 0, done = 0;
+    while ( reached < places_ && place_[reached].frame <= position + error ) reached++;
+    while ( passed < reached && place_[passed].frame + error < position ) passed++;
+
+    // The silence that is known explains a part of the shift. The rest belongs
+    // to the places where there was silence by the time, and what these cannot
+    // explain to the other ones, first to that with the longest time.
+    const double shift = hasOffset_ ? offset - offset_ : 0;
+    int periods = shift > 0 ? ( int ) ( shift / period_ + 0.25 ) : 0;
+    if ( reached > 0 ) {
+      offset_ += periods * ( double ) period_;
+      moved_ += periods;
+      int least = 0, most = 0;
+      for ( unsigned int i=0; i<reached; i++ ) {
+        if ( !place_[i].told ) continue;
+        least += place_[i].least;
+        most += place_[i].most;
+      }
+      for ( unsigned int i=0; i<reached && moved_ > least; i++ ) {
+        if ( place_[i].told || place_[i].least == 0 ) continue;
+        tell( place_[i] );
+        least += place_[i].least;
+        most += place_[i].most;
+      }
+      while ( moved_ > most ) {
+        Place *longest = NULL;
+        for ( unsigned int i=0; i<reached; i++ )
+          if ( !place_[i].told && ( !longest || place_[i].most > longest->most ) ) longest = &place_[i];
+        if ( !longest ) break;
+        tell( *longest );
+        most += longest->most;
+      }
+      // While the clock is at a later place, it is not known how much of the
+      // shift belongs to the last ones before it.
+      done = passed;
+      while ( passed < reached && done > 0 && !place_[done - 1].told ) done--;
+      for ( unsigned int i=0; i<done; i++ )
+        if ( place_[i].told ) moved_ -= std::min( moved_, place_[i].most );
+      removePlaces( done );
+    }
+    // If the whole system was late, there was silence while frames were in the
+    // buffer of WASAPI. Then only the clock shows it, at once or in steps.
+    else {
+      const double period = ( double ) period_ / rate_;
+      if ( std::fabs( shift ) > 0.25 * period_ && position > first_ ) {
+        late_ += shift;
+        stepTime_ = checkTime_;
+      }
+      else if ( checkTime_ > stepTime_ + 5 * period ) {
+        late_ = 0;
+        lateTold_ = false;
+      }
+      // After a period that silence has filled, one period is no sure sign,
+      // because the position can be wrong by that. And the first position after
+      // the system was late is often an old one, so look once more.
+      if ( late_ <= ( filled_ ? 1.5 : 0.5 ) * period_ ) lateTime_ = 0;
+      else if ( lateTime_ == 0 ) lateTime_ = checkTime_;
+      else if ( !lateTold_ && checkTime_ > lateTime_ + 0.25 * period ) {
+        if ( places_ > 0 ) tell( place_[0] );
+        else underflows_++;
+        lateTold_ = true;
+      }
+    }
+    if ( reached == done ) {
+      // The clocks differ a little, and the values are not exact.
+      const bool jump = !hasOffset_ || done > 0 || std::fabs( shift ) > 0.25 * period_;
+      offset_ = jump ? offset : offset_ + 0.25 * shift;
+      moved_ = 0;
+    }
+    hasOffset_ = true;
+  }
+
   double now() const
   {
     LARGE_INTEGER counter;
@@ -6370,6 +6603,16 @@ private:
   double playTime( unsigned int frames ) const
   {
     return period_ ? ( ( frames + period_ - 1 ) / period_ ) * ( double ) period_ / rate_ : 0;
+  }
+
+  // Some systems have one more period in reserve. With Windows Server 2025 and
+  // periods of 10 ms, they played on without a gap when the next frames came up
+  // to 18 ms after the last ones were taken. It is not known if this time is
+  // shorter with shorter periods.
+  double reserve() const
+  {
+    const double period = ( double ) period_ / rate_;
+    return std::max( period, 0.02 - period );
   }
 
   // For the error of its timer.
@@ -6386,11 +6629,26 @@ private:
   unsigned long long zeros_ = 0;    // the last frames that were released and are only silence
   double checkTime_ = 0;            // when these were read, in seconds
   double emptyTime_ = 0;            // the soonest time of a whole period of silence
-  double silenceTime_ = 0;          // the latest one
+  double silenceTime_ = 0;          // the latest one, without a reserve
   bool gap_ = false;                // there was silence after the first frame, or can have been
   bool silent_ = false;             // silence is surely being played
   bool ranEmpty_ = false;           // and maybe was before the last frames were released
   bool used_ = false;               // somebody has asked for the time
+  unsigned long long taken_ = 0;    // frames that WASAPI had taken at the last check
+  unsigned long long first_ = 0;    // frames released before the stream has started
+  unsigned long long releasedBefore_ = 0; // frames given before the last ones
+  unsigned int underflows_ = 0;     // so many callbacks must get a status
+  enum { MOST = 8 };                // more than the clock is behind
+  Place place_[MOST];               // that the clock has not yet passed
+  unsigned int places_ = 0;
+  bool filled_ = false;             // silence has filled a period since the client started
+  bool hasOffset_ = false;
+  double offset_ = 0;               // frames that the clock is behind the time
+  int moved_ = 0;                   // periods more, at the places that it has reached
+  double late_ = 0;                 // frames more, without a place, in the last steps
+  double stepTime_ = 0;             // when the last step was seen
+  double lateTime_ = 0;             // when they were first enough for a gap, or 0
+  bool lateTold_ = false;           // the callback gets a status for these steps
 };
 
 //-----------------------------------------------------------------------------
@@ -7337,6 +7595,7 @@ void RtApiWasapi::wasapiThread()
   unsigned long long renderEnd = 0;      // renderPushed after the last buffer of the callback
   unsigned int capturedFrames = 0;       // frames of the next buffer of the callback so far
   unsigned long long capturePushed = 0;  // frames of WASAPI given to captureBuffer
+  WasapiInputGaps inputGaps;
   unsigned long long callbackFrames = 0; // frames that the callback has given or got
   WasapiHandle* handle = ( WasapiHandle* ) stream_.apiHandle;
 
@@ -7691,8 +7950,8 @@ void RtApiWasapi::wasapiThread()
     goto Exit;
   }
 
-  // What a duplex stream has recorded before is too late already.
-  while ( captureAudioClient && renderAudioClient ) {
+  // What the client has recorded before, while the stream was stopped, is too late already.
+  while ( captureAudioClient ) {
     hr = captureClient->GetBuffer( &streamBuffer, &bufferFrameCount, &captureFlags, NULL, NULL );
     if ( SUCCEEDED( hr ) ) hr = captureClient->ReleaseBuffer( bufferFrameCount );
     if ( FAILED( hr ) ) {
@@ -7701,7 +7960,7 @@ void RtApiWasapi::wasapiThread()
     }
     if ( bufferFrameCount == 0 ) break;
   }
-  captureFlags = 0;
+  handle->outputClock.start();
 
   stream_.latency[OUTPUT] = stream_.latency[INPUT] = 0; // until the output begins
 
@@ -7783,6 +8042,10 @@ void RtApiWasapi::wasapiThread()
 
         const unsigned long long callbackBegin = steadyNanoseconds();
 
+        RtAudioStreamStatus status = 0;
+        if ( captureAudioClient && inputGaps.before( capturePushed - captureBuffer.level() / stream_.nDeviceChannels[INPUT] ) ) status |= RTAUDIO_INPUT_OVERFLOW;
+        if ( renderAudioClient && handle->outputClock.underflow() ) status |= RTAUDIO_OUTPUT_UNDERFLOW;
+
         // Execute user callback method
         {
           CallbackScope scope( *guard_ );
@@ -7791,7 +8054,7 @@ void RtApiWasapi::wasapiThread()
                                      stream_.userBuffer[INPUT],
                                      stream_.bufferSize,
                                      getStreamTime(),
-                                     captureFlags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY ? RTAUDIO_INPUT_OVERFLOW : 0,
+                                     status,
                                      stream_.callbackInfo.userData );
         }
 
@@ -8086,10 +8349,10 @@ void RtApiWasapi::wasapiThread()
       }
 
       // Get capture buffer from stream
-      UINT64 captureTime = 0;
+      UINT64 captureTime = 0, capturePosition = 0;
       hr = captureClient->GetBuffer( &streamBuffer,
                                      &bufferFrameCount,
-                                     &captureFlags, NULL, &captureTime );
+                                     &captureFlags, &capturePosition, &captureTime );
       if ( FAILED( hr ) ) {
         errorText = "RtApiWasapi::wasapiThread: Unable to retrieve capture buffer.";
         goto Exit;
@@ -8105,6 +8368,7 @@ void RtApiWasapi::wasapiThread()
             handle->beforeGap = handle->anchor;
             handle->gap = ( double ) capturePushed;
           }
+          inputGaps.packet( captureFlags, capturePosition, bufferFrameCount, capturePushed, inputPeriod );
           handle->anchor.frame = ( double ) capturePushed;
           handle->anchor.time = captureFlags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR ? 0 : captureTime * 100;
           capturePushed += bufferFrameCount;
