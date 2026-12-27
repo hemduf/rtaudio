@@ -40,6 +40,7 @@ struct Program {
 static std::vector<Program> programs;
 static int opened = 0, closed = 0, late = 0; // late: calls with a client that is closed
 static bool isOpen = false;
+static int errorFunctions = 0; // how often the one of the process was set
 
 static void use( void ) { if ( !isOpen ) late++; }
 
@@ -59,6 +60,8 @@ int jack_client_close( jack_client_t * )
   isOpen = false;
   return 0;
 }
+
+void jack_set_error_function( void ( * )( const char * ) ) { errorFunctions++; }
 
 jack_nframes_t jack_get_sample_rate( jack_client_t * ) { use(); return 48000; }
 
@@ -125,6 +128,23 @@ int main( void )
     }
     CHECK( errors == 0 );
     CHECK( warnings == ( place < 3 ? 2 : 0 ) );
+  }
+
+  // The function for the errors belongs to the whole process.
+  errorFunctions = 0;
+  {
+    RtAudio audio( RtAudio::UNIX_JACK, onError );
+#if defined(__RTAUDIO_DEBUG__) // the messages are wanted
+    CHECK( errorFunctions == 0 );
+    errorFunctions = 1;
+#else
+    CHECK( errorFunctions == 1 );
+#endif
+  }
+  {
+    RtAudio audio( RtAudio::UNIX_JACK, onError, RTAUDIO_NO_GLOBAL_CHANGES );
+    CHECK( audio.getDeviceIds().size() == 3 );
+    CHECK( errorFunctions == 1 );
   }
   std::cout << ( failures ? "jackdevices: FAILED" : "jackdevices: passed" ) << std::endl;
   return failures ? 1 : 0;

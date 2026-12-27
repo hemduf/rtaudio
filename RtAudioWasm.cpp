@@ -106,7 +106,7 @@ RtAudio::Api RtAudio::getCompiledApiByDisplayName( const std::string &name )
   return RtAudio::UNSPECIFIED;
 }
 
-void RtAudio::openRtApi( RtAudio::Api api, const RtAudioErrorCallback &errorCallback )
+void RtAudio::openRtApi( RtAudio::Api api, const RtAudioErrorCallback &errorCallback, RtAudioInstanceFlags /*flags*/ )
 {
   rtapi_.reset();
   if ( api == RtAudio::WEB_AUDIO ) rtapi_ = createRtApiWebAudio();
@@ -117,11 +117,16 @@ void RtAudio::openRtApi( RtAudio::Api api, const RtAudioErrorCallback &errorCall
 }
 
 RtAudio::RtAudio( RtAudio::Api api, RtAudioErrorCallback &&errorCallback )
+  : RtAudio( api, std::move( errorCallback ), 0 )
+{
+}
+
+RtAudio::RtAudio( RtAudio::Api api, RtAudioErrorCallback &&errorCallback, RtAudioInstanceFlags flags )
 {
   std::string errorMessage;
 
   if ( api != UNSPECIFIED ) {
-    openRtApi( api, errorCallback );
+    openRtApi( api, errorCallback, flags );
     if ( rtapi_ ) return;
 
     errorMessage = "RtAudio: no compiled support for specified API argument!";
@@ -132,7 +137,7 @@ RtAudio::RtAudio( RtAudio::Api api, RtAudioErrorCallback &&errorCallback )
   std::vector<RtAudio::Api> apis;
   getCompiledApi( apis );
   for ( unsigned int i = 0; i < apis.size(); ++i ) {
-    openRtApi( apis[i], errorCallback );
+    openRtApi( apis[i], errorCallback, flags );
     if ( rtapi_ && !rtapi_->getDeviceNames().empty() ) break;
   }
 

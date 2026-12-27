@@ -58,6 +58,8 @@ static pa_server_info_cb_t serverCallback;
 static void *listData;
 static int result, contexts = 0, loops = 0;
 static bool quit;
+static pa_context_flags_t connectFlags;
+static bool refuses = false; // each connection
 
 static void quitLoop( pa_mainloop_api *, int value ) { quit = true; result = value; }
 static pa_mainloop_api api;
@@ -94,9 +96,12 @@ pa_mainloop *pa_mainloop_new( void ) { loops++; quit = false; return reinterpret
 void pa_mainloop_free( pa_mainloop * ) { loops--; }
 pa_mainloop_api *pa_mainloop_get_api( pa_mainloop * ) { api.quit = quitLoop; return &api; }
 pa_context *pa_context_new_with_proplist( pa_mainloop_api *, const char *, const pa_proplist * ) { contexts++; return reinterpret_cast<pa_context *>( &something ); }
+// This is the one of a stream.
+pa_context *pa_context_new( pa_mainloop_api *, const char * ) { contexts++; return reinterpret_cast<pa_context *>( &something ); }
+void pa_context_disconnect( pa_context * ) {}
 void pa_context_unref( pa_context * ) { contexts--; }
 void pa_context_set_state_callback( pa_context *, pa_context_notify_cb_t callback, void *data ) { stateCallback = callback; stateData = data; }
-int pa_context_connect( pa_context *, const char *, pa_context_flags_t, const pa_spawn_api * ) { return 0; }
+int pa_context_connect( pa_context *, const char *, pa_context_flags_t flags, const pa_spawn_api * ) { connectFlags = flags; return refuses ? -1 : 0; }
 pa_context_state_t pa_context_get_state( const pa_context * ) { return state; }
 int pa_context_errno( const pa_context * ) { return PA_ERR_CONNECTIONTERMINATED; }
 void pa_operation_unref( pa_operation * ) {}
@@ -185,6 +190,8 @@ static std::vector<unsigned int> checkList( RtAudio &audio, const std::vector<Ex
   return result;
 }
 #define LIST( audio, ... ) checkList( audio, std::vector<Expected> __VA_ARGS__, __LINE__ )
+
+static int noCallback( void *, void *, unsigned int, double, RtAudioStreamStatus, void * ) { return 0; }
 
 int main( void )
 {
@@ -312,6 +319,31 @@ int main( void )
       for ( unsigned int id : before ) CHECK( id != now[0] && id != now[1] );
       before = now;
     }
+  }
+
+  // A plug-in must not start a server.
+  {
+    RtAudio audio( RtAudio::LINUX_PULSE, onError ), quiet( RtAudio::LINUX_PULSE, onError, RTAUDIO_NO_GLOBAL_CHANGES );
+    CHECK( audio.getDeviceIds().size() == 2 && connectFlags == PA_CONTEXT_NOFLAGS );
+    CHECK( quiet.getDeviceIds().size() == 2 && connectFlags == PA_CONTEXT_NOAUTOSPAWN );
+    // Neither must a stream. The connections end there.
+    const int before = errors;
+    for ( RtAudio *one : { &audio, &quiet } ) {
+      const unsigned int device = one->getDeviceIds().at( 0 );
+      refuses = true;
+      for ( int input=0; input<2; input++ ) {
+        RtAudio::StreamParameters parameters;
+        parameters.deviceId = device;
+        parameters.nChannels = 1;
+        unsigned int frames = 256;
+        connectFlags = PA_CONTEXT_NOFAIL;
+        CHECK( one->openStream( input ? NULL : &parameters, input ? &parameters : NULL, RTAUDIO_FLOAT32, 48000, &frames, noCallback ) != RTAUDIO_NO_ERROR );
+        CHECK( connectFlags == ( one == &quiet ? PA_CONTEXT_NOAUTOSPAWN : PA_CONTEXT_NOFLAGS ) );
+      }
+      refuses = false;
+    }
+    CHECK( errors == before + 4 );
+    errors = before;
   }
 
   CHECK( errors == 0 );

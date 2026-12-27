@@ -111,7 +111,9 @@ static rtaudio_error_t end_call(rtaudio_t audio, RtAudioErrorType result) {
   return audio->callerr;
 }
 
-rtaudio_t rtaudio_create(rtaudio_api_t api) {
+rtaudio_t rtaudio_create(rtaudio_api_t api) { return rtaudio_create_with_flags(api, 0); }
+
+rtaudio_t rtaudio_create_with_flags(rtaudio_api_t api, rtaudio_instance_flags_t flags) {
   rtaudio_t audio = new struct rtaudio();
   begin_call(audio);
   audio->audio = new RtAudio((RtAudio::Api)api,
@@ -126,7 +128,7 @@ rtaudio_t rtaudio_create(rtaudio_api_t api) {
       }
       // The last step: it may destroy the object for a lost device.
       if (errcb) errcb((rtaudio_error_t)type, errorText.c_str());
-    });
+    }, flags);
   return audio;
 }
 

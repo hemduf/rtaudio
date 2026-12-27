@@ -5,13 +5,15 @@
   Tests that RtAudio leaves the CoreAudio settings
   of the process and of the devices as they were:
   a device that a stream had for itself is given
-  back. No device is used: the functions below take
+  back, and with RTAUDIO_NO_GLOBAL_CHANGES the run
+  loop of the system stays the same. No device is used: the functions below take
   the place of those of the system, so the source of
   the library is included here.
 */
 /******************************************/
 
 #include "../RtAudio.cpp"
+#include "../rtaudio_c.cpp"
 #include <iostream>
 
 static int failures = 0;
@@ -39,6 +41,10 @@ static const pid_t OTHER = 1; // another process
 static Device devices[2];
 static UInt32 fails = 0;      // the property that cannot be read
 static bool procFails = false;
+static int runLoops = 0;      // how often the run loop was set
+static Float64 rate = 48000;
+static bool rateIsLate = false; // it changes only when the run loop of the main thread runs
+static int otherEvents = 0;     // that the run loop has handled
 
 static void reset()
 {
@@ -100,9 +106,10 @@ OSStatus AudioObjectGetPropertyData( AudioObjectID id, const AudioObjectProperty
   }
   case kAudioDevicePropertyStreams: *number = 1000; return noErr;
   case kAudioDevicePropertyAvailableNominalSampleRates:
-    ( (AudioValueRange *) data )->mMinimum = ( (AudioValueRange *) data )->mMaximum = 48000;
+    ( (AudioValueRange *) data )->mMinimum = 44100;
+    ( (AudioValueRange *) data )->mMaximum = 48000;
     return noErr;
-  case kAudioDevicePropertyNominalSampleRate: *(Float64 *) data = 48000; return noErr;
+  case kAudioDevicePropertyNominalSampleRate: *(Float64 *) data = rate; return noErr;
   case kAudioDevicePropertyBufferFrameSizeRange:
     ( (AudioValueRange *) data )->mMinimum = 15;
     ( (AudioValueRange *) data )->mMaximum = 4096;
@@ -113,7 +120,7 @@ OSStatus AudioObjectGetPropertyData( AudioObjectID id, const AudioObjectProperty
   case kAudioStreamPropertyPhysicalFormat: {
     AudioStreamBasicDescription *format = (AudioStreamBasicDescription *) data;
     memset( format, 0, sizeof( *format ) );
-    format->mSampleRate = 48000;
+    format->mSampleRate = rate;
     format->mFormatID = kAudioFormatLinearPCM;
     format->mBitsPerChannel = 32;
     return noErr;
@@ -122,8 +129,24 @@ OSStatus AudioObjectGetPropertyData( AudioObjectID id, const AudioObjectProperty
   return kAudioHardwareUnknownPropertyError;
 }
 
-OSStatus AudioObjectSetPropertyData( AudioObjectID id, const AudioObjectPropertyAddress *property, UInt32, const void *, UInt32, const void * )
+OSStatus AudioObjectSetPropertyData( AudioObjectID id, const AudioObjectPropertyAddress *property, UInt32, const void *, UInt32, const void *data )
 {
+  if ( property->mSelector == kAudioDevicePropertyNominalSampleRate ) {
+    const Float64 wanted = *(const Float64 *) data;
+    if ( rateIsLate ) {
+      const CFStringRef modes[] = { CFSTR( kAudioHardwareRunLoopMode ), kCFRunLoopDefaultMode };
+      for ( int i=0; i<2; i++ ) {
+        CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler( NULL, 0, 0, 0, 0, ^( CFRunLoopTimerRef ) {
+          if ( i == 0 ) rate = wanted;
+          else otherEvents++;
+        } );
+        CFRunLoopAddTimer( CFRunLoopGetMain(), timer, modes[i] );
+        CFRelease( timer );
+      }
+    }
+    else rate = wanted;
+  }
+  if ( property->mSelector == kAudioHardwarePropertyRunLoop ) runLoops++;
   if ( property->mSelector != kAudioDevicePropertyHogMode ) return noErr;
   Device *device = find( id );
   if ( !device ) return kAudioHardwareBadObjectError;
@@ -279,9 +302,52 @@ static void testExclusive()
   CHECK( free( 0 ) );
 }
 
+static void testRunLoop()
+{
+  reset();
+  runLoops = 0;
+  {
+    RtAudio audio( RtAudio::MACOSX_CORE, onError );
+    CHECK( runLoops == 1 );
+    rtaudio_t handle = rtaudio_create( RTAUDIO_API_MACOSX_CORE );
+    CHECK( runLoops == 2 );
+    rtaudio_destroy( handle );
+  }
+  runLoops = 0;
+  for ( RtAudio::Api api : { RtAudio::MACOSX_CORE, RtAudio::UNSPECIFIED } ) {
+    RtAudio audio( api, onError, RTAUDIO_NO_GLOBAL_CHANGES );
+    CHECK( audio.getCurrentApi() == RtAudio::MACOSX_CORE );
+    CHECK( open( audio, 0, 1, 0 ) && audio.startStream() == RTAUDIO_NO_ERROR );
+    audio.closeStream();
+  }
+  rtaudio_t handle = rtaudio_create_with_flags( RTAUDIO_API_MACOSX_CORE, RTAUDIO_FLAGS_NO_GLOBAL_CHANGES );
+  CHECK( rtaudio_device_count( handle ) == 2 );
+  rtaudio_destroy( handle );
+  CHECK( runLoops == 0 );
+
+  // The system tells the new rate on the main thread, which opens the stream.
+  // Other events of the program must not run there.
+  rateIsLate = true;
+  {
+    RtAudio audio( RtAudio::MACOSX_CORE, onError, RTAUDIO_NO_GLOBAL_CHANGES );
+    const std::vector<unsigned int> ids = audio.getDeviceIds();
+    CHECK( ids.size() == 2 );
+    RtAudio::StreamParameters parameters;
+    if ( ids.size() == 2 ) parameters.deviceId = ids[0];
+    parameters.nChannels = 2;
+    unsigned int frames = 256;
+    CHECK( audio.openStream( &parameters, NULL, RTAUDIO_FLOAT32, 44100, &frames, callback ) == RTAUDIO_NO_ERROR );
+    CHECK( rate == 44100 );
+  }
+  CHECK( otherEvents == 0 );
+  rateIsLate = false;
+  rate = 48000;
+}
+
 int main( void )
 {
   testExclusive();
+  testRunLoop();
   std::cout << ( failures ? "coreprocess: FAILED" : "coreprocess: passed" ) << std::endl;
   return failures ? 1 : 0;
 }
