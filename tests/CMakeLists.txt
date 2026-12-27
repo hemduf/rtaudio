@@ -136,11 +136,19 @@ if (RTAUDIO_API_ALSA)
 endif()
 
 if (RTAUDIO_API_WASAPI)
-    # Has the source of the library in it, for a class that is not in the interface.
+    # These have the source of the library in them, to reach what is inside of it.
     add_executable(wasapiclock wasapiclock.cpp)
     target_compile_definitions(wasapiclock PRIVATE __WINDOWS_WASAPI__)
     target_link_libraries(wasapiclock ${LINKLIBS})
     add_test(NAME wasapiclock COMMAND wasapiclock)
+    add_executable(wasapidevices wasapidevices.cpp)
+    target_compile_definitions(wasapidevices PRIVATE __WINDOWS_WASAPI__)
+    target_link_libraries(wasapidevices ${LINKLIBS})
+    add_test(NAME wasapidevices COMMAND wasapidevices)
+    add_executable(wasapinamespace wasapinamespace.cpp)
+    target_compile_definitions(wasapinamespace PRIVATE __WINDOWS_WASAPI__)
+    target_link_libraries(wasapinamespace ${LINKLIBS})
+    add_test(NAME wasapinamespace COMMAND wasapinamespace)
 endif()
 
 if (RTAUDIO_API_CORE)

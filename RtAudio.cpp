@@ -414,10 +414,13 @@ public:
 #endif
 
 #if defined(__WINDOWS_WASAPI__)
+// The headers of WASAPI must define their identifiers, also this first one.
+#ifndef INITGUID
+  #define INITGUID
+#endif
+#include <mmdeviceapi.h>
 #include <wrl/client.h>
 using Microsoft::WRL::ComPtr;
-
-struct IMMDeviceEnumerator;
 
 class RtApiWasapi : public RtApi
 {
@@ -5738,10 +5741,6 @@ static const char* getAsioErrorString( ASIOError result )
 // - Provides flexible stream configuration to an otherwise strict and inflexible WASAPI interface
 // - Includes automatic internal conversion of sample rate and buffer size between hardware and the user
 
-#ifndef INITGUID
-  #define INITGUID
-#endif
-
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfplay.h>
@@ -6741,6 +6740,9 @@ RtApiWasapi::~RtApiWasapi()
     MUTEX_LOCK( &stream_.mutex );
   }
 
+  // No object of COM may be left when COM ends.
+  deviceEnumerator_.Reset();
+
   // If this object previously called CoInitialize()
   if ( coInitialized_ )
     CoUninitialize();
@@ -6879,6 +6881,7 @@ void RtApiWasapi::probeDevices( void )
   bool isCaptureDevice = false;
   std::vector< std::pair< std::string, bool> > ids;
   LPWSTR deviceId = NULL;
+  bool failed = true; // until the list is complete
 
   if ( !deviceEnumerator_ ) return;
   errorText_.clear();
@@ -7011,13 +7014,19 @@ void RtApiWasapi::probeDevices( void )
       deviceList_[m].isDefaultInput = false;
   }
 
+  // The system has devices, but not one of them has answered.
+  failed = deviceList_.empty();
+  if ( failed ) errorText_ = "RtApiWasapi::probeDevices: No device could be probed.";
+
  Exit:
   // Release all references
 
   CoTaskMemFree( defaultCaptureId );
   CoTaskMemFree( defaultRenderId );
 
-  if ( !errorText_.empty() ) {
+  // A device that left while the list was made gave a warning, and is not in
+  // the list.  The others are.
+  if ( failed ) {
     deviceList_.clear();
     deviceIds_.clear();
     error( RTAUDIO_DRIVER_ERROR );
@@ -7030,6 +7039,7 @@ void RtApiWasapi::probeDevices( void )
 bool RtApiWasapi::probeDeviceInfo( RtAudio::DeviceInfo &info, LPWSTR deviceId, bool isCaptureDevice )
 {
   PROPVARIANT deviceNameProp;
+  PropVariantInit( &deviceNameProp ); // it is cleared below, also after an error
   ComPtr<IMMDevice> devicePtr = NULL;
   ComPtr<IAudioClient> audioClient = NULL;
   ComPtr<IPropertyStore> devicePropStore = NULL;
@@ -7038,7 +7048,6 @@ bool RtApiWasapi::probeDeviceInfo( RtAudio::DeviceInfo &info, LPWSTR deviceId, b
   WAVEFORMATEX* closestMatchFormat = NULL;
 
   errorText_.clear();
-  RtAudioErrorType errorType = RTAUDIO_DRIVER_ERROR;
 
   // Get the device pointer from the device Id
   HRESULT hr = deviceEnumerator_->GetDevice( deviceId, &devicePtr );
@@ -7053,8 +7062,6 @@ bool RtApiWasapi::probeDeviceInfo( RtAudio::DeviceInfo &info, LPWSTR deviceId, b
     errorText_ = "RtApiWasapi::probeDeviceInfo: Unable to open device property store.";
     goto Exit;
   }
-
-  PropVariantInit( &deviceNameProp );
 
   hr = devicePropStore->GetValue( PKEY_Device_FriendlyName, &deviceNameProp );
   if ( FAILED( hr ) || deviceNameProp.pwszVal == nullptr ) {
@@ -7138,7 +7145,7 @@ bool RtApiWasapi::probeDeviceInfo( RtAudio::DeviceInfo &info, LPWSTR deviceId, b
   CoTaskMemFree( closestMatchFormat );
 
   if ( !errorText_.empty() ) {
-    error( errorType );
+    error( RTAUDIO_WARNING );
     return false;
   }
   return true;
