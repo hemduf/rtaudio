@@ -1,0 +1,22 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy: { fail-fast: false, matrix: { include: [ {v: new, k: plain}, {v: new, k: asan}, {v: new, k: tsan}, {v: old, k: plain}, {v: limit, k: plain}, {v: lock, k: plain} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update -q >/dev/null; sudo apt-get install -yq g++ libpulse-dev pulseaudio pulseaudio-utils >/dev/null 2>&1; echo installed $?
+    - run: |
+        set +e; V=${{matrix.v}}; K=${{matrix.k}}
+        [ $V = old ] && cp base/RtAudio.cpp base/RtAudio.h .
+        [ $V = limit ] && sed -i 's/    if ( good \&\& !expired_ ) return true;/    if ( good ) return true;/' RtAudio.cpp
+        [ $V = lock ] && sed -i 's/if ( inAudioCallback ) locked_ = guard_->mutex.try_lock();/if ( guard_->inCallback() ) locked_ = guard_->mutex.try_lock();/' RtAudio.cpp
+        git diff --stat
+        S=; [ $K = tsan ] && S="-fsanitize=thread"; [ $K = asan ] && S="-fsanitize=address,undefined"
+        sudo sysctl -w vm.mmap_rnd_bits=28 >/dev/null
+        for t in devicelost streamstops pulsestall; do g++ -std=c++11 -g -O1 -Wall -Wextra $S -D__LINUX_PULSE__ -I. RtAudio.cpp tests/$t.cpp -o $t -lpulse -lpthread 2>&1 | grep -E "warning: |error: " | sed "s/^/$t /" & done; wait
+        # the cases of a lost device need no second run with a change that breaks the stops
+        [ $V = new ] || sed -i 's/^for mode in running stopped; do/for mode in; do/' tests/pulselost.sh
+        printf "race:libpulsecommon\nrace:libpulse.so\n" > supp; export TSAN_OPTIONS="suppressions=$PWD/supp"; time timeout 400 bash tests/pulselost.sh $PWD/devicelost $PWD/streamstops $PWD/pulsestall > out 2>&1; echo "exit $?"; grep -c "WARNING: Thread" out; cut -c1-220 out | tail -250; exit 0
