@@ -11488,6 +11488,7 @@ public:
   int write( const void *data, size_t bytes, int *error )
   {
     Lock lock( loop_ );
+    drained_ = false;
     const char *from = (const char *) data;
     while ( bytes > 0 ) {
       size_t space = 0;
@@ -11526,9 +11527,32 @@ public:
     return 0;
   }
 
-  int drain( int *error ) { return finish( pa_stream_drain, error ); }
+  // True once after each gap: some input was lost, or the output came too late.
+  bool gap( void )
+  {
+    Lock lock( loop_ );
+    const bool result = gap_;
+    gap_ = false;
+    return result;
+  }
+
+  int drain( int *error )
+  {
+    {
+      Lock lock( loop_ );
+      drained_ = true;
+      begun_ = false;
+      const pa_timing_info *info = pa_stream_get_timing_info( stream_ );
+      if ( info && !info->write_index_corrupt ) end_ = info->write_index;
+    }
+    return finish( pa_stream_drain, error );
+  }
   int flush( int *error )
   {
+    {
+      Lock lock( loop_ );
+      flushed_ = true;
+    }
     const int result = finish( pa_stream_flush, error );
     // The server says for a moment that the stream goes on. But it waits
     // until its buffer is filled again, if it does not get that in time.
@@ -11586,7 +11610,7 @@ private:
 
   explicit PulseStream( const pa_sample_spec &spec )
     : loop_( NULL ), context_( NULL ), stream_( NULL ), spec_( spec ), direction_( PA_STREAM_NODIRECTION ),
-      informed_( false ), flushed_( false ), filled_( 0 ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
+      informed_( false ), flushed_( false ), drained_( false ), begun_( true ), end_( 0 ), gap_( false ), filled_( 0 ), done_( 0 ), kept_( 0 ), received_( 0 ), firstByte_( 0 ) {}
   PulseStream( const PulseStream & );
   PulseStream &operator=( const PulseStream & );
 
@@ -11610,6 +11634,7 @@ private:
     pa_stream_set_state_callback( stream_, streamChanged, this );
     pa_stream_set_write_callback( stream_, ready, this );
     pa_stream_set_underflow_callback( stream_, stopped, this );
+    pa_stream_set_started_callback( stream_, started, this );
     pa_stream_set_latency_update_callback( stream_, informed, this );
     const pa_stream_flags_t flags = (pa_stream_flags_t) ( PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE );
     if ( ( direction == PA_STREAM_PLAYBACK ? pa_stream_connect_playback( stream_, device, attributes, flags, NULL, NULL )
@@ -11660,6 +11685,7 @@ private:
         else memset( &ring_[place], 0, count );
         done += count;
         received_ += (long long) count;
+        if ( kept_ + count > ring_.size() ) gap_ = true;
         kept_ = std::min( kept_ + count, ring_.size() );
       }
       pa_stream_drop( stream_ );
@@ -11683,7 +11709,19 @@ private:
   static void streamChanged( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->signal(); }
   static void ready( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->signal(); }
   static void arrived( pa_stream *, size_t, void *self ) { static_cast<PulseStream *>( self )->take(); }
-  static void stopped( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = false; }
+  static void stopped( pa_stream *, void *self )
+  {
+    PulseStream *stream = static_cast<PulseStream *>( self );
+    stream->informed_ = false;
+    // The end of the sound before the last stop is not a gap. PipeWire tells it
+    // a little after that, perhaps when the next sound is written already, and
+    // counts up to one of its blocks more than there was. It says when the next
+    // sound begins, but only if it was empty before.
+    if ( stream->flushed_ || stream->drained_ ) return;
+    const pa_buffer_attr *attributes = pa_stream_get_buffer_attr( stream->stream_ );
+    if ( stream->begun_ || !attributes || pa_stream_get_underflow_index( stream->stream_ ) > stream->end_ + (int64_t) attributes->tlength ) stream->gap_ = true;
+  }
+  static void started( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->begun_ = true; }
   static void informed( pa_stream *, void *self ) { static_cast<PulseStream *>( self )->informed_ = true; }
   static void restarted( pa_stream *, int success, void *self )
   {
@@ -11703,6 +11741,10 @@ private:
   pa_stream_direction_t direction_;
   bool informed_;          // the timing info is newer than the last stop
   bool flushed_;           // it may be from before the start that follows a flush
+  bool drained_;           // nothing was written since then
+  bool begun_;             // the server has said that it plays, since then
+  int64_t end_;            // place of the last byte before that, as the server counts
+  bool gap_;               // since the last call of gap()
   size_t filled_;          // bytes written since the flush
   int done_;
   std::vector<char> ring_; // the input that read() has not given yet
@@ -12471,6 +12513,8 @@ void RtApiPulse::callbackEvent( void )
   RtAudioCallback callback = stream_.callbackInfo.callback;
   double streamTime = getStreamTime();
   RtAudioStreamStatus status = 0;
+  if ( pah->s_play && pah->s_play->gap() ) status |= RTAUDIO_OUTPUT_UNDERFLOW;
+  if ( pah->s_rec && pah->s_rec->gap() && pah->inputRead ) status |= RTAUDIO_INPUT_OVERFLOW;
   int doStopStream;
   {
     TimesScope times( *guard_ );
@@ -12521,6 +12565,7 @@ void RtApiPulse::callbackEvent( void )
       bytes = stream_.nUserChannels[INPUT] * stream_.bufferSize *
         formatBytes( stream_.userFormat );
             
+    const bool first = !pah->inputRead;
     pah->inputRead = true;
     if ( pah->s_rec->read( pulse_in, bytes, &pa_error ) < 0 ) {
       pah->inputRead = false;
@@ -12535,6 +12580,7 @@ void RtApiPulse::callbackEvent( void )
                      stream_.deviceBuffer,
                      stream_.convertInfo[INPUT] );
     }
+    if ( first ) pah->s_rec->gap(); // what was lost before the start is no gap
   }
 
  unlock:

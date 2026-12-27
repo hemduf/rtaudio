@@ -686,7 +686,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
       had one gap of 105 ms in 40 seconds with 1000 ppm.  If the input is
       faster, it is heard later until the buffer of RtAudio is full, and then
       some of it is left out: about 100 frames every 2 seconds with 1000 ppm.
-      No status reports it.
+      The next callback gets a status each time.
     - WASAPI, from the code and not measured: if the input is slower, the
       output runs empty at times and begins again.  If it is faster, some of
       the input is lost when the buffer of RtAudio is full.  Not every gap

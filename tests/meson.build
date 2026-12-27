@@ -16,7 +16,7 @@ streamchain = executable('streamchain', 'streamchain.cpp', dependencies: rtaudio
 if pipe_dep.found()
 	pipecycles = executable('pipecycles', 'pipecycles.cpp', dependencies: rtaudio_dep)
 endif
-if alsa_dep.found()
+if alsa_dep.found() or pulse_dep.found()
 	duplexclocks = executable('duplexclocks', 'duplexclocks.cpp', dependencies: rtaudio_dep)
 endif
 formats = executable('formats', 'formats.cpp', dependencies: rtaudio_dep)
