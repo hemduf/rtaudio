@@ -1,0 +1,22 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 34
+    strategy: { fail-fast: false, matrix: { api: [pipe, jack], os: [ubuntu-latest, ubuntu-24.04], v: [new, master], load: [0, 2], exclude: [ {api: jack, os: ubuntu-24.04} ] } }
+    steps:
+    - uses: actions/checkout@v4
+      with: { fetch-depth: 0 }
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber libjack-jackd2-dev jackd2 >/dev/null
+        set +e; mkdir -p b
+        if [ ${{matrix.api}} = pipe ]; then D="-D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3)"; else D=-D__UNIX_JACK__; L=-ljack; fi
+        T="streamtimes streamchain formats"; [ ${{matrix.api}} = pipe ] && T="$T pipecycles"
+        for t in $T; do g++ -std=c++11 -O2 -I. $D tests/$t.cpp RtAudio.cpp -o b/$t $L -lpthread -ldl || exit 1; done
+        [ ${{matrix.v}} = master ] && cp base/streamtimes.master.sh tests/streamtimes.sh
+        for i in $(seq ${{matrix.load}}); do (while :; do :; done) & done
+        [ ${{matrix.v}} = master ] || sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40
+        P=; [ ${{matrix.api}} = pipe ] && P="dbus-run-session --"
+        E=$((SECONDS+1500)); i=0
+        while [ $SECONDS -lt $E ]; do i=$((i+1)); timeout 400 $P tests/streamtimes.sh ${{matrix.api}} b/streamtimes b/streamchain b/formats b/pipecycles > o.txt 2>&1; echo "RESULT run $i exit $?"; grep 'FAILED' o.txt | cut -c1-120 | sort | uniq -c | sed 's/^/WHAT/'; done; exit 0
