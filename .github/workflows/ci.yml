@@ -76,6 +76,9 @@ jobs:
       run:
         mkdir bld-cmake && cd bld-cmake
         && cmake .. -DCMAKE_INSTALL_PREFIX=$PWD/inst -DRTAUDIO_API_OSS=OFF -DRTAUDIO_API_ALSA=OFF -DRTAUDIO_API_PULSE=OFF -DRTAUDIO_API_JACK=OFF -DRTAUDIO_API_PIPE=OFF -DRTAUDIO_API_${{matrix.APIcmake}}=ON -DRTAUDIO_BUILD_TESTING=ON "-DCMAKE_CXX_FLAGS=-Wvla -Werror=vla ${{matrix.cxxflags}}" && make VERBOSE=1 && make install && find inst
+    - name: List of devices
+      if: matrix.api == 'jack'
+      run: cd bld-cmake && ctest --output-on-failure --no-tests=error -R jackdevices
     - name: Lost device and stops (JACK)
       if: matrix.api == 'jack'
       run: timeout 200 tests/jacklost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops

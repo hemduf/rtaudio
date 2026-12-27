@@ -135,6 +135,15 @@ if (RTAUDIO_API_ALSA)
     add_test(NAME alsalost COMMAND alsalost)
 endif()
 
+# This one stands in front of the functions of the library, which works like this
+# with Linux.
+if (RTAUDIO_API_JACK AND jack_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(jackdevices jackdevices.cpp)
+    target_include_directories(jackdevices PRIVATE ${INCDIRS})
+    target_link_libraries(jackdevices ${LIBRTAUDIO} ${LINKLIBS})
+    add_test(NAME jackdevices COMMAND jackdevices)
+endif()
+
 if (RTAUDIO_API_WASAPI)
     # These have the source of the library in them, to reach what is inside of it.
     add_executable(wasapiclock wasapiclock.cpp)

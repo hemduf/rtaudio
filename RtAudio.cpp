@@ -3807,8 +3807,9 @@ bool RtApiJack :: probeDeviceInfo( RtAudio::DeviceInfo& info, jack_client_t *cli
     info.inputChannels = nChannels;
   }
 
+  // The program can have left since its name was read. The caller still needs
+  // the client.
   if ( info.outputChannels == 0 && info.inputChannels == 0 ) {
-    jack_client_close(client);
     errorText_ = "RtApiJack::getDeviceInfo: error determining Jack input/output channels!";
     error( RTAUDIO_WARNING );
     return false;
