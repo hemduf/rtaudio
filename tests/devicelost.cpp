@@ -6,7 +6,7 @@
   closed, and RTAUDIO_DEVICE_DISCONNECT reported once, on a thread that is
   not the one of the audio callback. The program plays only silence.
 
-  usage: devicelost <uid> [output|input|duplex] [running|stopped|restart|start|open|stop] [seconds]
+  usage: devicelost <uid> [output|input|duplex] [running|stopped|restart|start|open|stop] [seconds] [input uid]
 
   "stopped" does not start the stream. "restart" starts it again after the
   program has read a line, for the APIs that find the loss only then.
@@ -14,6 +14,7 @@
   "open" opens the stream only then, with the list of devices from before.
   "stop" stops it then, for a device that is lost at this moment.
   Unplug the device when the program prints "ready".
+  A duplex stream takes its input from another device if there is a second uid.
 
   Returns 0 if everything was as it must be.
 */
@@ -74,7 +75,7 @@ static int failures = 0;
 int main( int argc, char *argv[] )
 {
   if ( argc < 2 ) {
-    std::cout << "usage: devicelost <uid> [output|input|duplex] [running|stopped|restart|start|open|stop] [seconds]\n";
+    std::cout << "usage: devicelost <uid> [output|input|duplex] [running|stopped|restart|start|open|stop] [seconds] [input uid]\n";
     return 2;
   }
   const std::string uid = argv[1];
@@ -92,17 +93,25 @@ int main( int argc, char *argv[] )
     events.lost++;
   } );
 
-  RtAudio::StreamParameters parameters;
-  bool found = false;
+  const std::string inputUid = argc > 5 ? argv[5] : uid;
+
+  RtAudio::StreamParameters parameters, inputParameters;
+  bool foundOutput = !output, foundInput = !input;
   for ( unsigned int id : audio.getDeviceIds() ) {
     const RtAudio::DeviceInfo info = audio.getDeviceInfo( id );
     std::cout << "device " << info.uid << " = " << info.name << std::endl;
-    if ( info.uid != uid || ( input && info.inputChannels == 0 ) || ( output && info.outputChannels == 0 ) ) continue;
-    parameters.deviceId = id;
-    parameters.nChannels = 2;
-    found = true;
+    if ( output && info.uid == uid && info.outputChannels > 0 ) {
+      parameters.deviceId = id;
+      parameters.nChannels = 2;
+      foundOutput = true;
+    }
+    if ( input && info.uid == ( output ? inputUid : uid ) && info.inputChannels > 0 ) {
+      inputParameters.deviceId = id;
+      inputParameters.nChannels = 2;
+      foundInput = true;
+    }
   }
-  if ( !found ) {
+  if ( !foundOutput || !foundInput ) {
     std::cout << "no device " << uid << std::endl;
     return 77;
   }
@@ -115,7 +124,7 @@ int main( int argc, char *argv[] )
     std::string line;
     std::getline( std::cin, line );
   }
-  const RtAudioErrorType opened = audio.openStream( output ? &parameters : NULL, input ? &parameters : NULL, RTAUDIO_FLOAT32,
+  const RtAudioErrorType opened = audio.openStream( output ? &parameters : NULL, input ? &inputParameters : NULL, RTAUDIO_FLOAT32,
                                                     48000, &frames, silence, &events );
   if ( mode == "open" && opened != RTAUDIO_NO_ERROR ) {
     std::cout << "openStream() has told it" << std::endl << ( audio.isStreamOpen() ? "failed" : "passed" ) << std::endl;

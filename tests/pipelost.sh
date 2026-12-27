@@ -148,7 +148,7 @@ unplug() {
 
 # removes the device, and lets something else get its number.
 unplug_reuse() {
-  id=$(cat "$work/id")
+  id=$(value lost.sink id)
   unplug
   for i in $(seq 12); do create other.$i Audio/Sink; done
   sleep 0.5
@@ -165,8 +165,10 @@ run_case() {
   plug
   [ $3 = remove_filter ] && add_filter
   pw-dump -m > "$work/dump" 2> /dev/null 3>&- & monitor=$!
+  uid=lost.sink
+  [ $1 = input ] && uid=lost.source
   mkfifo "$work/line"
-  timeout 25 "$program" fake.device $1 $2 12 < "$work/line" > "$work/log" 2>&1 3>&- & pid=$!
+  timeout 25 "$program" $uid $1 $2 12 lost.source < "$work/line" > "$work/log" 2>&1 3>&- & pid=$!
   exec 4> "$work/line"
   for i in $(seq 80); do grep -q '^ready' "$work/log" && break; kill -0 $pid 2> /dev/null || break; sleep 0.1; done
   $3
@@ -225,7 +227,7 @@ run_case output start unplug_reuse
 if [ -n "$stops" ]; then
   echo "== stops"
   plug
-  "$stops" pipe 10 fake.device 3>&- || failures=$((failures + 1))
+  "$stops" pipe 10 lost.sink 3>&- || failures=$((failures + 1))
   unplug
 fi
 run_case output running stop_server

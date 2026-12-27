@@ -573,6 +573,7 @@ public:
 
 #if defined(__LINUX_PIPE__)
 
+#include <list>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -583,6 +584,7 @@ public:
 #include <spa/param/audio/format-utils.h>
 #include <spa/utils/json.h>
 #include <spa/utils/result.h>
+#include <spa/utils/string.h>
 #include <unistd.h>
 
 class RtApiPipe : public RtApi
@@ -740,11 +742,9 @@ private:
   pw_registry_events registryEvents = { 0 };
   pw_core_events coreEvents = { 0 };
 
-  // the devices of the stream that the registry has listed, their sink and
-  // source that the stream is connected to, and the number of the request
-  // whose answer comes after the whole list.
-  bool found[2] = { false, false };
-  std::string openedUid[2];
+  // the names of the sink and the source of the stream, their numbers when the
+  // registry has listed them, and the number of the request whose answer comes
+  // after the whole list.
   std::string openedNode[2];
   uint32_t nodeId[2] = { SPA_ID_INVALID, SPA_ID_INVALID };
 
@@ -775,9 +775,8 @@ private:
   static void awayTooLong( void *data, uint64_t expirations );
   int registrySync = 0;
 
-  // the names of the sink and of the source of each device, by its number.
-  std::map<unsigned int, std::string> nodes[2];
-
+  // the devices of the list whose input belongs to a node with both directions.
+  std::set<std::string> duplexNodes;
 };
 
 #endif
@@ -14092,14 +14091,11 @@ struct CallbackData
 // holds data that is shared between all event callbacks. also keeps track of 
 // all the allocated event callback data objects so that they can be freed
 // once all the callbacks have been executed.
-struct EventData : public CallbackData
+struct EventData
 {
-  ~EventData() override
+  ~EventData()
   {
-    for ( const CallbackData *data : datas )
-    {
-      delete data;
-    }
+    clear();
   }
 
   void sync()
@@ -14107,93 +14103,69 @@ struct EventData : public CallbackData
     seq = pw_core_sync( core, PW_ID_CORE, seq );
   }
 
-  void addData( CallbackData *data )
+  void clear()
   {
-    datas.push_back( data );
+    for ( const CallbackData *data : datas )
+    {
+      delete data;
+    }
+
+    datas.clear();
   }
 
   pw_main_loop *loop;
   pw_core *core;
   pw_registry *registry;
 
-  pw_device_events deviceEvents;
-  pw_node_events nodeEvents;
-  pw_metadata_events metaEvents;
+  pw_node_events nodeEvents = { 0 };
+  pw_metadata_events metaEvents = { 0 };
 
   std::string defaultOutput;
   std::string defaultInput;
 
-  std::vector<RtAudio::DeviceInfo> oldInfos;
-  std::vector<RtAudio::DeviceInfo> newInfos;
-
-  // the sinks and the sources.
+  // a sink, a source, or both.
   struct Node
   {
+    uint32_t id;                  // SPA_ID_INVALID if it has gone in the meantime
+    std::string uid;
     std::string name;
-    uint32_t device;
-    int priority;
+    bool output;
+    bool input;
+    unsigned int channels;        // that it has, 0 if the server does not say it
+    unsigned int formatChannels;  // the most of all its formats
+    unsigned int rate;
   };
 
-  std::vector<Node> nodes[2];
+  std::list<Node> nodes; // each one stays at its place
 
   int seq = 0;
+  bool lost = false; // the server has gone away
 
-private:
   std::vector<CallbackData *> datas;
-
 };
 
-// holds information about connected devices. allows the device parameter
-// callback to access information about the associated device.
-struct DeviceData : CallbackData
-{
-  DeviceData( EventData *eventData, pw_device *device ) :
-    eventData(eventData), device(device) {}
-
-  ~DeviceData() override
-  {
-    free( name );
-
-    pw_proxy_destroy( (pw_proxy *)device );
-  }
-
-  EventData *eventData;
-
-  pw_device *device;
-
-  uint32_t id;
-
-  char *name = nullptr;
-
-  std::string uid;
-
-  spa_hook listener;
-};
-
-// holds information about device nodes (sources and sinks). allows the node
-// parameter callback to access information about the associated node and
-// device.
+// holds information about a node. allows the node callbacks to access
+// information about the associated node.
 struct NodeData : CallbackData
 {
-  NodeData( EventData *eventData, pw_node *node ) :
-    eventData(eventData), node(node) {}
+  NodeData( EventData *eventData, EventData::Node *info, pw_node *node ) :
+    eventData(eventData), info(info), node(node) {}
 
   ~NodeData() override
   {
-    free( name );
-
+    spa_hook_remove( &listener );
     pw_proxy_destroy( (pw_proxy *)node );
   }
 
   EventData *eventData;
 
+  EventData::Node *info;
+
   pw_node *node;
 
-  uint32_t device;
+  bool asked = false; // for the formats
 
-  char *name = nullptr;
-
-  spa_hook listener;
+  spa_hook listener = {};
 };
 
 // no actual information is stored here, just the necessary internal objects
@@ -14205,6 +14177,7 @@ struct MetaData : CallbackData
 
   ~MetaData() override
   {
+    spa_hook_remove( &listener );
     pw_proxy_destroy( (pw_proxy *)meta );
   }
 
@@ -14212,7 +14185,7 @@ struct MetaData : CallbackData
 
   pw_metadata *meta;
 
-  spa_hook listener;
+  spa_hook listener = {};
 };
 
 // this callback runs after all the other callbacks have been executed,
@@ -14227,46 +14200,94 @@ void coreEvent( void *data, uint32_t id, int seq )
   }
 }
 
-// this callback runs first when connecting to the PipeWire server,
-// orchestrating the other necessary callbacks. only runs when probing devices.
-void registryEvent( void *data, uint32_t id, uint32_t permissions,
-                    const char *type, uint32_t version, const spa_dict *props )
+// this callback runs if the server ends or the connection to it breaks. no
+// answer comes any more then. only runs when probing devices.
+void coreLost( void *data, uint32_t id, int /*seq*/, int /*result*/, const char * /*message*/ )
 {
   EventData *eventData = (EventData *)data;
 
-  if ( !strncmp( type, PW_TYPE_INTERFACE_Device, 26 ) )
+  // an error of another object is one that was removed in the meantime.
+  if ( id == PW_ID_CORE )
   {
-    pw_device *device = (pw_device *)pw_registry_bind( eventData->registry, id, type, PW_VERSION_DEVICE, 0 );
+    eventData->lost = true;
 
-    DeviceData *deviceData = new DeviceData( eventData, device );
-
-    pw_device_add_listener( device, &deviceData->listener, &eventData->deviceEvents, deviceData );
-
-    eventData->addData( deviceData );
-    eventData->sync();
+    pw_main_loop_quit( eventData->loop );
   }
+}
 
-  else if ( !strncmp( type, PW_TYPE_INTERFACE_Node, 24 ) )
+// this callback runs if something has gone away while the list is made. only
+// runs when probing devices.
+void registryGone( void *data, uint32_t id )
+{
+  EventData *eventData = (EventData *)data;
+
+  // the server gives this number to another one after that.
+  for ( EventData::Node &node : eventData->nodes )
   {
+    if ( node.id == id )
+    {
+      node.id = SPA_ID_INVALID;
+    }
+  }
+}
+
+// this callback runs first when connecting to the PipeWire server,
+// orchestrating the other necessary callbacks. only runs when probing devices.
+void registryEvent( void *data, uint32_t id, uint32_t /*permissions*/,
+                    const char *type, uint32_t /*version*/, const spa_dict *props )
+{
+  EventData *eventData = (EventData *)data;
+
+  if ( !strcmp( type, PW_TYPE_INTERFACE_Node ) )
+  {
+    const char *name = props ? spa_dict_lookup( props, PW_KEY_NODE_NAME ) : nullptr;
+    const char *media = props ? spa_dict_lookup( props, PW_KEY_MEDIA_CLASS ) : nullptr;
+    const std::string kind = media ? media : "";
+
+    const bool output = kind.find( "Audio/Sink" ) == 0 || kind == "Audio/Duplex";
+    const bool input = kind.find( "Audio/Source" ) == 0 || kind == "Audio/Duplex";
+
+    // "Audio/Source/Internal" is behind another node of the same device, which
+    // is better. a stream can only ask for a node that has a name.
+    if ( !name || !*name || ( !output && !input ) || kind.find( "/Internal" ) != std::string::npos )
+    {
+      return;
+    }
+
     pw_node *node = (pw_node *)pw_registry_bind( eventData->registry, id, type, PW_VERSION_NODE, 0 );
 
-    NodeData *nodeData = new NodeData( eventData, node );
+    if ( !node )
+    {
+      return;
+    }
+
+    const char *description = spa_dict_lookup( props, PW_KEY_NODE_DESCRIPTION );
+    const char *nick = spa_dict_lookup( props, PW_KEY_NODE_NICK );
+
+    eventData->nodes.push_back( { id, name, description ? description : nick ? nick : name, output, input, 0, 0, 0 } );
+
+    NodeData *nodeData = new NodeData( eventData, &eventData->nodes.back(), node );
 
     pw_node_add_listener( node, &nodeData->listener, &eventData->nodeEvents, nodeData );
 
-    eventData->addData( nodeData );
+    eventData->datas.push_back( nodeData );
     eventData->sync();
   }
 
-  else if ( !strncmp( type, PW_TYPE_INTERFACE_Metadata, 28 ) )
+  else if ( !strcmp( type, PW_TYPE_INTERFACE_Metadata ) )
   {
     pw_metadata *meta = (pw_metadata *)pw_registry_bind( eventData->registry, id, type, PW_VERSION_METADATA, 0 );
+
+    if ( !meta )
+    {
+      return;
+    }
 
     MetaData *metaData = new MetaData( eventData, meta );
 
     pw_metadata_add_listener( meta, &metaData->listener, &eventData->metaEvents, metaData );
 
-    eventData->addData( metaData );
+    eventData->datas.push_back( metaData );
     eventData->sync();
   }
 }
@@ -14314,17 +14335,23 @@ std::string jsonGetName( const char *json )
 // this callback is used to identify the default input and output devices,
 // which are not reported during the device or node info callbacks. only runs
 // when probing devices.
-int metaProperty( void *data, uint32_t subject, const char *key,
-                  const char *type, const char *value )
+int metaProperty( void *data, uint32_t /*subject*/, const char *key,
+                  const char * /*type*/, const char *value )
 {
   MetaData *metaData = (MetaData *)data;
 
-  if ( !strncmp( key, "default.audio.source", 21 ) )
+  // no key means that all of them were removed.
+  if ( !key )
+  {
+    return 0;
+  }
+
+  if ( !strcmp( key, "default.audio.source" ) )
   {
     metaData->eventData->defaultInput = jsonGetName( value );
   }
 
-  else if ( !strncmp( key, "default.audio.sink", 19 ) )
+  else if ( !strcmp( key, "default.audio.sink" ) )
   {
     metaData->eventData->defaultOutput = jsonGetName( value );
   }
@@ -14332,226 +14359,70 @@ int metaProperty( void *data, uint32_t subject, const char *key,
   return 0;
 }
 
-// this callback runs when a connected device is identified, providing basic
-// information about the device. if the device has not yet been probed, this
-// callback also requests further information to determine whether or not it
-// should be added to the list of probed devices. only runs when probing
-// devices.
-void deviceInfo( void *data, const pw_device_info *info )
-{
-  DeviceData *deviceData = (DeviceData *)data;
-
-  const char *internalName = spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME );
-
-  for ( const RtAudio::DeviceInfo &rtInfo : deviceData->eventData->oldInfos )
-  {
-    // the server gives the numeric id of a removed device to another one.
-    if ( rtInfo.ID == info->id && rtInfo.uid == ( internalName ? internalName : "" ) )
-    {
-      deviceData->eventData->newInfos.push_back( rtInfo );
-
-      return;
-    }
-  }
-
-  deviceData->id = info->id;
-
-  // contrary to what you might think, "nick" is the full readable name of the
-  // device, whereas "name" is its internal identifier.
-  if ( const char *nick = spa_dict_lookup( info->props, PW_KEY_DEVICE_NICK ) )
-  {
-    deviceData->name = strdup( nick );
-  }
-
-  else
-  {
-    deviceData->name = strdup( spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME ) );
-  }
-
-  // the identifier is the internal name, because the numeric id is only valid
-  // until the device or the server goes away.
-  if ( const char *uid = spa_dict_lookup( info->props, PW_KEY_DEVICE_NAME ) )
-  {
-    deviceData->uid = uid;
-  }
-
-  pw_device_enum_params( deviceData->device, deviceData->eventData->seq,
-                         SPA_PARAM_EnumRoute, 0, -1, nullptr );
-
-  deviceData->eventData->sync();
-}
-
-// this callback runs after identifying a new unprobed device. currently, it is
-// only used to determine whether a device is available for streaming, which
-// cannot be determined from the previous info callback. if the device is
-// available, it is added to the list of probed devices. only runs when probing
-// devices.
-void deviceParam( void *data, int seq, uint32_t id, uint32_t index,
-                  uint32_t next, const spa_pod *param )
-{
-  DeviceData *deviceData = (DeviceData *)data;
-
-  spa_param_availability available = SPA_PARAM_AVAILABILITY_no;
-
-  spa_pod_parse_object( param, SPA_TYPE_OBJECT_ParamRoute, nullptr,
-                        SPA_PARAM_ROUTE_available, SPA_POD_Id( &available ) );
-
-  if ( available == SPA_PARAM_AVAILABILITY_no )
-  {
-    return;
-  }
-
-  for ( const RtAudio::DeviceInfo &info : deviceData->eventData->newInfos )
-  {
-    if ( info.ID == deviceData->id )
-    {
-      return;
-    }
-  }
-
-  RtAudio::DeviceInfo info;
-
-  info.ID = deviceData->id;
-  info.name = deviceData->name;
-  info.uid = deviceData->uid;
-  // all streams in PipeWire run at 48000 Hz; input at other sample rates is
-  // resampled as it is received.
-  info.preferredSampleRate = 48000;
-  // PipeWire streams are virtual, so they accept any format, regardless of
-  // what the device claims to support.
-  info.nativeFormats = RTAUDIO_SINT8 | RTAUDIO_SINT16 | RTAUDIO_SINT24 |
-                       RTAUDIO_SINT32 | RTAUDIO_FLOAT32 | RTAUDIO_FLOAT64;
-
-  deviceData->eventData->newInfos.push_back( info );
-}
-
-// this callback runs for each node (source or sink) within a device once it is
-// identified. if an associated device is found, this callback requests further
-// information about the node. only runs when probing devices.
+// this callback runs for each sink and source once it is identified, and again
+// if something about it changes. it requests the formats. only runs when
+// probing devices.
 void nodeInfo( void *data, const pw_node_info *info )
 {
   NodeData *nodeData = (NodeData *)data;
 
-  const char *device = spa_dict_lookup( info->props, PW_KEY_DEVICE_ID );
+  // only what has changed is there.
+  uint32_t channels = 0;
 
-  if ( !device )
+  if ( info->props && spa_atou32( spa_dict_lookup( info->props, PW_KEY_AUDIO_CHANNELS ), &channels, 10 ) )
   {
-    return;
+    nodeData->info->channels = channels;
   }
 
-  const char *name = spa_dict_lookup( info->props, PW_KEY_NODE_NAME );
-
-  nodeData->name = strdup( name ? name : "" );
-  nodeData->device = strtoul( device, nullptr, 10 );
-
-  if ( const char *media = spa_dict_lookup( info->props, PW_KEY_MEDIA_CLASS ) )
+  if ( !nodeData->asked )
   {
-    const char *priority = spa_dict_lookup( info->props, PW_KEY_PRIORITY_SESSION );
+    nodeData->asked = true;
 
-    const std::string kind = media;
+    pw_node_enum_params( nodeData->node, nodeData->eventData->seq,
+                         SPA_PARAM_EnumFormat, 0, -1, nullptr );
 
-    // "Audio/Source/Internal" is behind another node of the same device, which is better.
-    const bool internal = kind.find( "/Internal" ) != std::string::npos;
-
-    const EventData::Node node = { nodeData->name, nodeData->device, internal ? -1 : priority ? atoi( priority ) : 0 };
-
-    if ( kind.find( "Audio/Sink" ) == 0 || kind == "Audio/Duplex" )
-    {
-      nodeData->eventData->nodes[0].push_back( node );
-    }
-
-    if ( kind.find( "Audio/Source" ) == 0 || kind == "Audio/Duplex" )
-    {
-      nodeData->eventData->nodes[1].push_back( node );
-    }
+    nodeData->eventData->sync();
   }
-
-  pw_node_enum_params( nodeData->node, nodeData->eventData->seq,
-                       SPA_PARAM_EnumFormat, 0, -1, nullptr );
-
-  pw_node_enum_params( nodeData->node, nodeData->eventData->seq,
-                       SPA_PARAM_PortConfig, 0, -1, nullptr );
-
-  nodeData->eventData->sync();
 }
 
-// this callback gathers further information about a node, including its sample
-// rate and direction (input/output). if the associated device was previously
-// added to the list of devices, its DeviceInfo entry is updated with this new
-// information. only runs when probing devices.
-void nodeParam( void *data, int seq, uint32_t id, uint32_t index, uint32_t next,
+// this callback runs for each format of a node. only runs when probing devices.
+void nodeParam( void *data, int /*seq*/, uint32_t id, uint32_t /*index*/, uint32_t /*next*/,
                 const spa_pod *param )
 {
   NodeData *nodeData = (NodeData *)data;
 
-  if ( id == SPA_PARAM_EnumFormat )
+  uint32_t type = SPA_MEDIA_TYPE_unknown, subtype = SPA_MEDIA_SUBTYPE_unknown;
+
+  if ( id != SPA_PARAM_EnumFormat || !param || spa_format_parse( param, &type, &subtype ) < 0 ||
+       type != SPA_MEDIA_TYPE_audio || subtype != SPA_MEDIA_SUBTYPE_raw )
   {
-    spa_media_type type = SPA_MEDIA_TYPE_unknown;
+    return;
+  }
 
-    int32_t rate = -1;
+  // one number, or a list or a range of them.
+  if ( const spa_pod_prop *prop = spa_pod_find_prop( param, nullptr, SPA_FORMAT_AUDIO_channels ) )
+  {
+    uint32_t count = 0, choice = SPA_CHOICE_None;
 
-    spa_pod_parse_object( param, SPA_TYPE_OBJECT_Format, nullptr,
-                          SPA_FORMAT_mediaType, SPA_POD_Id( &type ),
-                          SPA_FORMAT_AUDIO_rate, SPA_POD_Int( &rate ) );
+    const spa_pod *values = spa_pod_get_values( &prop->value, &count, &choice );
 
-    if ( type != SPA_MEDIA_TYPE_audio || rate == -1 )
+    if ( SPA_POD_TYPE( values ) == SPA_TYPE_Int && SPA_POD_BODY_SIZE( values ) == sizeof( int32_t ) )
     {
-      return;
-    }
+      const int32_t *channels = (const int32_t *)SPA_POD_BODY_CONST( values );
 
-    for ( RtAudio::DeviceInfo& info : nodeData->eventData->newInfos )
-    {
-      if ( info.ID == nodeData->device )
+      for ( uint32_t i = 0; i < count; i++ )
       {
-        info.currentSampleRate = rate;
-
-        break;
+        nodeData->info->formatChannels = std::max( nodeData->info->formatChannels, (unsigned int)std::max( channels[i], 0 ) );
       }
     }
   }
 
-  else if ( id == SPA_PARAM_PortConfig )
+  int32_t rate = 0;
+
+  // the server may leave the choice of the rate open, so there is none.
+  if ( spa_pod_parse_object( param, SPA_TYPE_OBJECT_Format, nullptr, SPA_FORMAT_AUDIO_rate, SPA_POD_Int( &rate ) ) >= 0 && rate > 0 )
   {
-    spa_direction direction;
-
-    spa_pod_parse_object( param, SPA_TYPE_OBJECT_ParamPortConfig, nullptr,
-                          SPA_PARAM_PORT_CONFIG_direction, SPA_POD_Id( &direction ) );
-
-    for ( RtAudio::DeviceInfo& info : nodeData->eventData->newInfos )
-    {
-      if ( info.ID == nodeData->device )
-      {
-        // "direction" here is from the perspective of the port, not the node.
-        // an "input port" is one that receives input from its node, which
-        // corresponds to audio output from that node.
-        if ( direction == SPA_DIRECTION_INPUT )
-        {
-          info.outputChannels = SPA_AUDIO_MAX_CHANNELS;
-
-          if ( nodeData->eventData->defaultOutput == nodeData->name )
-          {
-            info.isDefaultOutput = true;
-          }
-        }
-
-        else
-        {
-          info.inputChannels = SPA_AUDIO_MAX_CHANNELS;
-
-          if ( nodeData->eventData->defaultInput == nodeData->name )
-          {
-            info.isDefaultInput = true;
-          }
-        }
-
-        if ( info.outputChannels > 0 && info.inputChannels > 0 )
-        {
-          info.duplexChannels = SPA_AUDIO_MAX_CHANNELS;
-        }
-
-        break;
-      }
-    }
+    nodeData->info->rate = rate;
   }
 }
 
@@ -14647,18 +14518,14 @@ void RtApiPipe :: globalFound( void *data, uint32_t id, uint32_t /*permissions*/
     return;
   }
 
-  const bool device = !strcmp( type, PW_TYPE_INTERFACE_Device );
-
-  if ( !device && strcmp( type, PW_TYPE_INTERFACE_Node ) )
+  if ( strcmp( type, PW_TYPE_INTERFACE_Node ) )
   {
     return;
   }
 
-  // the server gives the number of a removed object to the next new one.
-  const char *name = props ? spa_dict_lookup( props, device ? PW_KEY_DEVICE_NAME : PW_KEY_NODE_NAME ) : nullptr;
-  const char *owner = props ? spa_dict_lookup( props, PW_KEY_DEVICE_ID ) : nullptr;
+  const char *name = props ? spa_dict_lookup( props, PW_KEY_NODE_NAME ) : nullptr;
   const char *media = props ? spa_dict_lookup( props, PW_KEY_MEDIA_CLASS ) : nullptr;
-  const std::string kind = !device && media ? media : "";
+  const std::string kind = media ? media : "";
 
   if ( kind.find( "Audio/Sink" ) == 0 || kind == "Audio/Duplex" )
   {
@@ -14672,18 +14539,9 @@ void RtApiPipe :: globalFound( void *data, uint32_t id, uint32_t /*permissions*/
 
   for ( int i = 0; i < 2; i++ )
   {
-    if ( !( i ? api->input : api->output ) )
-    {
-      continue;
-    }
-
-    if ( device && id == api->stream_.deviceId[i] && api->openedUid[i] == ( name ? name : "" ) )
-    {
-      api->found[i] = true;
-    }
-
-    if ( !device && api->nodeId[i] == SPA_ID_INVALID && api->openedNode[i] == ( name ? name : "" ) &&
-         owner && strtoul( owner, nullptr, 10 ) == api->stream_.deviceId[i] )
+    // a sink and a source can have the same name.
+    if ( ( i ? api->input : api->output ) && api->nodeId[i] == SPA_ID_INVALID &&
+         name && api->openedNode[i] == name && api->devices[i].count( id ) )
     {
       api->nodeId[i] = id;
     }
@@ -14698,8 +14556,7 @@ void RtApiPipe :: registryDone( void *data, uint32_t id, int seq )
   RtApiPipe *api = (RtApiPipe *)data;
 
   if ( id == PW_ID_CORE && seq == api->registrySync &&
-       ( ( api->output && ( !api->found[0] || api->nodeId[0] == SPA_ID_INVALID ) ) ||
-         ( api->input && ( !api->found[1] || api->nodeId[1] == SPA_ID_INVALID ) ) ) )
+       ( ( api->output && api->nodeId[0] == SPA_ID_INVALID ) || ( api->input && api->nodeId[1] == SPA_ID_INVALID ) ) )
   {
     reportLostDevice( api->guard_, api->guard_->stream );
   }
@@ -14714,8 +14571,7 @@ void RtApiPipe :: globalRemoved( void *data, uint32_t id )
 
   const auto link = api->links.find( id );
 
-  if ( ( api->output && ( id == api->stream_.deviceId[0] || id == api->nodeId[0] ) ) ||
-       ( api->input && ( id == api->stream_.deviceId[1] || id == api->nodeId[1] ) ) )
+  if ( ( api->output && id == api->nodeId[0] ) || ( api->input && id == api->nodeId[1] ) )
   {
     reportLostDevice( api->guard_, api->guard_->stream );
   }
@@ -15604,6 +15460,12 @@ void RtApiPipe :: processOutput( void *data )
 
 void RtApiPipe :: probeDevices( void )
 {
+  // without a server there are no devices, also not those from before.
+  std::vector<RtAudio::DeviceInfo> before;
+
+  before.swap( deviceList_ );
+  duplexNodes.clear();
+
   pw_main_loop *loop = pw_main_loop_new( nullptr );
 
   if ( !loop )
@@ -15661,7 +15523,9 @@ void RtApiPipe :: probeDevices( void )
 
   pw_core_events coreEvents = { 0 };
 
+  coreEvents.version = PW_VERSION_CORE_EVENTS;
   coreEvents.done = coreEvent;
+  coreEvents.error = coreLost;
 
   EventData eventData;
 
@@ -15677,31 +15541,23 @@ void RtApiPipe :: probeDevices( void )
 
   registryEvents.version = PW_VERSION_REGISTRY_EVENTS;
   registryEvents.global = registryEvent;
+  registryEvents.global_remove = registryGone;
 
   pw_registry_add_listener( registry, &registryListener, &registryEvents, &eventData );
 
   eventData.metaEvents.version = PW_VERSION_METADATA_EVENTS;
   eventData.metaEvents.property = metaProperty;
 
-  eventData.deviceEvents.version = PW_VERSION_DEVICE_EVENTS;
-  eventData.deviceEvents.info = deviceInfo;
-  eventData.deviceEvents.param = deviceParam;
-
   eventData.nodeEvents.version = PW_VERSION_NODE_EVENTS;
   eventData.nodeEvents.info = nodeInfo;
   eventData.nodeEvents.param = nodeParam;
 
-  eventData.oldInfos = deviceList_;
-
   eventData.sync();
 
   // PipeWire 1.0 gives the number of events, and later versions 0.
-  if ( pw_main_loop_run( loop ) < 0 )
-  {
-    errorText_ = "RtApiPipe::probeDevices: failed to run main loop.";
+  const bool ran = pw_main_loop_run( loop ) >= 0;
 
-    error( RTAUDIO_SYSTEM_ERROR );
-  }
+  eventData.clear();
 
   spa_hook_remove( &registryListener );
   spa_hook_remove( &coreListener );
@@ -15711,47 +15567,94 @@ void RtApiPipe :: probeDevices( void )
   pw_context_destroy( context );
   pw_main_loop_destroy( loop );
 
-  deviceList_.clear();
-
-  for ( int i = 0; i < 2; i++ )
+  if ( !ran || eventData.lost )
   {
-    const std::string &standard = i == 0 ? eventData.defaultOutput : eventData.defaultInput;
+    // what has come until then is not the whole list, and of no use without the server.
+    errorText_ = ran ? "RtApiPipe::probeDevices: the server has ended." : "RtApiPipe::probeDevices: failed to run main loop.";
 
-    nodes[i].clear();
+    error( RTAUDIO_SYSTEM_ERROR );
 
-    for ( const RtAudio::DeviceInfo &info : eventData.newInfos )
+    return;
+  }
+
+  std::vector<RtAudio::DeviceInfo> infos;
+
+  for ( const EventData::Node &node : eventData.nodes )
+  {
+    // the server makes this many ports. without that number, a stream can use
+    // what the formats have.
+    const unsigned int channels = std::min<unsigned int>( node.channels ? node.channels : node.formatChannels, SPA_AUDIO_MAX_CHANNELS );
+
+    // a device that does not say what it has cannot be used.
+    if ( channels == 0 || node.id == SPA_ID_INVALID )
     {
-      const EventData::Node *best = nullptr;
+      continue;
+    }
 
-      for ( const EventData::Node &node : eventData.nodes[i] )
+    // a stream asks for a name and a direction. so a sink and a source with the
+    // same name are one device, and of two sinks only the first can be reached.
+    auto info = std::find_if( infos.begin(), infos.end(),
+                              [&node]( const RtAudio::DeviceInfo &other ) { return other.uid == node.uid; } );
+
+    if ( info == infos.end() )
+    {
+      info = infos.insert( infos.end(), RtAudio::DeviceInfo() );
+
+      info->uid = node.uid;
+      info->name = node.name;
+
+      // all streams in PipeWire run at 48000 Hz; input at other sample rates is
+      // resampled as it is received.
+      info->preferredSampleRate = 48000;
+      info->sampleRates.assign( SAMPLE_RATES, SAMPLE_RATES + MAX_SAMPLE_RATES );
+
+      // PipeWire streams are virtual, so they accept any format, regardless of
+      // what the device claims to support.
+      info->nativeFormats = RTAUDIO_SINT8 | RTAUDIO_SINT16 | RTAUDIO_SINT24 |
+                            RTAUDIO_SINT32 | RTAUDIO_FLOAT32 | RTAUDIO_FLOAT64;
+
+      // the server gives the number of a removed device to another one, so the
+      // number here is an own one, and belongs to the name.
+      for ( const RtAudio::DeviceInfo &old : before )
       {
-        if ( node.device == info.ID && ( !best || node.name == standard || ( best->name != standard && node.priority > best->priority ) ) )
+        if ( old.uid == node.uid )
         {
-          best = &node;
+          info->ID = old.ID;
         }
       }
 
-      if ( best )
+      if ( info->ID == 0 )
       {
-        nodes[i][info.ID] = best->name;
+        info->ID = currentDeviceId_++;
       }
     }
-  }
 
-  for ( RtAudio::DeviceInfo& info : eventData.newInfos )
-  {
-    // all PipeWire streams run at 48000 Hz internally, but they are virtual,
-    // so they accept any sample rate and resample data as it is received. a
-    // device that was known before has the list already.
-    info.sampleRates.clear();
-
-    for ( unsigned int i = 0; i < MAX_SAMPLE_RATES; i++ )
+    if ( node.output && info->outputChannels == 0 )
     {
-      info.sampleRates.push_back( SAMPLE_RATES[i] );
+      info->outputChannels = channels;
+      info->isDefaultOutput = node.uid == eventData.defaultOutput;
     }
 
-    deviceList_.push_back( info );
+    if ( node.input && info->inputChannels == 0 )
+    {
+      info->inputChannels = channels;
+      info->isDefaultInput = node.uid == eventData.defaultInput;
+
+      if ( node.output )
+      {
+        duplexNodes.insert( node.uid );
+      }
+    }
+
+    info->duplexChannels = std::min( info->outputChannels, info->inputChannels );
+
+    if ( node.rate )
+    {
+      info->currentSampleRate = node.rate;
+    }
   }
+
+  deviceList_.swap( infos );
 }
 
 bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels,
@@ -15813,20 +15716,11 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
 
     pw_registry_add_listener( registry, &registryListener, &registryEvents, this );
 
-    found[0] = found[1] = false;
     nodeId[0] = nodeId[1] = home[0] = home[1] = SPA_ID_INVALID;
     devices[0].clear();
     devices[1].clear();
     failed = waiting = false;
     registrySync = pw_core_sync( core, PW_ID_CORE, 0 );
-  }
-
-  for ( const RtAudio::DeviceInfo& info : deviceList_ )
-  {
-    if ( info.ID == deviceId )
-    {
-      openedUid[mode] = info.uid;
-    }
   }
 
   char latencyStr[13];
@@ -15868,11 +15762,10 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     spa_format_audio_raw_build( &builder, SPA_PARAM_EnumFormat, &info )
   };
 
-  // a device can have a sink and a source, and the sink has an output for its
-  // monitor as well. so name the one that is meant.
-  const auto node = nodes[mode].find( deviceId );
+  const auto device = std::find_if( deviceList_.begin(), deviceList_.end(),
+                                    [deviceId]( const RtAudio::DeviceInfo &info ) { return info.ID == deviceId; } );
 
-  if ( node == nodes[mode].end() )
+  if ( device == deviceList_.end() || ( mode == INPUT ? device->inputChannels : device->outputChannels ) == 0 )
   {
     // the session manager would take another device.
     errorText_ = std::string( "RtApiPipe::probeDeviceOpen: the device has no " ) + ( mode == INPUT ? "input." : "output." );
@@ -15880,7 +15773,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     return FAILURE;
   }
 
-  const std::string &target = openedNode[mode] = node->second;
+  const std::string &target = openedNode[mode] = device->uid;
 
   // PW_STREAM_FLAG_DONT_RECONNECT keeps a stream where it is. WirePlumber 0.5
   // needs more to not take the default device when it finds no other one: with
@@ -15928,6 +15821,13 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     pw_properties_set( inputProps, PW_KEY_NODE_GROUP, group.c_str() );
 
     pin( inputProps );
+
+    // the session manager counts such a node as a sink, and takes the target of
+    // an input from the sinks only with this.
+    if ( duplexNodes.count( target ) )
+    {
+      pw_properties_set( inputProps, PW_KEY_STREAM_CAPTURE_SINK, "true" );
+    }
 
     input = pw_stream_new( core, "rtaudio-input", inputProps );
 

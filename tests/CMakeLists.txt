@@ -115,6 +115,8 @@ add_executable(streamchain streamchain.cpp)
 target_link_libraries(streamchain ${LIBRTAUDIO} ${LINKLIBS})
 
 if (RTAUDIO_API_PIPE)
+  add_executable(pipedevices pipedevices.cpp)
+  target_link_libraries(pipedevices ${LIBRTAUDIO} ${LINKLIBS})
   add_executable(pipecycles pipecycles.cpp)
   target_link_libraries(pipecycles ${LIBRTAUDIO} ${LINKLIBS})
 endif()

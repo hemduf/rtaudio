@@ -62,7 +62,7 @@ pipe)
   pw-loopback --capture-props="{ node.name=test.loop stream.capture.sink=true target.object=test.quiet }" \
     --playback-props="{ node.name=test.source media.class=Audio/Source $of_device }" > /dev/null 2>&1 3>&- &
   sleep 2
-  run fake.device fake.device
+  run test.sink test.source
   # The source gives it in the same cycle. The monitor of the sink would be one
   # cycle later, and does not say so.
   # pw-link can wait for good if the stream closes at that moment.
@@ -83,8 +83,8 @@ pipe)
   # rate holds back: 15 frames are missing with 32000 Hz.
   converted=0.1
   pkg-config --atleast-version=1.4 libpipewire-0.3 || converted=0.6
-  run fake.device fake.device 0.1 0.1 $converted
-  formats fake.device fake.device
+  run test.sink test.source 0.1 0.1 $converted
+  formats test.sink test.source
   chain 128 1024 512 256 # shared computers often miss shorter cycles
   chain -128 256
   # Its server has 48000 Hz, and makes 512 of these 480 frames.

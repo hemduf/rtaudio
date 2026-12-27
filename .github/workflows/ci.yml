@@ -96,6 +96,9 @@ jobs:
     - name: Two clocks (PulseAudio)
       if: matrix.api == 'pulse'
       run: timeout 300 tests/duplexclocks.sh pulse bld-cmake/tests/duplexclocks
+    - name: List of devices (PipeWire)
+      if: matrix.api == 'pipe'
+      run: timeout 120 dbus-run-session -- tests/pipedevices.sh bld-cmake/tests/pipedevices
     - name: Lost device and stops (PipeWire)
       if: matrix.api == 'pipe'
       run: timeout 300 dbus-run-session -- tests/pipelost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
