@@ -1,0 +1,41 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 32
+    strategy: { fail-fast: false, matrix: { include: [ {os: ubuntu-24.04, v: new, load: 0, n: 1}, {os: ubuntu-24.04, v: new, load: 2, n: 1}, {os: ubuntu-24.04, v: new, load: 2, n: 2}, {os: ubuntu-24.04, v: only, load: 2, n: 1}, {os: ubuntu-latest, v: new, load: 2, n: 1} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null
+        set +e; mkdir -p b; [ ${{matrix.v}} = old ] && cp base/RtAudio.cpp base/RtAudio.h . 
+        [ ${{matrix.v}} = silence ] && { sed -i 's/( quiet && left </( left </' RtAudio.cpp; git diff --stat; }
+        F="-std=c++11 -O2 -I. -D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3) -lpthread"
+        g++ $F tests/streamchain.cpp RtAudio.cpp -o b/streamchain $L || exit 1
+        g++ $F tests/streamtimes.cpp RtAudio.cpp -o b/streamtimes $L -ldl || exit 1
+        cat > b/wrap <<W
+        #!/bin/bash
+        exec $PWD/b/streamchain "\$@"
+        W
+        chmod +x b/wrap
+        python3 - <<'P'
+        s=open('tests/streamtimes.sh').read()
+        a=s.index('  run test.sink test.source\n'); s=s[:a]+s[a:].replace('  run test.sink test.source\n','',1)
+        a=s.index('  # Before 1.4, PipeWire'); b=s.index('  # The program calls the two directions')
+        s=s[:a]+'  for i in $(seq 30); do chain 256 128 256 128 256 128; done\n'+s[b:]
+        s=s.replace('  chain 128 1024 512 256\n  ;;','  for i in 1 2 3 4 5 6; do chain 128 1024 512 256; chain -128 256; done\n  ;;')
+        s=s.replace('timeout 100 "$chain"','timeout 60 "$chain"')
+        import sys
+        if '${{matrix.v}}'=='new': s=s.replace('  mkfifo "$work/plug"\n','  [ ! -e /usr/share/pipewire/client-rt.conf ] || export PIPEWIRE_CONFIG_NAME=client-rt.conf\n  mkfifo "$work/plug"\n',1)
+        open('tests/chain.sh','w').write(s)
+        P
+        chmod +x tests/chain.sh; for i in $(seq ${{matrix.load}}); do (while :; do :; done) & done
+        sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40
+        (sleep 45; for p in $(pgrep 'pipewire|wireplumber|pw-loopback|streamchain|device'); do ps -Lo cls,rtprio,pcpu,comm -p $p --no-headers | sed "s/^/$(cat /proc/$p/comm): /"; done > cls.txt) &
+        timeout 1500 dbus-run-session -- tests/chain.sh pipe true $PWD/b/wrap > out.txt 2>&1
+        echo "RESULT passed $(grep -c '^passed' out.txt), failed $(grep -c '^failed' out.txt), once more $(grep -c 'once more' out.txt)"
+        grep 'failed:' out.txt | sort | uniq -c | sed 's/^/RESULT/'
+        grep -o 'latency of the duplex stream [0-9]*' out.txt | sort | uniq -c | sed 's/^/RESULT/'
+        sed 's/^/CLS /' cls.txt
+        cat out.txt | tail -2500; exit 0
