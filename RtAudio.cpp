@@ -2214,9 +2214,10 @@ void RtApiCore :: probeDevices( void )
 
 bool RtApiCore :: probeDeviceInfo( AudioDeviceID id, RtAudio::DeviceInfo& info )
 {
-  // Get the device name.
+  // Get the device name.  A driver can say that there is no error and give no
+  // text, and the encoding of the system does not have all characters.
   info.name.erase();
-  CFStringRef cfname;
+  CFStringRef cfname = NULL;
   UInt32 dataSize = sizeof( CFStringRef );
   AudioObjectPropertyAddress property = { kAudioObjectPropertyManufacturer,
                                           kAudioObjectPropertyScopeGlobal,
@@ -2229,18 +2230,21 @@ bool RtApiCore :: probeDeviceInfo( AudioDeviceID id, RtAudio::DeviceInfo& info )
     return false;
   }
 
-  long length = CFStringGetLength(cfname);
-  char *mname = (char *)malloc(length * 3 + 1);
+  if ( cfname != NULL ) {
+    long length = CFStringGetLength(cfname);
+    char *mname = (char *)malloc(length * 3 + 1);
 #if defined( UNICODE ) || defined( _UNICODE )
-  CFStringGetCString(cfname, mname, length * 3 + 1, kCFStringEncodingUTF8);
+    const bool converted = CFStringGetCString(cfname, mname, length * 3 + 1, kCFStringEncodingUTF8);
 #else
-  CFStringGetCString(cfname, mname, length * 3 + 1, CFStringGetSystemEncoding());
+    const bool converted = CFStringGetCString(cfname, mname, length * 3 + 1, CFStringGetSystemEncoding());
 #endif
-  info.name.append( (const char *)mname, strlen(mname) );
-  info.name.append( ": " );
-  CFRelease( cfname );
-  free(mname);
+    if ( converted ) info.name.append( (const char *)mname, strlen(mname) );
+    info.name.append( ": " );
+    CFRelease( cfname );
+    free(mname);
+  }
 
+  cfname = NULL;
   property.mSelector = kAudioObjectPropertyName;
   result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &cfname );
   if ( result != noErr ) {
@@ -2250,16 +2254,18 @@ bool RtApiCore :: probeDeviceInfo( AudioDeviceID id, RtAudio::DeviceInfo& info )
     return false;
   }
 
-  length = CFStringGetLength(cfname);
-  char *name = (char *)malloc(length * 3 + 1);
+  if ( cfname != NULL ) {
+    long length = CFStringGetLength(cfname);
+    char *name = (char *)malloc(length * 3 + 1);
 #if defined( UNICODE ) || defined( _UNICODE )
-  CFStringGetCString(cfname, name, length * 3 + 1, kCFStringEncodingUTF8);
+    const bool converted = CFStringGetCString(cfname, name, length * 3 + 1, kCFStringEncodingUTF8);
 #else
-  CFStringGetCString(cfname, name, length * 3 + 1, CFStringGetSystemEncoding());
+    const bool converted = CFStringGetCString(cfname, name, length * 3 + 1, CFStringGetSystemEncoding());
 #endif
-  info.name.append( (const char *)name, strlen(name) );
-  CFRelease( cfname );
-  free(name);
+    if ( converted ) info.name.append( (const char *)name, strlen(name) );
+    CFRelease( cfname );
+    free(name);
+  }
 
   // Get the persistent identifier.  A device without one is still usable.
   info.uid.clear();

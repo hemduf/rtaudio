@@ -2,13 +2,15 @@
 /*
   coreprocess.cpp
 
-  Tests that RtAudio leaves the CoreAudio settings
+  Tests that a CoreAudio device without a name can
+  be listed, and that RtAudio leaves the settings
   of the process and of the devices as they were:
   a device that a stream had for itself is given
   back, and with RTAUDIO_NO_GLOBAL_CHANGES the run
-  loop of the system stays the same. No device is used: the functions below take
-  the place of those of the system, so the source of
-  the library is included here.
+  loop of the system stays the same. No device is
+  used: the functions below take the place of those
+  of the system, so the source of the library is
+  included here.
 */
 /******************************************/
 
@@ -40,6 +42,7 @@ struct Device {
 static const pid_t OTHER = 1; // another process
 static Device devices[2];
 static UInt32 fails = 0;      // the property that cannot be read
+static UInt32 empty = 0;      // the one that has no text, without an error
 static bool procFails = false;
 static int runLoops = 0;      // how often the run loop was set
 static Float64 rate = 48000;
@@ -50,7 +53,7 @@ static void reset()
 {
   devices[0] = Device{ 101, "speaker", -1, false, false, 0, false };
   devices[1] = Device{ 102, "headphones", -1, false, false, 0, false };
-  fails = 0;
+  fails = empty = 0;
   procFails = false;
 }
 
@@ -95,7 +98,7 @@ OSStatus AudioObjectGetPropertyData( AudioObjectID id, const AudioObjectProperty
   case kAudioObjectPropertyManufacturer:
   case kAudioObjectPropertyName:
   case kAudioDevicePropertyDeviceUID:
-    *(CFStringRef *) data = CFStringCreateWithCString( NULL, device->name, kCFStringEncodingUTF8 );
+    *(CFStringRef *) data = property->mSelector == empty ? NULL : CFStringCreateWithCString( NULL, device->name, kCFStringEncodingUTF8 );
     return noErr;
   case kAudioDevicePropertyStreamConfiguration: {
     AudioBufferList *list = (AudioBufferList *) data;
@@ -302,6 +305,37 @@ static void testExclusive()
   CHECK( free( 0 ) );
 }
 
+static void testNames()
+{
+  const struct { UInt32 empty; const char *name, *uid; } cases[] = {
+    { 0, "speaker: speaker", "speaker" }, { kAudioObjectPropertyManufacturer, "speaker", "speaker" },
+    { kAudioObjectPropertyName, "speaker: ", "speaker" }, { kAudioDevicePropertyDeviceUID, "speaker: speaker", "" } };
+  for ( const auto &one : cases ) {
+    reset();
+    empty = one.empty;
+    RtAudio audio( RtAudio::MACOSX_CORE, onError );
+    const std::vector<unsigned int> ids = audio.getDeviceIds();
+    CHECK( ids.size() == 2 );
+    if ( ids.empty() ) continue;
+    CHECK( audio.getDeviceInfo( ids[0] ).name == one.name );
+    CHECK( audio.getDeviceInfo( ids[0] ).uid == one.uid );
+  }
+
+  // Characters that the encoding of the system does not have, if it is not UTF-8.
+  reset();
+  devices[0].name = "\xe9\x9f\xb3";
+  RtAudio audio( RtAudio::MACOSX_CORE, onError );
+  const std::vector<unsigned int> ids = audio.getDeviceIds();
+  CHECK( ids.size() == 2 );
+  if ( ids.empty() ) return;
+#if defined( UNICODE ) || defined( _UNICODE )
+  CHECK( audio.getDeviceInfo( ids[0] ).name == "\xe9\x9f\xb3: \xe9\x9f\xb3" );
+#else
+  CHECK( audio.getDeviceInfo( ids[0] ).name == ": " || CFStringGetSystemEncoding() != kCFStringEncodingMacRoman );
+#endif
+  CHECK( audio.getDeviceInfo( ids[0] ).uid == "\xe9\x9f\xb3" );
+}
+
 static void testRunLoop()
 {
   reset();
@@ -346,6 +380,7 @@ static void testRunLoop()
 
 int main( void )
 {
+  testNames();
   testExclusive();
   testRunLoop();
   std::cout << ( failures ? "coreprocess: FAILED" : "coreprocess: passed" ) << std::endl;
