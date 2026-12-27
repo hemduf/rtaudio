@@ -881,6 +881,17 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     This function can be used to get a detailed error message when a
     non-zero RtAudioErrorType is returned by a function. This is the
     same message sent to the user-provided errorCallback function.
+
+    The returned string never changes, and exists as long as this
+    object. So any thread can read it at any time, but call this
+    function again after each error: a reference that was kept has the
+    old message.
+
+    Do not call it in an audio callback or in an error callback that
+    runs on the audio thread. It allocates memory and can wait there. The
+    error callback has the message as its argument, and always gets it.
+    If another thread has an error at the same moment, a message of the
+    audio thread can be missing here.
   */
   const std::string &getErrorText(void);
 
@@ -981,6 +992,16 @@ class RTAUDIO_DLL_PUBLIC RtAudio
   unsigned int getStreamSampleRate( void );
 
   //! Set a client-defined function that will be invoked when an error or warning occurs.
+  /*!
+    An error on the audio thread calls it on that thread. RtAudio
+    allocates no memory for it there, and a message of more than 500
+    characters is cut. Without such a function the message is written to
+    std::cerr, also on the audio thread, which can wait for that. Another
+    thread can call this function at any
+    moment. A call that has already begun then goes on with the old
+    function, which is freed later: by the next call of this function, or
+    with this object.
+  */
   void setErrorCallback( RtAudioErrorCallback errorCallback );
 
   //! Specify whether warning messages should be output or not.
@@ -1147,7 +1168,7 @@ public:
   virtual RtAudioErrorType stopStream( void ) = 0;
   virtual RtAudioErrorType abortStream( void ) = 0;
   bool waitForCallbackEnd( unsigned int milliseconds );
-  const std::string &getErrorText(void) const { return errorText_; }
+  const std::string &getErrorText(void) const;
   long getStreamLatency( void );
   long getStreamOutputLatency( void ) const { return ( stream_.mode == OUTPUT || stream_.mode == DUPLEX ) ? (long) stream_.latency[0] : 0; }
   long getStreamInputLatency( void ) const { return ( stream_.mode == INPUT || stream_.mode == DUPLEX ) ? (long) stream_.latency[1] : 0; }
@@ -1168,6 +1189,38 @@ protected:
   class CallbackScope;
   class RunScope;
   class TimesScope;
+  struct ErrorTexts;
+
+  // The message that this thread prepares, in parts. No other thread uses it.
+  // On the audio thread it has reserved memory, and what is too long is cut.
+  class ErrorStream {
+  public:
+    explicit ErrorStream( ErrorTexts &texts ) : texts_( texts ) {}
+    ErrorStream &operator<<( const char *text );
+    ErrorStream &operator<<( const std::string &text );
+    ErrorStream &operator<<( int number ) { return *this << (long long) number; }
+    ErrorStream &operator<<( unsigned int number ) { return *this << (long long) number; }
+    ErrorStream &operator<<( long long number );
+    const std::string &str() const;
+
+  private:
+    ErrorTexts &texts_;
+  };
+
+  // The message of this thread, until error() has reported it. Each new one is
+  // also kept for getErrorText().
+  class ErrorText {
+  public:
+    explicit ErrorText( ErrorTexts &texts ) : texts_( texts ) {}
+    ErrorText &operator=( const char *text );
+    ErrorText &operator=( const std::string &text );
+    operator const std::string &() const;
+    bool empty() const;
+    void clear(); // also the stream. For a message that error() does not get.
+
+  private:
+    ErrorTexts &texts_;
+  };
 
   static const unsigned int MAX_SAMPLE_RATES;
   static const unsigned int SAMPLE_RATES[];
@@ -1237,10 +1290,10 @@ protected:
   typedef float Float32;
   typedef double Float64;
 
-  std::ostringstream errorStream_;
-  std::string errorText_;
-  RtAudioErrorCallback errorCallback_;
-  bool showWarnings_;
+  std::shared_ptr<ErrorTexts> errorTexts_;
+  ErrorStream errorStream_;
+  ErrorText errorText_;
+  std::atomic<bool> showWarnings_;
   std::vector<RtAudio::DeviceInfo> deviceList_;
   unsigned int currentDeviceId_;
   RtApiStream stream_;

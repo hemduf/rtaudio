@@ -74,7 +74,7 @@ template <typename Condition> static bool waitFor( Condition condition, double s
   return true;
 }
 
-static int failures = 0;
+static std::atomic<int> failures( 0 );
 #define CHECK( condition ) \
   do { if ( !( condition ) ) { failures++; std::cout << "FAILED, line " << __LINE__ << ": " #condition << std::endl; } } while ( 0 )
 
@@ -93,6 +93,7 @@ int main( int argc, char *argv[] )
   Events events;
   RtAudio audio( RtAudio::UNSPECIFIED, [&events]( RtAudioErrorType type, const std::string &text ) {
     std::cout << "error callback, type " << type << ": " << text << std::endl;
+    CHECK( !text.empty() );
     if ( type != RTAUDIO_DEVICE_DISCONNECT ) { events.others++; return; }
     events.insideAtReport = events.inside > 0;
     events.reporter = std::this_thread::get_id();
@@ -138,8 +139,9 @@ int main( int argc, char *argv[] )
   const RtAudioErrorType opened = audio.openStream( output ? &parameters : NULL, input ? &inputParameters : NULL, RTAUDIO_FLOAT32,
                                                     48000, &frames, silence, &events );
   if ( mode == "open" && opened != RTAUDIO_NO_ERROR ) {
-    std::cout << "openStream() has told it" << std::endl << ( audio.isStreamOpen() ? "failed" : "passed" ) << std::endl;
-    return audio.isStreamOpen() ? 1 : 0;
+    CHECK( !audio.isStreamOpen() );
+    std::cout << "openStream() has told it" << std::endl << ( failures ? "failed" : "passed" ) << std::endl;
+    return failures ? 1 : 0;
   }
   CHECK( opened == RTAUDIO_NO_ERROR );
   if ( failures ) return 1;
