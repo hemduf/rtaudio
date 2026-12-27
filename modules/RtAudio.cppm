@@ -6,6 +6,7 @@ export module rt.audio;
 
 export namespace rt::audio {
     using rt::audio::RtAudioFormat;
+    using rt::audio::RtAudioInstanceFlags;
     using rt::audio::RtAudioStreamFlags;
     using rt::audio::RtAudioStreamStatus;
     using rt::audio::RtAudioCallback;

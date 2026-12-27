@@ -81,6 +81,15 @@ typedef unsigned int rtaudio_stream_flags_t;
 #define RTAUDIO_FLAGS_WEB_AUDIO_EXTERNAL_GRAPH 0x40
 #endif
 
+/*! \typedef typedef unsigned int rtaudio_instance_flags_t;
+    \brief Flags for rtaudio_create_with_flags().  See \ref RtAudioInstanceFlags.
+
+    - \e RTAUDIO_FLAGS_NO_GLOBAL_CHANGES: Leave some settings of the process and the user alone.
+*/
+typedef unsigned int rtaudio_instance_flags_t;
+
+#define RTAUDIO_FLAGS_NO_GLOBAL_CHANGES 0x1
+
 /*! \typedef typedef unsigned long rtaudio_stream_status_t;
     \brief RtAudio stream status (over- or underflow) flags.
 
@@ -240,6 +249,10 @@ RTAUDIOAPI rtaudio_error_t rtaudio_error_type(rtaudio_t audio);
 
 //! Create an instance of struct rtaudio.
 RTAUDIOAPI rtaudio_t rtaudio_create(rtaudio_api_t api);
+
+//! Create an instance of struct rtaudio with flags.  A plug-in or a
+//! library passes RTAUDIO_FLAGS_NO_GLOBAL_CHANGES.
+RTAUDIOAPI rtaudio_t rtaudio_create_with_flags(rtaudio_api_t api, rtaudio_instance_flags_t flags);
 
 //! Free an instance of struct rtaudio.
 RTAUDIOAPI void rtaudio_destroy(rtaudio_t audio);

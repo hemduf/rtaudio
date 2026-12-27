@@ -257,12 +257,13 @@ static void setTime( bool &has, unsigned long long &time, unsigned long long sys
 
 #include <CoreAudio/AudioHardware.h>
 #include <CoreAudio/HostTime.h>
+#include <map>
 
 class RtApiCore: public RtApi
 {
 public:
 
-  RtApiCore();
+  explicit RtApiCore( RtAudioInstanceFlags flags );
   ~RtApiCore();
   RtAudio::Api getCurrentApi( void ) override { return RtAudio::MACOSX_CORE; }
   unsigned int getDefaultOutputDevice( void ) override;
@@ -313,7 +314,7 @@ class RtApiJack: public RtApi
 {
 public:
 
-  RtApiJack();
+  explicit RtApiJack( RtAudioInstanceFlags flags );
   ~RtApiJack();
   RtAudio::Api getCurrentApi( void ) override { return RtAudio::UNIX_JACK; }
   void closeStream( void ) override;
@@ -497,7 +498,8 @@ public:
 class RtApiPulse: public RtApi
 {
 public:
-  RtApiPulse() { usesWorker_ = true; }
+  explicit RtApiPulse( RtAudioInstanceFlags flags )
+    : connectFlags_( flags & RTAUDIO_NO_GLOBAL_CHANGES ? PA_CONTEXT_NOAUTOSPAWN : PA_CONTEXT_NOFLAGS ) { usesWorker_ = true; }
   ~RtApiPulse();
   RtAudio::Api getCurrentApi() override { return RtAudio::LINUX_PULSE; }
   void closeStream( void ) override;
@@ -518,6 +520,7 @@ public:
   };
 
  private:
+  const pa_context_flags_t connectFlags_; // whether a server may be started
   std::vector< PaDeviceInfo > paDeviceList_;
   void updateDevices( const struct PaDeviceProbeInfo &probed );
 
@@ -921,12 +924,13 @@ RtAudio::Api RtAudio :: getCompiledApiByDisplayName( const std::string &name )
   return RtAudio::UNSPECIFIED;
 }
 
-void RtAudio :: openRtApi( RtAudio::Api api, const RtAudioErrorCallback& errorCallback )
+void RtAudio :: openRtApi( RtAudio::Api api, const RtAudioErrorCallback& errorCallback, RtAudioInstanceFlags flags )
 {
   rtapi_.reset();
+  (void) flags; // not all APIs have a use for them
 #if defined(__UNIX_JACK__)
   if ( api == UNIX_JACK )
-    rtapi_.reset(new RtApiJack());
+    rtapi_.reset(new RtApiJack( flags ));
 #endif
 #if defined(__LINUX_ALSA__)
   if ( api == LINUX_ALSA )
@@ -934,7 +938,7 @@ void RtAudio :: openRtApi( RtAudio::Api api, const RtAudioErrorCallback& errorCa
 #endif
 #if defined(__LINUX_PULSE__)
   if ( api == LINUX_PULSE )
-    rtapi_.reset(new RtApiPulse());
+    rtapi_.reset(new RtApiPulse( flags ));
 #endif
 #if defined(__LINUX_OSS__)
   if ( api == LINUX_OSS )
@@ -958,7 +962,7 @@ void RtAudio :: openRtApi( RtAudio::Api api, const RtAudioErrorCallback& errorCa
 #endif
 #if defined(__MACOSX_CORE__)
   if ( api == MACOSX_CORE )
-    rtapi_.reset(new RtApiCore());
+    rtapi_.reset(new RtApiCore( flags ));
 #endif
 #if defined(__RTAUDIO_DUMMY__)
   if ( api == RTAUDIO_DUMMY )
@@ -974,6 +978,11 @@ void RtAudio :: openRtApi( RtAudio::Api api, const RtAudioErrorCallback& errorCa
 }
 
 RtAudio :: RtAudio( RtAudio::Api api, RtAudioErrorCallback&& errorCallback )
+  : RtAudio( api, std::move( errorCallback ), 0 )
+{
+}
+
+RtAudio :: RtAudio( RtAudio::Api api, RtAudioErrorCallback&& errorCallback, RtAudioInstanceFlags flags )
 {
   rtapi_ = 0;
 
@@ -981,7 +990,7 @@ RtAudio :: RtAudio( RtAudio::Api api, RtAudioErrorCallback&& errorCallback )
   if ( api != UNSPECIFIED ) {
     // Attempt to open the specified API.  Any error callback is
     // installed by openRtApi() as soon as the API object is created.
-    openRtApi( api, errorCallback );
+    openRtApi( api, errorCallback, flags );
 
     if ( rtapi_ ) {
       return;
@@ -1001,7 +1010,7 @@ RtAudio :: RtAudio( RtAudio::Api api, RtAudioErrorCallback&& errorCallback )
   std::vector< RtAudio::Api > apis;
   getCompiledApi( apis );
   for ( unsigned int i=0; i<apis.size(); i++ ) {
-    openRtApi( apis[i], errorCallback );
+    openRtApi( apis[i], errorCallback, flags );
     if ( rtapi_ && (rtapi_->getDeviceNames()).size() > 0 )
       break;
   }
@@ -1890,6 +1899,79 @@ struct CoreQueue {
   }
 };
 
+#if defined( MAC_OS_VERSION_12_0 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_12_0 )
+  #define KAUDIOOBJECTPROPERTYELEMENT kAudioObjectPropertyElementMain
+#else
+  #define KAUDIOOBJECTPROPERTYELEMENT kAudioObjectPropertyElementMaster // deprecated with macOS 12
+#endif
+
+// Exclusive access to a device belongs to the whole process. This counts the
+// streams that want it, and gives the device back with the last one. A device
+// that the application has taken by itself is left alone.
+class CoreHog {
+public:
+  CoreHog() : id_( kAudioObjectUnknown ) {}
+  CoreHog( const CoreHog & ) = delete;
+  CoreHog &operator=( const CoreHog & ) = delete;
+  ~CoreHog()
+  {
+    if ( id_ == kAudioObjectUnknown ) return;
+    std::lock_guard<std::mutex> lock( mutex() );
+    std::map<AudioDeviceID, unsigned int>::iterator user = users().find( id_ );
+    if ( --user->second > 0 ) return;
+    users().erase( user );
+    pid_t owner = -1;
+    if ( get( id_, owner ) == noErr && owner == getpid() ) set( id_, -1 );
+  }
+
+  OSStatus take( AudioDeviceID id )
+  {
+    std::lock_guard<std::mutex> lock( mutex() );
+    pid_t owner = -1;
+    OSStatus result = get( id, owner );
+    if ( result != noErr ) return result;
+    if ( owner != getpid() ) {
+      result = set( id, getpid() );
+      if ( result != noErr ) return result;
+      if ( get( id, owner ) == noErr && owner != -1 && owner != getpid() ) return noErr; // another process keeps it
+    }
+    else if ( users().count( id ) == 0 ) return noErr; // the application has it
+    users()[id]++;
+    id_ = id;
+    return noErr;
+  }
+
+  void swap( CoreHog &other ) { std::swap( id_, other.id_ ); }
+
+private:
+  AudioDeviceID id_;
+
+  // These stay to the end, for a stream that the end of the program closes.
+  static std::mutex &mutex() { static std::mutex &object = *new std::mutex; return object; }
+  static std::map<AudioDeviceID, unsigned int> &users()
+  {
+    static std::map<AudioDeviceID, unsigned int> &object = *new std::map<AudioDeviceID, unsigned int>;
+    return object;
+  }
+
+  static AudioObjectPropertyAddress address()
+  {
+    AudioObjectPropertyAddress property = { kAudioDevicePropertyHogMode, kAudioObjectPropertyScopeGlobal, KAUDIOOBJECTPROPERTYELEMENT };
+    return property;
+  }
+  static OSStatus get( AudioDeviceID id, pid_t &owner )
+  {
+    UInt32 dataSize = sizeof( owner );
+    const AudioObjectPropertyAddress property = address();
+    return AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &owner );
+  }
+  static OSStatus set( AudioDeviceID id, pid_t owner )
+  {
+    const AudioObjectPropertyAddress property = address();
+    return AudioObjectSetPropertyData( id, &property, 0, NULL, sizeof( owner ), &owner );
+  }
+};
+
 // A structure to hold various information related to the CoreAudio API
 // implementation.
 struct CoreHandle {
@@ -1912,6 +1994,7 @@ struct CoreHandle {
   dispatch_queue_t queue; // runs the listeners, one at a time
   AudioObjectPropertyListenerBlock xrunListener[2];
   AudioObjectPropertyListenerBlock disconnectListener[2];
+  CoreHog hog[2];         // the devices that the stream has for itself
 
   CoreHandle()
     :deviceBuffer(0), drainCounter(0), internalDrain(false), drainHandled(false), shared(new CoreShared), broken(false), brokenInput(WHOLE), begun(false), queue(0)
@@ -1926,15 +2009,10 @@ struct CoreHandle {
   CoreGap &gapOfInput( bool duplex ) { return duplex && id[0] != id[1] ? queued.broken : brokenInput; }
 };
 
-#if defined( MAC_OS_VERSION_12_0 ) && ( MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_12_0 )
-  #define KAUDIOOBJECTPROPERTYELEMENT kAudioObjectPropertyElementMain
-#else
-  #define KAUDIOOBJECTPROPERTYELEMENT kAudioObjectPropertyElementMaster // deprecated with macOS 12
-#endif
-
-RtApiCore:: RtApiCore()
+RtApiCore:: RtApiCore( RtAudioInstanceFlags flags )
 {
   usesWorker_ = true;
+  if ( flags & RTAUDIO_NO_GLOBAL_CHANGES ) return;
 #if defined( AVAILABLE_MAC_OS_X_VERSION_10_6_AND_LATER )
   // This is a largely undocumented but absolutely necessary
   // requirement starting with OS-X 10.6.  If not called, queries and
@@ -2136,9 +2214,10 @@ void RtApiCore :: probeDevices( void )
 
 bool RtApiCore :: probeDeviceInfo( AudioDeviceID id, RtAudio::DeviceInfo& info )
 {
-  // Get the device name.
+  // Get the device name.  A driver can say that there is no error and give no
+  // text, and the encoding of the system does not have all characters.
   info.name.erase();
-  CFStringRef cfname;
+  CFStringRef cfname = NULL;
   UInt32 dataSize = sizeof( CFStringRef );
   AudioObjectPropertyAddress property = { kAudioObjectPropertyManufacturer,
                                           kAudioObjectPropertyScopeGlobal,
@@ -2151,18 +2230,21 @@ bool RtApiCore :: probeDeviceInfo( AudioDeviceID id, RtAudio::DeviceInfo& info )
     return false;
   }
 
-  long length = CFStringGetLength(cfname);
-  char *mname = (char *)malloc(length * 3 + 1);
+  if ( cfname != NULL ) {
+    long length = CFStringGetLength(cfname);
+    char *mname = (char *)malloc(length * 3 + 1);
 #if defined( UNICODE ) || defined( _UNICODE )
-  CFStringGetCString(cfname, mname, length * 3 + 1, kCFStringEncodingUTF8);
+    const bool converted = CFStringGetCString(cfname, mname, length * 3 + 1, kCFStringEncodingUTF8);
 #else
-  CFStringGetCString(cfname, mname, length * 3 + 1, CFStringGetSystemEncoding());
+    const bool converted = CFStringGetCString(cfname, mname, length * 3 + 1, CFStringGetSystemEncoding());
 #endif
-  info.name.append( (const char *)mname, strlen(mname) );
-  info.name.append( ": " );
-  CFRelease( cfname );
-  free(mname);
+    if ( converted ) info.name.append( (const char *)mname, strlen(mname) );
+    info.name.append( ": " );
+    CFRelease( cfname );
+    free(mname);
+  }
 
+  cfname = NULL;
   property.mSelector = kAudioObjectPropertyName;
   result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &cfname );
   if ( result != noErr ) {
@@ -2172,16 +2254,18 @@ bool RtApiCore :: probeDeviceInfo( AudioDeviceID id, RtAudio::DeviceInfo& info )
     return false;
   }
 
-  length = CFStringGetLength(cfname);
-  char *name = (char *)malloc(length * 3 + 1);
+  if ( cfname != NULL ) {
+    long length = CFStringGetLength(cfname);
+    char *name = (char *)malloc(length * 3 + 1);
 #if defined( UNICODE ) || defined( _UNICODE )
-  CFStringGetCString(cfname, name, length * 3 + 1, kCFStringEncodingUTF8);
+    const bool converted = CFStringGetCString(cfname, name, length * 3 + 1, kCFStringEncodingUTF8);
 #else
-  CFStringGetCString(cfname, name, length * 3 + 1, CFStringGetSystemEncoding());
+    const bool converted = CFStringGetCString(cfname, name, length * 3 + 1, CFStringGetSystemEncoding());
 #endif
-  info.name.append( (const char *)name, strlen(name) );
-  CFRelease( cfname );
-  free(name);
+    if ( converted ) info.name.append( (const char *)name, strlen(name) );
+    CFRelease( cfname );
+    free(name);
+  }
 
   // Get the persistent identifier.  A device without one is still usable.
   info.uid.clear();
@@ -2422,6 +2506,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
                                    RtAudioFormat format, unsigned int *bufferSize,
                                    RtAudio::StreamOptions *options )
 {
+  CoreHog hog; // until the stream has it
   AudioDeviceID id = 0;
   for ( unsigned int m=0; m<deviceList_.size(); m++ ) {
     if ( deviceList_[m].ID == deviceId ) {
@@ -2580,26 +2665,14 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   stream_.bufferSize = *bufferSize;
   stream_.nBuffers = 1;
 
-  // Try to set "hog" mode ... it's not clear to me this is working.
+  // Try to get exclusive access.  It is given back at the end of this
+  // function if the stream does not open.
   if ( options && options->flags & RTAUDIO_HOG_DEVICE ) {
-    pid_t hog_pid;
-    dataSize = sizeof( hog_pid );
-    property.mSelector = kAudioDevicePropertyHogMode;
-    result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &hog_pid );
+    result = hog.take( id );
     if ( result != noErr ) {
-      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") getting 'hog' state!";
+      errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting 'hog' state!";
       errorText_ = errorStream_.str();
       return FAILURE;
-    }
-
-    if ( hog_pid != getpid() ) {
-      hog_pid = getpid();
-      result = AudioObjectSetPropertyData( id, &property, 0, NULL, dataSize, &hog_pid );
-      if ( result != noErr ) {
-        errorStream_ << "RtApiCore::probeDeviceOpen: system error (" << getErrorCode( result ) << ") setting 'hog' state!";
-        errorText_ = errorStream_.str();
-        return FAILURE;
-      }
     }
   }
 
@@ -2631,6 +2704,11 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     while ( reportedRate != nominalRate ) {
       microCounter += 5000;
       if ( microCounter > 2000000 ) break;
+      // The system may tell the new rate on the run loop of the main thread
+      // (see RTAUDIO_NO_GLOBAL_CHANGES), which waits here.  In this mode only
+      // the events of the audio system are handled.
+      if ( microCounter > 100000 && pthread_main_np() )
+        CFRunLoopRunInMode( CFSTR( kAudioHardwareRunLoopMode ), 0, false );
       usleep( 5000 );
       result = AudioObjectGetPropertyData( id, &property, 0, NULL, &dataSize, &reportedRate );
     }
@@ -2795,6 +2873,7 @@ bool RtApiCore :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
   handle->iStream[mode] = firstStream;
   handle->nStreams[mode] = streamCount;
   handle->id[mode] = id;
+  handle->hog[mode].swap( hog );
   updateLatency( mode );
   try {
     handle->blocks.setup( mode == INPUT ? 1 : 0, firstStream, streamSizes, *bufferSize, sampleRate );
@@ -3678,12 +3757,14 @@ std::string escapeJackPortRegex(std::string &str)
 static void jackSilentError( const char * ) {};
 #endif
 
-RtApiJack :: RtApiJack()
+RtApiJack :: RtApiJack( RtAudioInstanceFlags flags )
     :shouldAutoconnect_(true) {
   usesWorker_ = true;
 #if !defined(__RTAUDIO_DEBUG__)
   // Turn off Jack's internal error reporting.
-  jack_set_error_function( &jackSilentError );
+  if ( !( flags & RTAUDIO_NO_GLOBAL_CHANGES ) ) jack_set_error_function( &jackSilentError );
+#else
+  (void) flags;
 #endif
 }
 
@@ -4777,6 +4858,10 @@ void RtApiAsio :: probeDevices( void )
       info.name = driverNames.back();
       if ( probeDeviceInfo( info ) == false ) continue; // ignore if probe fails
       info.ID = currentDeviceId_++;  // arbitrary internal device ID
+      CLSID clsid; // the class of the driver, which stays when its name changes
+      OLECHAR text[40];
+      if ( drivers.asioGetDriverCLSID( (int) n, &clsid ) == 0 && StringFromGUID2( clsid, text, 40 ) > 0 )
+        for ( const OLECHAR *c=text; *c; c++ ) info.uid += (char) *c;
       deviceList_.push_back( info );
     }
   }
@@ -11820,11 +11905,11 @@ static const rtaudio_pa_format_mapping_t supported_sampleformats[] = {
 class PulseStream {
 public:
   // NULL if the server refuses the stream.
-  static PulseStream *open( const char *name, pa_stream_direction_t direction, const char *device,
+  static PulseStream *open( pa_context_flags_t contextFlags, const char *name, pa_stream_direction_t direction, const char *device,
                             const char *streamName, const pa_sample_spec &spec, const pa_buffer_attr *attributes )
   {
     PulseStream *stream = new PulseStream( spec );
-    if ( stream->connect( name, direction, device, streamName, attributes ) ) return stream;
+    if ( stream->connect( contextFlags, name, direction, device, streamName, attributes ) ) return stream;
     delete stream;
     return NULL;
   }
@@ -11974,14 +12059,14 @@ private:
   PulseStream( const PulseStream & );
   PulseStream &operator=( const PulseStream & );
 
-  bool connect( const char *name, pa_stream_direction_t direction, const char *device,
+  bool connect( pa_context_flags_t contextFlags, const char *name, pa_stream_direction_t direction, const char *device,
                 const char *streamName, const pa_buffer_attr *attributes )
   {
     direction_ = direction;
     if ( !( loop_ = pa_threaded_mainloop_new() ) ) return false;
     if ( !( context_ = pa_context_new( pa_threaded_mainloop_get_api( loop_ ), name ) ) ) return false;
     pa_context_set_state_callback( context_, contextChanged, this );
-    if ( pa_context_connect( context_, NULL, PA_CONTEXT_NOFLAGS, NULL ) < 0 ) return false;
+    if ( pa_context_connect( context_, NULL, contextFlags, NULL ) < 0 ) return false;
 
     Lock lock( loop_ );
     if ( pa_threaded_mainloop_start( loop_ ) < 0 ) return false;
@@ -12470,7 +12555,7 @@ void RtApiPulse :: probeDevices( void )
 
   pa_context_set_state_callback( context, rt_pa_context_state_callback, &paProbeInfo );
   
-  if (pa_context_connect( context, server, PA_CONTEXT_NOFLAGS, NULL ) < 0) {
+  if (pa_context_connect( context, server, connectFlags_, NULL ) < 0) {
     errorStream_ << "RtApiPulse::probeDevices: pa_context_connect() failed: "
       << pa_strerror(pa_context_errno(context));
     failed();
@@ -12674,7 +12759,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
     else
       buffer_attr.maxlength = bufferBytes * 4;
 
-    pah->s_rec = PulseStream::open( streamName.c_str(), PA_STREAM_RECORD, dev_input, "Record", ss, &buffer_attr );
+    pah->s_rec = PulseStream::open( connectFlags_, streamName.c_str(), PA_STREAM_RECORD, dev_input, "Record", ss, &buffer_attr );
     if ( !pah->s_rec ) {
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting input to PulseAudio server.";
       goto error;
@@ -12696,7 +12781,7 @@ bool RtApiPulse::probeDeviceOpen( unsigned int deviceId, StreamMode mode,
       attr_ptr = nullptr;
     }
 
-    pah->s_play = PulseStream::open( streamName.c_str(), PA_STREAM_PLAYBACK, dev_output, "Playback", ss, attr_ptr );
+    pah->s_play = PulseStream::open( connectFlags_, streamName.c_str(), PA_STREAM_PLAYBACK, dev_output, "Playback", ss, attr_ptr );
     if ( !pah->s_play ) {
       errorText_ = "RtApiPulse::probeDeviceOpen: error connecting output to PulseAudio server.";
       goto error;

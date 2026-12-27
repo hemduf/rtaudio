@@ -189,6 +189,11 @@ if (RTAUDIO_API_CORE)
     target_link_libraries(coregaps ${LINKLIBS})
     add_test(NAME coregaps COMMAND coregaps)
 
+    add_executable(coreprocess coreprocess.cpp)
+    target_compile_definitions(coreprocess PRIVATE __MACOSX_CORE__)
+    target_link_libraries(coreprocess ${LINKLIBS})
+    add_test(NAME coreprocess COMMAND coreprocess)
+
     # Only a tool for duplexclocks.sh.
     add_executable(corepipe corepipe.cpp)
     target_link_libraries(corepipe ${LINKLIBS})

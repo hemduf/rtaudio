@@ -150,6 +150,11 @@ static const RtAudioFormat RTAUDIO_FLOAT64 = 0x20; // Normalized between plus/mi
     If the RTAUDIO_HOG_DEVICE flag is set, RtAudio will attempt to
     open the input and/or output stream device(s) for exclusive use.
     Note that this is not possible with all supported audio APIs.
+    With CoreAudio, the whole process gets the device.  It is given
+    back when the last stream with this flag closes, except if the
+    application had taken it by itself.  Two copies of RtAudio in one
+    process do not know of each other: the copy that took the device
+    first also gives it back.
 
     If the RTAUDIO_SCHEDULE_REALTIME flag is set, RtAudio will attempt 
     to select realtime scheduling (round-robin) for the callback thread.
@@ -168,6 +173,39 @@ static const RtAudioStreamFlags RTAUDIO_HOG_DEVICE = 0x4;        // Attempt grab
 static const RtAudioStreamFlags RTAUDIO_SCHEDULE_REALTIME = 0x8; // Try to select realtime scheduling for callback thread.
 static const RtAudioStreamFlags RTAUDIO_ALSA_USE_DEFAULT = 0x10; // Use the "default" PCM device (ALSA only).
 static const RtAudioStreamFlags RTAUDIO_JACK_DONT_CONNECT = 0x20; // Do not automatically connect ports (JACK only).
+
+/*! \typedef typedef unsigned int RtAudioInstanceFlags;
+    \brief Flags for an instance of RtAudio, given to its constructor.
+
+    - \e RTAUDIO_NO_GLOBAL_CHANGES: Leave the three things below alone.
+
+    By default, an instance changes some things that belong to the whole
+    process or to the user.  This is right for an application, but a
+    plug-in or a library must leave them to its host.  If the
+    RTAUDIO_NO_GLOBAL_CHANGES flag is set:
+
+    - CoreAudio: The run loop on which the system tells what has changed
+      stays the same (\c kAudioHardwarePropertyRunLoop).  If nobody has
+      set it, it is the one of the main thread, which must run then.
+      If openStream() is called there and must wait for another sample
+      rate of the device, it lets the listeners run that were added to
+      CoreAudio without a queue, also those of the host.  They must not
+      use this instance then.  If the host has chosen the run loop of
+      another thread, do not call openStream() on that one.
+    - Jack: The function that gets the messages of the Jack library
+      stays the same (\c jack_set_error_function).  If nobody has set
+      it, the library prints them to stderr.
+    - PulseAudio: The PulseAudio library does not start a server.  If
+      none runs there are no devices, and a warning.  The system can
+      still start one by itself when a program connects.
+
+    A stream still changes its device as without the flag, for example
+    the sample rate.  Other APIs do not look at the flag: DirectSound
+    asks Windows for a finer timer, and ALSA gives back the
+    configuration that its library keeps.
+*/
+typedef unsigned int RtAudioInstanceFlags;
+static const RtAudioInstanceFlags RTAUDIO_NO_GLOBAL_CHANGES = 0x1; // Leave some settings of the process and the user alone.
 
 /*! \typedef typedef unsigned long RtAudioStreamStatus;
     \brief RtAudio stream status (over- or underflow) flags.
@@ -413,6 +451,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     - PipeWire: the name of the node (\c node.name). A card has one for each
       of its outputs and inputs, and each of them is a device here.
     - Jack: the name of the client that has the ports.
+    - ASIO: the class ID of the driver.
     - All others: empty, which means that there is no such identifier.
   */
   struct DeviceInfo {
@@ -472,6 +511,11 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     If the RTAUDIO_HOG_DEVICE flag is set, RtAudio will attempt to
     open the input and/or output stream device(s) for exclusive use.
     Note that this is not possible with all supported audio APIs.
+    With CoreAudio, the whole process gets the device.  It is given
+    back when the last stream with this flag closes, except if the
+    application had taken it by itself.  Two copies of RtAudio in one
+    process do not know of each other: the copy that took the device
+    first also gives it back.
 
     If the RTAUDIO_SCHEDULE_REALTIME flag is set, RtAudio will attempt 
     to select realtime scheduling (round-robin) for the callback thread.
@@ -563,6 +607,13 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     subsequently receive warning and error messages.
   */
   RtAudio( RtAudio::Api api=UNSPECIFIED, RtAudioErrorCallback&& errorCallback=0 );
+
+  //! A class constructor with flags for the instance.
+  /*!
+    Like the other constructor.  A plug-in or a library passes
+    RTAUDIO_NO_GLOBAL_CHANGES (see \ref RtAudioInstanceFlags).
+  */
+  RtAudio( RtAudio::Api api, RtAudioErrorCallback&& errorCallback, RtAudioInstanceFlags flags );
 
   //! The destructor.
   /*!
@@ -881,7 +932,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
 
  protected:
 
-  void openRtApi( RtAudio::Api api, const RtAudioErrorCallback& errorCallback = nullptr );
+  void openRtApi( RtAudio::Api api, const RtAudioErrorCallback& errorCallback = nullptr, RtAudioInstanceFlags flags = 0 );
   std::shared_ptr<RtApi> rtapi_;
 };
 
