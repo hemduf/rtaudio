@@ -451,6 +451,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     - PipeWire: the name of the node (\c node.name). A card has one for each
       of its outputs and inputs, and each of them is a device here.
     - Jack: the name of the client that has the ports.
+    - ASIO: the class ID of the driver.
     - All others: empty, which means that there is no such identifier.
   */
   struct DeviceInfo {

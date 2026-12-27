@@ -4858,6 +4858,10 @@ void RtApiAsio :: probeDevices( void )
       info.name = driverNames.back();
       if ( probeDeviceInfo( info ) == false ) continue; // ignore if probe fails
       info.ID = currentDeviceId_++;  // arbitrary internal device ID
+      CLSID clsid; // the class of the driver, which stays when its name changes
+      OLECHAR text[40];
+      if ( drivers.asioGetDriverCLSID( (int) n, &clsid ) == 0 && StringFromGUID2( clsid, text, 40 ) > 0 )
+        for ( const OLECHAR *c=text; *c; c++ ) info.uid += (char) *c;
       deviceList_.push_back( info );
     }
   }
