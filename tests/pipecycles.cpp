@@ -10,6 +10,13 @@
   the output, as with streamtimes.sh. A very low level
   is played.
 
+  The server can leave out an input when something is
+  connected, which the test itself does just after the
+  start. The time of the input jumps then, less waits
+  from there on, and the longer cycles need a gap, as
+  RtAudio.h says for getStreamLatency(). That says
+  nothing about this test, so the round is done again.
+
   usage: pipecycles [rate] [frames] [short] [rounds]
     rate, frames = of the stream (default = 44100, 480)
     short = the cycle of the other program (default = 128)
@@ -34,13 +41,16 @@ static const float LEVEL = 0.001f;
 typedef std::chrono::steady_clock Clock;
 
 struct Test {
-  std::atomic<long> heard, silences, longest, late;
+  RtAudio *audio;
+  std::atomic<long> heard, silences, longest, late, lost;
   std::atomic<unsigned int> most;   // the longest cycle, in frames of the stream
   std::atomic<bool> counts;
   long silent;
   unsigned int rate, before;
+  long calls;
+  unsigned long long time;          // of the last input, or 0
   Clock::time_point last;
-  Test() : heard( 0 ), silences( 0 ), longest( 0 ), late( 0 ), most( 0 ), counts( false ), silent( 0 ), rate( 0 ), before( 0 ) {}
+  Test() : audio( nullptr ), heard( 0 ), silences( 0 ), longest( 0 ), late( 0 ), lost( 0 ), most( 0 ), counts( false ), silent( 0 ), rate( 0 ), before( 0 ), calls( 0 ), time( 0 ) {}
 };
 
 static int callback( void *output, void *input, unsigned int frames, double, RtAudioStreamStatus, void *data )
@@ -52,7 +62,11 @@ static int callback( void *output, void *input, unsigned int frames, double, RtA
   // The computer has missed a cycle. That makes a gap which says nothing.
   const Clock::time_point now = Clock::now();
   const double cycles = std::chrono::duration<double>( now - test->last ).count() * test->rate / std::max( frames, test->before );
-  if ( test->before && test->counts && cycles > 1.7 ) test->late++;
+  if ( ++test->calls > 20 && cycles > 1.7 ) test->late++;
+  // More time from one input to the next than its frames last: one is lost.
+  const RtAudio::StreamTimestamps times = test->audio->getStreamTimestamps();
+  if ( times.hasInputTime && test->time && ( (double) times.inputTime - (double) test->time ) * 1e-9 * test->rate > 1.5 * test->before ) test->lost++;
+  test->time = times.hasInputTime ? times.inputTime : 0;
   test->last = now;
   test->before = frames;
   if ( !test->counts ) return 0;
@@ -82,12 +96,14 @@ int main( int argc, char *argv[] )
   const std::string few = argc > 3 ? argv[3] : "128";
   const int rounds = argc > 4 ? atoi( argv[4] ) : 4;
   int good = 0, failures = 0;
-  // A round in which the computer was late is done again, but not for ever.
+  // A round in which the computer was late, or an input was lost, is done again,
+  // but not for ever.
   for ( int i=0; i<3*rounds && good<rounds; i++ ) {
     Test test;
     test.rate = rate;
     if ( !force( few ) ) return 1;
     RtAudio audio( RtAudio::LINUX_PIPE );
+    test.audio = &audio;
     RtAudio::StreamParameters output, input;
     output.deviceId = audio.getDefaultOutputDevice();
     input.deviceId = audio.getDefaultInputDevice();
@@ -107,8 +123,8 @@ int main( int argc, char *argv[] )
     wait( 0.5 ); // streamtimes.sh must see that it is gone before the next one comes
     std::cout << rate << " Hz, " << size << " frames: cycles of " << first << ", then " << test.most << "; latency " << before << ", then " << after << "; "
               << test.heard << " frames heard, " << begun << " gaps before the change and " << test.silences - begun << " after it (at most "
-              << test.longest << " frames), " << test.late << " late callbacks" << std::endl;
-    if ( test.late ) continue;
+              << test.longest << " frames), " << test.late << " late callbacks, " << test.lost << " lost inputs" << std::endl;
+    if ( test.late || test.lost ) continue;
     good++;
     if ( begun || test.silences || test.heard < rate || test.most <= first ) {
       failures++;
