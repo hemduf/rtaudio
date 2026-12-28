@@ -13,8 +13,10 @@
   The server can leave out an input when something is
   connected, which the test itself does just after the
   start. If the reserve is shorter than four cycles,
-  nothing takes the place of that input, and the time of
-  the input jumps. The longer cycles need one gap then.
+  nothing takes the place of that input: the time of the
+  input jumps, and the latency is one cycle lower. The
+  longer cycles need one gap then, no longer than the
+  reserve.
 
   usage: pipecycles [rate] [frames] [short] [rounds]
     rate, frames = of the stream (default = 44100, 480)
@@ -124,7 +126,9 @@ int main( int argc, char *argv[] )
               << test.longest << " frames), " << test.late << " late callbacks, " << test.jumps << " inputs lost without silence" << std::endl;
     if ( test.late ) continue;
     good++;
-    const long allowed = test.jumps == 1 && 4 * first > test.most + 4 ? 1 : 0; // a cycle can be one frame longer with another rate
+    // A cycle can be one frame longer with another rate.
+    const bool lost = test.jumps && 4 * first > test.most + 4 && before + (long) first <= after + 8;
+    const long allowed = lost && test.longest <= after ? 1 : 0;
     if ( begun || test.silences > allowed || test.heard < rate || test.most <= first ) {
       failures++;
       std::cout << "  FAILED: " << ( test.silences ? "the sound has a gap" : test.heard < rate ? "the sound is not heard" : "the server did not make longer cycles" ) << std::endl;
