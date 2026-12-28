@@ -87,8 +87,9 @@ int main( int argc, char *argv[] )
   count = 0;
 
   callbackmemory_function *test = NULL;
+  void *library = NULL;
   if ( argc > 1 ) {
-    void *library = dlopen( argv[1], RTLD_NOW | RTLD_LOCAL );
+    library = dlopen( argv[1], RTLD_NOW | RTLD_LOCAL );
     if ( library ) test = (callbackmemory_function *) dlsym( library, "callbackmemory_run" );
     if ( !test ) {
       std::cout << "FAILED: " << dlerror() << std::endl;
@@ -100,7 +101,12 @@ int main( int argc, char *argv[] )
 #else
   else return EXIT_FAILURE;
 #endif
-  const int failures = test( watch, counted );
+  int failures = test( watch, counted );
+  // Nothing of the library may keep it in the memory, or a plug-in cannot be loaded again after a change.
+  if ( library && ( dlclose( library ) != 0 || dlopen( argv[1], RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD ) ) ) {
+    std::cout << "FAILED: the library is still loaded after it was closed" << std::endl;
+    failures++;
+  }
   std::cout << ( failures ? "FAILED" : "passed" ) << std::endl;
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

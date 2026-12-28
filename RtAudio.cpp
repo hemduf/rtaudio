@@ -165,14 +165,26 @@ struct CallbackThreads {
     void unlock() { locked.store( false, std::memory_order_release ); }
   };
 
-  // A program and its plug-in can both have this library in them, and macOS uses
-  // the inline functions of one of them for both. So the list is in such a function.
+  // A program and its plug-in can both have this library in them. All functions that
+  // use the list must find the same one then. macOS uses the inline functions of one
+  // of the two for both, so the list is in such a function there. Other systems treat
+  // it like each other name of the library. With GCC, a variable in an inline function
+  // would keep a plug-in in the memory for good.
+#if defined(__APPLE__)
   static List &all()
   {
     static List list;
     return list;
   }
+#else
+  static List list_;
+  static List &all() { return list_; }
+#endif
 };
+
+#if !defined(__APPLE__)
+CallbackThreads::List CallbackThreads :: list_;
+#endif
 
 CallbackThreads *CallbackThreads :: take()
 {
@@ -199,6 +211,8 @@ void CallbackThreads :: giveBack( CallbackThreads *threads )
   {
     List &list = all();
     std::lock_guard<List> lock( list );
+    // A thread that was ended in its callback has not done this, and its number can come again.
+    for ( std::atomic<std::thread::id> &thread : threads->thread ) thread = std::thread::id();
     threads->used = false;
     if ( --list.streams == 0 ) old = list.first.exchange( NULL );
   }
@@ -324,15 +338,16 @@ private:
 class RtApi::RunScope {
 public:
   RunScope( StreamGuard &guard, const std::atomic<StreamState> &state, unsigned long run, int slot = 0 )
-    : calling_( guard.calling[slot] ), thread_( guard.running->thread[slot] )
+    : calling_( guard.calling[slot] ), thread_( guard.running->thread[slot] ), self_( std::this_thread::get_id() )
   {
     calling_ = run;
     runs_ = state == STREAM_RUNNING && guard.run == run;
-    thread_ = std::this_thread::get_id();
+    thread_ = self_;
   }
   ~RunScope()
   {
-    thread_ = std::thread::id();
+    std::thread::id self = self_;
+    thread_.compare_exchange_strong( self, std::thread::id() ); // after a restart, another thread can be here
     calling_ = 0;
   }
   bool runs() const { return runs_; } // or nobody may call the callback of the user
@@ -342,6 +357,7 @@ private:
   RunScope &operator=( const RunScope & );
   std::atomic<unsigned long> &calling_;
   std::atomic<std::thread::id> &thread_;
+  const std::thread::id self_;
   bool runs_;
 };
 
