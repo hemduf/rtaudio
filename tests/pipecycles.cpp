@@ -12,10 +12,12 @@
 
   The server can leave out an input when something is
   connected, which the test itself does just after the
-  start. The time of the input jumps then, less waits
-  from there on, and the longer cycles need a gap, as
-  RtAudio.h says for getStreamLatency(). That says
-  nothing about this test, so the round is done again.
+  start. Less waits from there on, and the longer cycles
+  can need a gap, as RtAudio.h says for
+  getStreamLatency(). That says nothing about this test,
+  so the round is done again. Only the server can prove
+  it: the test looks at the buffers before RtAudio gets
+  them. An input that RtAudio loses is a failure.
 
   usage: pipecycles [rate] [frames] [short] [rounds]
     rate, frames = of the stream (default = 44100, 480)
@@ -27,6 +29,9 @@
 /******************************************/
 
 #include "RtAudio.h"
+
+#include <pipewire/pipewire.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <atomic>
@@ -40,17 +45,51 @@
 static const float LEVEL = 0.001f;
 typedef std::chrono::steady_clock Clock;
 
+// What the server gives to the input. RtAudio calls these functions, and they
+// call the ones of PipeWire.
+static std::atomic<pw_stream *> capture( nullptr );
+static std::atomic<long> lost( 0 );
+static std::atomic<unsigned int> streamRate( 0 );
+static double due = 0, shortest = 0; // when the next input begins, or 0, and the shortest one, in seconds
+
+extern "C" int pw_stream_connect( pw_stream *stream, enum pw_direction direction, uint32_t target, enum pw_stream_flags flags, const spa_pod **parameters, uint32_t count )
+{
+  static const auto original = reinterpret_cast<decltype( &pw_stream_connect )>( dlsym( RTLD_NEXT, "pw_stream_connect" ) );
+  if ( direction == PW_DIRECTION_INPUT ) {
+    due = 0;
+    capture = stream;
+  }
+  return original( stream, direction, target, flags, parameters, count );
+}
+
+extern "C" pw_buffer *pw_stream_dequeue_buffer( pw_stream *stream )
+{
+  static const auto original = reinterpret_cast<decltype( &pw_stream_dequeue_buffer )>( dlsym( RTLD_NEXT, "pw_stream_dequeue_buffer" ) );
+  pw_time time = {};
+  const bool known = stream == capture && pw_stream_get_time_n( stream, &time, sizeof( time ) ) == 0 && time.rate.denom;
+  pw_buffer *buffer = original( stream );
+  if ( !known || !buffer ) return buffer;
+  const spa_buffer &from = *buffer->buffer;
+  const double frames = from.datas[0].chunk->size / sizeof( float ) / ( from.n_datas > 1 ? 1 : 2 );
+  if ( !frames ) return buffer;
+  const double begin = (double) time.ticks * time.rate.num / time.rate.denom, length = frames / streamRate;
+  shortest = due ? std::min( shortest, length ) : length;
+  // More time than the last input lasts: there was none in between. If more than
+  // this one waits, RtAudio has not taken one that was there.
+  if ( due && begin - due > 0.5 * shortest && time.avail_buffers < 2 ) lost++;
+  due = begin + length;
+  return buffer;
+}
+
 struct Test {
-  RtAudio *audio;
-  std::atomic<long> heard, silences, longest, late, lost;
+  std::atomic<long> heard, silences, longest, late;
   std::atomic<unsigned int> most;   // the longest cycle, in frames of the stream
   std::atomic<bool> counts;
   long silent;
   unsigned int rate, before;
   long calls;
-  unsigned long long time;          // of the last input, or 0
   Clock::time_point last;
-  Test() : audio( nullptr ), heard( 0 ), silences( 0 ), longest( 0 ), late( 0 ), lost( 0 ), most( 0 ), counts( false ), silent( 0 ), rate( 0 ), before( 0 ), calls( 0 ), time( 0 ) {}
+  Test() : heard( 0 ), silences( 0 ), longest( 0 ), late( 0 ), most( 0 ), counts( false ), silent( 0 ), rate( 0 ), before( 0 ), calls( 0 ) {}
 };
 
 static int callback( void *output, void *input, unsigned int frames, double, RtAudioStreamStatus, void *data )
@@ -63,10 +102,6 @@ static int callback( void *output, void *input, unsigned int frames, double, RtA
   const Clock::time_point now = Clock::now();
   const double cycles = std::chrono::duration<double>( now - test->last ).count() * test->rate / std::max( frames, test->before );
   if ( ++test->calls > 20 && cycles > 1.7 ) test->late++;
-  // More time from one input to the next than its frames last: one is lost.
-  const RtAudio::StreamTimestamps times = test->audio->getStreamTimestamps();
-  if ( times.hasInputTime && test->time && ( (double) times.inputTime - (double) test->time ) * 1e-9 * test->rate > 1.5 * test->before ) test->lost++;
-  test->time = times.hasInputTime ? times.inputTime : 0;
   test->last = now;
   test->before = frames;
   if ( !test->counts ) return 0;
@@ -95,15 +130,16 @@ int main( int argc, char *argv[] )
   const unsigned int rate = argc > 1 ? (unsigned int) atoi( argv[1] ) : 44100, size = argc > 2 ? (unsigned int) atoi( argv[2] ) : 480;
   const std::string few = argc > 3 ? argv[3] : "128";
   const int rounds = argc > 4 ? atoi( argv[4] ) : 4;
-  int good = 0, failures = 0;
-  // A round in which the computer was late, or an input was lost, is done again,
-  // but not for ever.
+  int good = 0, failures = 0, wasLate = 0, wasLost = 0;
+  streamRate = rate;
+  // A round in which the computer was late, or the server left out an input, is
+  // done again, but not for ever.
   for ( int i=0; i<3*rounds && good<rounds; i++ ) {
     Test test;
     test.rate = rate;
+    lost = 0;
     if ( !force( few ) ) return 1;
     RtAudio audio( RtAudio::LINUX_PIPE );
-    test.audio = &audio;
     RtAudio::StreamParameters output, input;
     output.deviceId = audio.getDefaultOutputDevice();
     input.deviceId = audio.getDefaultInputDevice();
@@ -123,15 +159,19 @@ int main( int argc, char *argv[] )
     wait( 0.5 ); // streamtimes.sh must see that it is gone before the next one comes
     std::cout << rate << " Hz, " << size << " frames: cycles of " << first << ", then " << test.most << "; latency " << before << ", then " << after << "; "
               << test.heard << " frames heard, " << begun << " gaps before the change and " << test.silences - begun << " after it (at most "
-              << test.longest << " frames), " << test.late << " late callbacks, " << test.lost << " lost inputs" << std::endl;
-    if ( test.late || test.lost ) continue;
+              << test.longest << " frames), " << test.late << " late callbacks, " << lost << " inputs left out by the server" << std::endl;
+    if ( test.late || lost ) {
+      ( lost ? wasLost : wasLate )++;
+      continue;
+    }
     good++;
     if ( begun || test.silences || test.heard < rate || test.most <= first ) {
       failures++;
       std::cout << "  FAILED: " << ( test.silences ? "the sound has a gap" : test.heard < rate ? "the sound is not heard" : "the server did not make longer cycles" ) << std::endl;
     }
   }
-  if ( good < rounds ) std::cout << "FAILED: the system was late too often to tell" << std::endl;
+  std::cout << good << " rounds count; done again: " << wasLost << " because the server left out an input, " << wasLate << " because the computer was late" << std::endl;
+  if ( good < rounds ) std::cout << "FAILED: too many rounds were done again to tell" << std::endl;
   std::cout << ( failures || good < rounds ? "failed" : "passed" ) << std::endl;
   return failures || good < rounds ? 1 : 0;
 }
