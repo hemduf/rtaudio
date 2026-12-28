@@ -1,0 +1,26 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 18
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04], v: [new, master], load: [0, 2] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null
+        set +e; mkdir -p b; D="-D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3)"
+        [ ${{matrix.v}} = master ] && cp base/RtAudio.cpp base/RtAudio.h .
+        for t in streamtimes streamchain formats pipecycles piperealtime; do g++ -std=c++11 -O2 -Wall -I. $D tests/$t.cpp RtAudio.cpp -o b/$t $L -lpthread -ldl || exit 1; done
+        for i in $(seq ${{matrix.load}}); do (while :; do :; done) & done
+        sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40
+        E=$((SECONDS+700)); i=0
+        while [ $SECONDS -lt $E ]; do i=$((i+1)); timeout 400 dbus-run-session -- tests/streamtimes.sh pipe b/streamtimes b/streamchain b/formats b/pipecycles b/piperealtime > o.txt 2>&1; echo "RESULT run $i exit $?"; grep -h 'the user may' o.txt | sort | uniq -c | sed 's/^/RT /'; grep 'FAILED' o.txt | cut -c1-120 | sort | uniq -c | sed 's/^/WHAT/'; done
+        # what the user names comes first, and a file that is not there is no failure
+        cat > one.sh <<'S'
+        export XDG_RUNTIME_DIR=$(mktemp -d); pipewire >/dev/null 2>&1 & sleep 1; wireplumber >/dev/null 2>&1 & sleep 2
+        pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=test.sink media.class=Audio/Sink object.linger=true audio.position=[FL FR] }" >/dev/null; sleep 1
+        echo "OWN client.conf:"; PIPEWIRE_CONFIG_NAME=client.conf timeout 60 b/piperealtime 2>&1 | sed 's/^/OWN /'
+        [ -e /usr/share/pipewire/client-rt.conf ] && sudo mv /usr/share/pipewire/client-rt.conf /tmp/; echo "OWN no file:"; timeout 60 b/piperealtime 2>&1 | sed 's/^/OWN /'
+        S
+        dbus-run-session -- bash one.sh; exit 0
