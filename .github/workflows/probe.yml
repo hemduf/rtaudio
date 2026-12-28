@@ -1,0 +1,19 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 18
+    strategy: { fail-fast: false, matrix: { include: [ {os: ubuntu-latest, a: 44100 480 128 160, n: 1}, {os: ubuntu-latest, a: 44100 480 128 160, n: 2}, {os: ubuntu-latest, a: 44100 480 128 160, n: 3}, {os: ubuntu-latest, a: 44100 480 128 160, n: 4}, {os: ubuntu-latest, a: 48000 480 128 160, n: 1}, {os: ubuntu-latest, a: 48000 480 128 160, n: 2}, {os: ubuntu-24.04, a: 44100 480 128 160, n: 1}, {os: ubuntu-24.04, a: 48000 480 128 160, n: 1} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null
+        set +e; mkdir -p b; D="-D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3)"
+        g++ -std=c++11 -O2 -Wall -Wextra -I. $D tests/pipecycles.cpp RtAudio.cpp -o b/pipecycles $L -lpthread -ldl || exit 1
+        printf '#!/bin/bash\nexec %s/b/pipecycles ${{matrix.a}}\n' $PWD > b/wrap; chmod +x b/wrap
+        sed 's/^  run test.sink test.source 0.1 0.1 $converted$//; s/^  formats test.sink.*$//; s/^  chain .*$//; s/timeout 100 "$cycles" 44100 480/timeout 660 "$cycles"/; s/^    timeout 100 "$cycles" 48000.*$//' tests/streamtimes.sh > tests/cyc.sh; chmod +x tests/cyc.sh; diff tests/streamtimes.sh tests/cyc.sh
+        sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40
+        timeout 800 dbus-run-session -- tests/cyc.sh pipe true true true $PWD/b/wrap > o.txt 2>&1; echo "RESULT exit $? $(pipewire --version | tail -1) rounds $(grep -c ' Hz, ' o.txt) failed $(grep -c 'FAILED:' o.txt) late $(grep ' Hz, ' o.txt | grep -vc ' 0 late') lost without silence $(grep ' Hz, ' o.txt | grep -vc ' 0 inputs lost') gaps before $(grep ' Hz, ' o.txt | grep -vc ' 0 gaps before') after $(grep ' Hz, ' o.txt | grep -vc 'and 0 after')"
+        grep -o 'latency [0-9]*, then [0-9]*' o.txt | sort | uniq -c | sort -rn | head -30 | sed 's/^/LAT /'
+        grep -v "^passed" o.txt | tail -1000; exit 0
