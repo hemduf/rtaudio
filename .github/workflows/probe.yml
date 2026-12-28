@@ -1,0 +1,30 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    strategy: { fail-fast: false, matrix: { api: [pulse], v: [none], load: [0, 8, 24], n: [1, 2, 3] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpulse-dev pulseaudio pulseaudio-utils libjack-jackd2-dev jackd2 >/dev/null
+        set +e; mkdir -p b
+        python3 - <<'P'
+        s=open('tests/streamtimes.cpp').read()
+        a="      if ( output ) checkSeries( *times, false, rate );\n"
+        assert s.count(a)==1
+        s=s.replace(a,'      const int was = failures;\n'+a)
+        b="      for ( const RtAudio::StreamTimestamps &stamp : times->stamps ) {\n"
+        assert s.count(b)==1
+        s=s.replace(b,'      { std::vector<double> g; for ( int i=1; i<COUNT; i++ ) g.push_back( ( times->called[i] - times->called[i-1] ) / 1e6 ); std::vector<double> t( g.begin() + COUNT / 3, g.end() ); std::sort( t.begin(), t.end() ); std::cout << "GAP " << ( output && input ? "duplex" : output ? "output" : "input" ) << " failed " << failures - was << " largest " << t[t.size()-1] << " " << t[t.size()-2] << " " << t[t.size()-3] << " first part " << *std::max_element( g.begin(), g.begin() + COUNT / 3 ) << std::endl; }\n'+b)
+        open('tests/streamtimes.cpp','w').write(s)
+        P
+        if [ ${{matrix.api}} = pulse ]; then D=-D__LINUX_PULSE__; L="-lpulse-simple -lpulse"; else D=-D__UNIX_JACK__; L=-ljack; fi
+        for t in streamtimes streamchain formats; do g++ -std=c++11 -O2 -I. $D tests/$t.cpp RtAudio.cpp -o b/$t $L -lpthread -ldl || exit 1; done
+        R=; [ ${{matrix.v}} = chrt ] && R="chrt -r 10"
+        for t in streamtimes streamchain formats; do printf '#!/bin/bash\nexec %s %s "$@"\n' "$R" $PWD/b/$t > b/w$t; chmod +x b/w$t; done
+        for i in $(seq ${{matrix.load}}); do (while :; do :; done) & done
+        [ ${{matrix.v}} = none ] || sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40
+        (sleep 20; ps -eLo cls,rtprio,ni,comm | grep -iE 'pulse|jack|stream|null|thread' | sort | uniq -c | sed 's/^/CLS/') &
+        for i in $(seq 5); do timeout 200 tests/streamtimes.sh ${{matrix.api}} $PWD/b/wstreamtimes $PWD/b/wstreamchain $PWD/b/wformats > o$i.txt 2>&1; echo "RESULT run $i exit $? $(grep -c FAILED o$i.txt)"; grep -B1 'FAILED,\|FAILED:' o$i.txt | cut -c1-260; grep '^GAP' o$i.txt; done; exit 0
