@@ -962,7 +962,7 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     and not less than the largest power of two in the buffer size that the
     stream has asked for, which the server counts in its own sample rate.
     When an input is lost, silence takes its place, if the reserve holds four
-    cycles or more: it takes that long to tell it from one that is late.
+    to 200 cycles: it takes that long to tell it from one that is late.
     Otherwise less waits from then on.  Silence also goes in when fewer frames
     wait than a cycle takes, because an input did not come, or came late, or
     because the server makes longer cycles than before.  Then the whole reserve
