@@ -1,0 +1,24 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 12
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04, ubuntu-22.04] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -yq libasound2-dev libpulse-dev libjack-jackd2-dev libpipewire-0.3-dev >/dev/null 2>&1
+        set +e; g++ --version | head -1; pkg-config --modversion libpipewire-0.3
+        python3 - <<'P'
+        s=open('RtAudio.cpp').read(); a='"rtaudio-" + std::to_string( getpid() ) + "-" + std::to_string( (uintptr_t)this )'
+        assert s.count(a)==1
+        s=s.replace('const std::string group = '+a+';','std::ostringstream groupText;\n  groupText << "rtaudio-" << getpid() << "-" << (uintptr_t)this;\n  const std::string group = groupText.str();')
+        open('fixed.cpp','w').write(s)
+        P
+        printf '#include <dlfcn.h>\n#include <stdio.h>\nint main(int c,char**v){void*h=dlopen(v[1],RTLD_NOW);if(!h){puts(dlerror());return 2;}dlclose(h);puts(dlopen(v[1],RTLD_LAZY|RTLD_NOLOAD)?"STAYS":"gone");}\n' > d.c; gcc d.c -o d -ldl; cp d.c dd.cpp; g++ -Wl,--no-as-needed dd.cpp -o dd -ldl
+        one() { n=$1-$2$3; case $1 in alsa) D=-D__LINUX_ALSA__ L=-lasound;; pulse) D=-D__LINUX_PULSE__ L="-lpulse-simple -lpulse";; jack) D=-D__UNIX_JACK__ L=-ljack;; dummy) D=-D__RTAUDIO_DUMMY__ L=;; pipe) D="-D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)" L=$(pkg-config --libs libpipewire-0.3);; oss) D=-D__LINUX_OSS__ L=;; esac
+          g++ -std=c++11 $3 -fPIC -shared -I. $D $2.cpp -o $n.so $L -lpthread 2> $n.err || { echo "RESULT $n BUILD"; grep -m2 error $n.err; return; }
+          echo "RESULT $n $(./d $PWD/$n.so) $(nm -D --defined-only $n.so | awk '$2=="u"{print $3}' | c++filt | tr '\n' ';' | cut -c1-300)"
+          LD_DEBUG=all ./d $PWD/$n.so 2>&1 | grep -i nodelete | sed "s/^ *[0-9]*:/WHY $n/" | head -4; LD_BIND_NOW=1 ./dd $PWD/$n.so | sed "s/^/CXXHOST $n /"; }
+        for a in alsa pulse jack pipe dummy; do for v in RtAudio fixed; do for o in -O0 -O2; do one $a $v $o & done; done; wait; done; exit 0
