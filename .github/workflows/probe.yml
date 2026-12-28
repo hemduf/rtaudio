@@ -1,0 +1,17 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    strategy: { fail-fast: false, matrix: { include: [ {v: new, load: 0}, {v: new, load: 8}, {v: new, load: 24}, {v: fault, load: 0} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpulse-dev pulseaudio pulseaudio-utils >/dev/null
+        set +e; mkdir -p b
+        [ ${{matrix.v}} = fault ] && { sed -i 's/if ( pah->s_play ) setTime( times.hasOutputTime, times.outputTime, pah->s_play->time(), 0 );/& times.outputTime += times.outputTime % 10000000;/' RtAudio.cpp; git diff --stat; }
+        for t in streamtimes streamchain formats; do g++ -std=c++11 -O2 -I. -D__LINUX_PULSE__ tests/$t.cpp RtAudio.cpp -o b/$t -lpulse-simple -lpulse -lpthread -ldl || exit 1; done
+        for i in $(seq ${{matrix.load}}); do (while :; do :; done) & done
+        E=$((SECONDS+600)); i=0
+        while [ $SECONDS -lt $E ]; do i=$((i+1)); timeout 390 tests/streamtimes.sh pulse b/streamtimes b/streamchain b/formats > o.txt 2>&1; echo "RESULT run $i exit $? again $(grep -c 'once more' o.txt)"; grep 'once more\|FAILED' o.txt | cut -c1-140 | sort | uniq -c | sed 's/^/WHAT/'; done; exit 0
