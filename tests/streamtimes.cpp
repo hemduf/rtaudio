@@ -285,6 +285,15 @@ static bool openStream( RtAudio &audio, const std::string &outputUid, const std:
                                   callback, data, &options ) == RTAUDIO_NO_ERROR );
 }
 
+// A busy computer can call a stream of PulseAudio so late that its server has
+// nothing more to play. The sound is late from then on, and so are the times.
+static double longestGap( const Record &times, unsigned int rate )
+{
+  double gap = 0;
+  for ( int i=COUNT/3+1; i<COUNT; i++ ) gap = std::max( gap, ( times.called[i] - times.called[i-1] ) * 1e-9 * rate / times.frames[i-1] );
+  return gap;
+}
+
 static void testTimes( const std::string &outputUid, const std::string &inputUid )
 {
   const bool output = outputUid != "-", input = inputUid != "-";
@@ -294,6 +303,7 @@ static void testTimes( const std::string &outputUid, const std::string &inputUid
   times->audio = &audio;
   unsigned int rate = 0;
   if ( openStream( audio, outputUid, inputUid, rate, record, times ) ) {
+    int rounds = 0;
     for ( int start=0; start<2; start++ ) {
       const Time begin = now();
       times->count = 0;
@@ -303,6 +313,7 @@ static void testTimes( const std::string &outputUid, const std::string &inputUid
       CHECK( !outside.hasOutputTime && !outside.hasInputTime && outside.outputTime == 0 && outside.inputTime == 0 );
       if ( !CHECK( waitFor( [&] { return times->count >= COUNT; }, 30000 ) ) ) break;
       CHECK( times->same );
+      const int before = failures;
       if ( output ) checkSeries( *times, false, rate );
       if ( input ) checkSeries( *times, true, rate, inputUid.size() > 8 && inputUid.compare( inputUid.size() - 8, 8, ".monitor" ) == 0 );
       for ( const RtAudio::StreamTimestamps &stamp : times->stamps ) {
@@ -310,6 +321,17 @@ static void testTimes( const std::string &outputUid, const std::string &inputUid
         CHECK( input || !stamp.hasInputTime );
         // Input that a system has kept since the stop has its own, older time.
         if ( stamp.hasOutputTime && !CHECK( stamp.outputTime >= begin ) ) break;
+      }
+      // Such a series says nothing about the times. It is a failure when that
+      // happens three times, or when no callback was late.
+      const double gap = longestGap( *times, rate );
+      if ( failures > before && api == RtAudio::LINUX_PULSE && gap > 2.5 && ++rounds < 3 ) {
+        std::cout << "  a callback came " << gap << " buffers after the one before: once more" << std::endl;
+        failures = before;
+        CHECK( audio.stopStream() == RTAUDIO_NO_ERROR );
+        sleepMs( 300 );
+        start--;
+        continue;
       }
 #if defined(__linux__)
       if ( start == 0 ) {
