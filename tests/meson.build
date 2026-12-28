@@ -15,7 +15,7 @@ duplexgaps = executable('duplexgaps', 'duplexgaps.cpp', dependencies: rtaudio_de
 streamchain = executable('streamchain', 'streamchain.cpp', dependencies: rtaudio_dep)
 if pipe_dep.found()
 	pipedevices = executable('pipedevices', 'pipedevices.cpp', dependencies: rtaudio_dep)
-	pipecycles = executable('pipecycles', 'pipecycles.cpp', dependencies: rtaudio_dep)
+	pipecycles = executable('pipecycles', 'pipecycles.cpp', dependencies: [rtaudio_dep, pipe_dep, compiler.find_library('dl', required: false)])
 	# Has the source of the library in it, for a class that is not in the interface.
 	pipefifo = executable('pipefifo', 'pipefifo.cpp', cpp_args: '-D__LINUX_PIPE__', dependencies: [pipe_dep, dependency('threads')])
 	test('PipeWire buffer between input and output', pipefifo)
