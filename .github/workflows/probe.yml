@@ -1,0 +1,24 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 18
+    strategy: { fail-fast: false, matrix: { include: [ {os: ubuntu-latest, a: 44100 480 128 160, n: 1}, {os: ubuntu-latest, a: 44100 480 128 160, n: 2}, {os: ubuntu-latest, a: 48000 480 128 160, n: 1}, {os: ubuntu-latest, a: 48000 480 128 160, n: 2}, {os: ubuntu-24.04, a: 44100 480 128 160, n: 1}, {os: ubuntu-24.04, a: 48000 480 128 160, n: 1}, {os: ubuntu-latest, a: 44100 480 128 4, f: drop}, {os: ubuntu-latest, a: 48000 480 128 4, f: drop}, {os: ubuntu-24.04, a: 44100 480 128 4, f: drop}, {os: ubuntu-latest, a: 44100 480 128 4, f: drop, old: 1}, {os: ubuntu-latest, a: 44100 480 128 4, f: skip}, {os: ubuntu-latest, a: 44100 480 128 4, f: silence} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev pipewire pipewire-bin wireplumber >/dev/null
+        set +e; mkdir -p b; D="-D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3)"
+        F="${{matrix.f}}"; [ "${{matrix.old}}" ] && cp base/pipecycles_old26.cpp tests/pipecycles.cpp
+        python3 base/plant9.py "$F" || exit 1; git diff --stat; git diff RtAudio.cpp | grep '^[+-]'
+        g++ -std=c++11 -O2 -Wall -Wextra -I. $D tests/pipecycles.cpp RtAudio.cpp -o b/pipecycles $L -lpthread -ldl || exit 1
+        # The test must see the functions of a shared library, too.
+        g++ -std=c++11 -O2 -shared -fPIC -I. $D RtAudio.cpp -o b/librtaudio.so $L -lpthread && g++ -std=c++11 -O2 -I. $D tests/pipecycles.cpp -o b/shared -Lb -lrtaudio $L -lpthread -ldl -Wl,-rpath,$PWD/b || exit 1
+        if [ "$F" ]; then printf '#!/bin/bash\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do echo "SERIES $i"; %s ${{matrix.a}}; echo "RUN exit $?"; done\n' $PWD/b/pipecycles > b/wrap
+        else printf '#!/bin/bash\n%s/b/shared 44100 480 128 4; echo "SHARED exit $?"; exec %s/b/pipecycles ${{matrix.a}}\n' $PWD $PWD > b/wrap; fi; chmod +x b/wrap
+        sed 's/^  run test.sink test.source 0.1 0.1 $converted$//; s/^  formats test.sink.*$//; s/^  chain .*$//; s/timeout 100 "$cycles" 44100 480/timeout 700 "$cycles"/; s/^    timeout 100 "$cycles" 48000.*$//' tests/streamtimes.sh > tests/cyc.sh; chmod +x tests/cyc.sh; diff tests/streamtimes.sh tests/cyc.sh
+        sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40
+        timeout 800 dbus-run-session -- tests/cyc.sh pipe true true true $PWD/b/wrap > o.txt 2>&1; echo "RESULT exit $? $(pipewire --version | tail -1) rounds $(grep -c ' Hz, ' o.txt) failed $(grep -c '  FAILED:' o.txt) late $(grep ' Hz, ' o.txt | grep -vc ' 0 late') lost $(grep " Hz, " o.txt | grep -vc " 0 \(lost inputs\|inputs left\)") gaps $(grep " Hz, " o.txt | grep -vc " 0 gaps before the change and 0 after") runs-ok $(grep -c 'RUN exit 0' o.txt) runs-bad $(grep -c 'RUN exit [1-9]' o.txt)"
+        grep "SHARED\|done again" o.txt | tail -20
+        grep -v "^passed" o.txt | tail -1000; exit 0
