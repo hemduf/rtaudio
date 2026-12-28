@@ -1,0 +1,14 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev >/dev/null
+        set +e; D="-std=c++11 -D__LINUX_PIPE__ -I. $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3) -lpthread"
+        g++ $D -O2 -Wall -Wextra tests/pipefifo.cpp -o f $L 2>&1 | grep -E "warning|error" | grep "pipefifo.cpp\|error" | head; g++ $D -O1 -g -fsanitize=address,undefined tests/pipefifo.cpp -o fs $L &
+        ./f > o.txt; echo "RESULT exit $? $(grep -c FAILED: o.txt) lines"; sed 's/ (at.*//;s/random [0-9]*/random/;s/calls [^ ]*/calls X/' o.txt | sort | uniq -c | sort -rn | head -60; grep FAILED: o.txt | head -40; wait
+        ./fs > os.txt 2>&1; echo "RESULT sanitizers exit $?"; grep -m5 "runtime error\|ERROR:" os.txt; exit 0
