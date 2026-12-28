@@ -121,7 +121,7 @@ jobs:
     # use it, and then its programs come too late more often.
     - name: Time stamps
       if: matrix.api != 'alsa'
-      run: ${{matrix.api != 'pulse' && 'sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40 &&' || ''}} timeout 400 ${{matrix.api == 'pipe' && 'dbus-run-session --' || ''}} tests/streamtimes.sh ${{matrix.api}} bld-cmake/tests/streamtimes bld-cmake/tests/streamchain bld-cmake/tests/formats bld-cmake/tests/pipecycles
+      run: ${{matrix.api != 'pulse' && 'sudo prlimit --pid $$ --rtprio=95:95 --memlock=unlimited:unlimited --nice=40:40 &&' || ''}} timeout 400 ${{matrix.api == 'pipe' && 'dbus-run-session --' || ''}} tests/streamtimes.sh ${{matrix.api}} bld-cmake/tests/streamtimes bld-cmake/tests/streamchain bld-cmake/tests/formats bld-cmake/tests/pipecycles bld-cmake/tests/piperealtime
 
   MacOS:
     runs-on: macOS-latest

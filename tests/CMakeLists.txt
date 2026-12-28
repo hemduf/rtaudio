@@ -119,6 +119,8 @@ if (RTAUDIO_API_PIPE)
   target_link_libraries(pipedevices ${LIBRTAUDIO} ${LINKLIBS})
   add_executable(pipecycles pipecycles.cpp)
   target_link_libraries(pipecycles ${LIBRTAUDIO} ${LINKLIBS})
+  add_executable(piperealtime piperealtime.cpp)
+  target_link_libraries(piperealtime ${LIBRTAUDIO} ${LINKLIBS})
   # Has the source of the library in it, for a class that is not in the interface.
   add_executable(pipefifo pipefifo.cpp)
   target_compile_definitions(pipefifo PRIVATE __LINUX_PIPE__)

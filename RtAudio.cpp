@@ -16394,6 +16394,26 @@ void RtApiPipe :: probeDevices( void )
   deviceList_.swap( infos );
 }
 
+// a program that names no configuration gets client.conf. before version 1.4 only
+// client-rt.conf has the module that lets the audio thread run in real time. what
+// the user has named comes first, and the stream also runs without this file.
+static pw_context *pipeContext( pw_loop *loop )
+{
+  int major = 0, minor = 0;
+
+  if ( sscanf( pw_get_library_version(), "%d.%d", &major, &minor ) == 2 && ( major < 1 || ( major == 1 && minor < 4 ) ) && !getenv( "PIPEWIRE_CONFIG_NAME" ) )
+  {
+    pw_context *context = pw_context_new( loop, pw_properties_new( PW_KEY_CONFIG_NAME, "client-rt.conf", nullptr ), 0 );
+
+    if ( context )
+    {
+      return context;
+    }
+  }
+
+  return pw_context_new( loop, nullptr, 0 );
+}
+
 bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsigned int channels,
                                    unsigned int firstChannel, unsigned int sampleRate,
                                    RtAudioFormat format, unsigned int *bufferSize,
@@ -16413,7 +16433,7 @@ bool RtApiPipe :: probeDeviceOpen( unsigned int deviceId, StreamMode mode, unsig
     // from here on there is something to close if a later step fails.
     stream_.state = STREAM_STOPPED;
 
-    context = pw_context_new( pw_thread_loop_get_loop( loop ), nullptr, 0 );
+    context = pipeContext( pw_thread_loop_get_loop( loop ) );
 
     if ( !context )
     {

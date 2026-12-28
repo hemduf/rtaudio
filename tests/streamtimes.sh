@@ -7,13 +7,14 @@
 # PipeWire needs pipewire, wireplumber, cc and pkg-config, and must run in
 # "dbus-run-session --".
 #
-# usage: streamtimes.sh jack|pulse|pipe <path of the streamtimes program> [path of streamchain] [path of formats] [path of pipecycles]
+# usage: streamtimes.sh jack|pulse|pipe <path of the streamtimes program> [path of streamchain] [path of formats] [path of pipecycles] [path of piperealtime]
 
 api=$1
 program=$2
 chain=${3:-}
 formats=${4:-}
 cycles=${5:-}
+realtimes=${6:-}
 here=$(cd "$(dirname "$0")" && pwd)
 export XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -57,16 +58,18 @@ pipe)
   wireplumber > /dev/null 2>&1 &
   sleep 3
   # Before 1.4, the threads of a program only run in real time with this one.
-  if [ "$realtime" != 0 ] && [ -e /usr/share/pipewire/client-rt.conf ]; then export PIPEWIRE_CONFIG_NAME=client-rt.conf; fi
+  # RtAudio asks for it itself, so only the other programs get it here.
+  config=client.conf
+  if [ "$realtime" != 0 ] && [ -e /usr/share/pipewire/client-rt.conf ]; then config=client-rt.conf; fi
   mkfifo "$work/plug"
-  "$work/device" < "$work/plug" > "$work/id" &
+  PIPEWIRE_CONFIG_NAME=$config "$work/device" < "$work/plug" > "$work/id" &
   exec 3> "$work/plug"
   for i in $(seq 50); do [ -s "$work/id" ] && break; sleep 0.1; done
   of_device="object.linger=true audio.position=[FL FR] device.id=$(cat "$work/id")"
   pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=test.sink media.class=Audio/Sink $of_device }" > /dev/null
   # The source gives what the node test.loop gets: silence, and more from below.
   pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=test.quiet media.class=Audio/Sink object.linger=true audio.position=[FL FR] }" > /dev/null
-  pw-loopback --capture-props="{ node.name=test.loop stream.capture.sink=true target.object=test.quiet }" \
+  PIPEWIRE_CONFIG_NAME=$config pw-loopback --capture-props="{ node.name=test.loop stream.capture.sink=true target.object=test.quiet }" \
     --playback-props="{ node.name=test.source media.class=Audio/Source $of_device }" > /dev/null 2>&1 3>&- &
   sleep 2
   run test.sink test.source
@@ -98,6 +101,11 @@ pipe)
   if [ -n "$cycles" ]; then
     timeout 100 "$cycles" 44100 480 || failures=$((failures + 1))
     timeout 100 "$cycles" 48000 480 || failures=$((failures + 1))
+  fi
+  if [ -n "$realtimes" ]; then
+    timeout 60 "$realtimes" || failures=$((failures + 1))
+    # Without the right, the stream runs as well.
+    (ulimit -r 0; timeout 60 "$realtimes") || failures=$((failures + 1))
   fi
   # The program calls the two directions of a stream on two threads then, in any
   # order. Versions that cannot do this ignore it.

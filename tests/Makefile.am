@@ -45,6 +45,6 @@ streamchain_LDADD = $(top_builddir)/librtaudio.la
 formats_SOURCES = formats.cpp
 formats_LDADD = $(top_builddir)/librtaudio.la
 
-EXTRA_DIST = Windows CMakeLists.txt callbackend.h alsalost.cpp ossstops.cpp asiostops.cpp coredevice.cpp coreblocks.cpp coregaps.cpp coreprocess.cpp corepipe.cpp wasapiclock.cpp wasapidevices.cpp wasapinamespace.cpp jackdevices.cpp pulsedevices.cpp jacklost.sh pulselost.sh pipelost.sh pipecycles.cpp pipedevices.cpp pipedevices.sh duplexclocks.cpp duplexclocks.sh streamtimes.sh pipedevice.c jackkill.c callbackmemory.cpp callbackmemorylib.cpp callbackmemory.h pipefifo.cpp
+EXTRA_DIST = Windows CMakeLists.txt callbackend.h alsalost.cpp ossstops.cpp asiostops.cpp coredevice.cpp coreblocks.cpp coregaps.cpp coreprocess.cpp corepipe.cpp wasapiclock.cpp wasapidevices.cpp wasapinamespace.cpp jackdevices.cpp pulsedevices.cpp jacklost.sh pulselost.sh pipelost.sh pipecycles.cpp piperealtime.cpp pipedevices.cpp pipedevices.sh duplexclocks.cpp duplexclocks.sh streamtimes.sh pipedevice.c jackkill.c callbackmemory.cpp callbackmemorylib.cpp callbackmemory.h pipefifo.cpp
 
 TESTS = apinames

@@ -16,6 +16,7 @@ streamchain = executable('streamchain', 'streamchain.cpp', dependencies: rtaudio
 if pipe_dep.found()
 	pipedevices = executable('pipedevices', 'pipedevices.cpp', dependencies: rtaudio_dep)
 	pipecycles = executable('pipecycles', 'pipecycles.cpp', dependencies: rtaudio_dep)
+	piperealtime = executable('piperealtime', 'piperealtime.cpp', dependencies: rtaudio_dep)
 	# Has the source of the library in it, for a class that is not in the interface.
 	pipefifo = executable('pipefifo', 'pipefifo.cpp', cpp_args: '-D__LINUX_PIPE__', dependencies: [pipe_dep, dependency('threads')])
 	test('PipeWire buffer between input and output', pipefifo)
