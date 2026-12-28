@@ -1,0 +1,18 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 12
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-22.04], cc: [g++, clang++] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -yq g++ clang libasound2-dev >/dev/null 2>&1
+        set +e; F="-std=c++11 -O2 -I. -D__LINUX_ALSA__"; T=tests/callbackmemory
+        mkdir old inl; cp -r tests RtAudio.h old/; cp base/before.cpp old/RtAudio.cpp; cp -r tests RtAudio.h inl/; cp base/inline.cpp inl/RtAudio.cpp
+        for d in . inl old; do for o in "" "-O0"; do for vis in "" "-fvisibility=hidden -fvisibility-inlines-hidden"; do cd $d; echo "=== $d ${{matrix.cc}} $o $vis"
+          ${{matrix.cc}} $F $o $T.cpp ${T}lib.cpp -DCALLBACKMEMORY_INSIDE -rdynamic -o in -lasound -ldl -lpthread & ${{matrix.cc}} $F $o $vis -fPIC -shared ${T}lib.cpp -o lib.so -lasound -lpthread & ${{matrix.cc}} $F $o $T.cpp -o out -ldl -lpthread & wait
+          echo "unique: $(nm -D --defined-only lib.so | awk '$2=="u"' | c++filt | cut -c1-90 | tr '\n' ';')"
+          for a in "./out $PWD/lib.so" "./in $PWD/lib.so" ./in; do timeout 60 $a > o.txt 2>&1; echo "RESULT $? $(echo $a | sed 's/ .*lib/ lib/') $(grep -c ': 0 alloc' o.txt) $(grep FAILED o.txt | sort -u | tr '\n' ';')"; done
+          cd $GITHUB_WORKSPACE; done; done; done; exit 0
