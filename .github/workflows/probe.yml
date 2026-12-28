@@ -1,0 +1,28 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    strategy: { fail-fast: false, matrix: { include: [ {a: texts, k: plain}, {a: texts, k: tsan}, {a: texts, k: asan}, {a: alsa, k: tsan}, {a: alsa, k: asan} ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update -q >/dev/null; sudo apt-get install -yq g++ libasound2-dev libpulse-dev pulseaudio pulseaudio-utils libjack-jackd2-dev libpipewire-0.3-dev g++-mingw-w64-x86-64 >/dev/null 2>&1; echo installed $?
+    - run: |
+        set +e; K=${{matrix.k}}; A=${{matrix.a}}; sudo sysctl -w vm.mmap_rnd_bits=28 >/dev/null
+        S=; [ $K = tsan ] && S="-fsanitize=thread"; [ $K = asan ] && S="-fsanitize=address,undefined"
+        printf "race:libpulsecommon\nrace:libpulse.so\n" > supp; export TSAN_OPTIONS="suppressions=$PWD/supp"
+        F="-std=c++11 -g -O1 -Wall -Wextra -Wno-unused-function $S -I."
+        case $A in
+        texts) sed 's/^int main()$/int whole()/' tests/alsalost.cpp > t.cpp; echo 'int main() { for ( int d=1; d<4; d++ ) { testSleep( d, false ); testSleep( d, true ); } std::cout << ( failures ? "failed" : "passed" ) << std::endl; return failures ? 1 : 0; }' >> t.cpp; cp tests/callbackend.h .
+          mkdir old; cp base/oldA.cpp old/RtAudio.cpp; cp base/oldA.h old/RtAudio.h; cp rtaudio_c.cpp rtaudio_c.h callbackend.h t.cpp old/
+          for d in . old; do (cd $d; g++ $F -D__LINUX_ALSA__ RtAudio.cpp rtaudio_c.cpp t.cpp -o t -lasound -ldl -lpthread 2>&1 | grep -E "warning: |error: ") & done; wait
+          for d in . old; do for i in 1 2 3; do echo "=== $d $i"; (cd $d; timeout 100 ./t > out 2>&1; echo "exit $?"; echo "threads $(grep -c 'WARNING: Thread' out)"; grep -A12 'WARNING: Thread\|ERROR: \|terminate\|^  .*errors on\|FAILED\|passed\|failed' out | cut -c1-200 | head -60; grep -A9 "a sleep of" out | cut -c1-200 ); done; done;;
+        alsa) g++ $F -D__LINUX_ALSA__ RtAudio.cpp rtaudio_c.cpp tests/alsalost.cpp -o t -lasound -ldl -lpthread 2>&1 | grep -E "warning: |error: "; timeout 500 ./t > out 2>&1; echo "exit $?"; echo "threads $(grep -c 'WARNING: Thread' out)"; grep -A30 'WARNING: Thread\|ERROR: ' out | head -150; tail -230 out | cut -c1-200;;
+        pulse) for t in devicelost streamstops; do g++ $F -D__LINUX_PULSE__ RtAudio.cpp tests/$t.cpp -o $t -lpulse -lpthread 2>&1 | grep -E "warning: |error: " & done; wait
+          timeout 500 bash tests/pulselost.sh $PWD/devicelost $PWD/streamstops > out 2>&1; echo "exit $?"; echo "threads $(grep -c 'WARNING: Thread' out)"; grep -A30 'WARNING: Thread' out | head -150; tail -120 out | cut -c1-200;;
+        compile) mkdir -p o/sys o/machine; curl -sSfL https://raw.githubusercontent.com/freebsd/freebsd-src/release/14.1.0/sys/sys/soundcard.h -o o/sys/soundcard.h; printf "#include <sys/ioctl.h>\n#define __packed __attribute__((packed))\n" > o/sys/ioccom.h; echo "#include <endian.h>" > o/machine/endian.h
+          c() { n=$1; shift; "$@" -c RtAudio.cpp -o $n.o > $n.txt 2>&1; echo "$n exit $?"; grep -E "warning: |error: " $n.txt | sort | uniq -c | head -5; }
+          c jack g++ $F -D__UNIX_JACK__ & c pulse g++ $F -D__LINUX_PULSE__ & c pipe g++ $F -D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3) & c oss g++ $F -Io -D__LINUX_OSS__ &
+          c wasapi x86_64-w64-mingw32-g++ $F -Iinclude -D__WINDOWS_WASAPI__ & c ds x86_64-w64-mingw32-g++ $F -Iinclude -D__WINDOWS_DS__ & c asio x86_64-w64-mingw32-g++ $F -Iinclude -D__WINDOWS_ASIO__ & c pulseold g++ -D_GLIBCXX_USE_CXX11_ABI=0 $F -D__LINUX_PULSE__ & wait;;
+        esac; exit 0
