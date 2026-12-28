@@ -82,6 +82,12 @@ jobs:
     - name: Stops (OSS, without a device)
       if: matrix.api == 'alsa'
       run: cd bld-cmake && ctest --output-on-failure --no-tests=error -R ossstops
+    - name: Memory of the audio threads (ALSA, without a device)
+      if: matrix.api == 'alsa'
+      run: |
+        cd bld-cmake && ctest --output-on-failure --no-tests=error -R callbackmemory
+        # Its first use in a thread can allocate memory, which the test sees only with some systems.
+        ! grep -nE '^[^/]*thread_local' ../RtAudio.cpp
     - name: Lost device and stops (JACK)
       if: matrix.api == 'jack'
       run: timeout 300 tests/jacklost.sh bld-cmake/tests/devicelost bld-cmake/tests/streamstops
@@ -130,7 +136,7 @@ jobs:
     - name: CMake
       run: mkdir bld-cmake && cd bld-cmake && cmake .. -DCMAKE_INSTALL_PREFIX=$PWD/inst -DRTAUDIO_BUILD_TESTING=ON "-DCMAKE_CXX_FLAGS=-Wvla -Werror=vla" && make VERBOSE=1 && make install && find inst
     - name: Tests without a device
-      run: cd bld-cmake && ctest --output-on-failure -R 'apinames|coreblocks|coregaps|coreprocess'
+      run: cd bld-cmake && ctest --output-on-failure -R 'apinames|callbackmemory|coreblocks|coregaps|coreprocess'
     - name: Meson
       run: meson bld-meson --prefix=$PWD/bld-meson/inst && cd bld-meson && ninja -j1 -v install && find inst
 

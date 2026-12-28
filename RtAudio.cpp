@@ -132,10 +132,106 @@ std::string convertCharPointerToStdString(const wchar_t* text)
 //
 // *************************************************** //
 
-// The guard of the stream whose audio callback is on this thread, or null, and
-// which of its two audio threads this is.
-static thread_local const void *audioCallbackOf = NULL;
-static thread_local int audioCallbackSlot = 0;
+// The threads that are in the callback of one stream now. A thread finds itself
+// by its number. A variable of each thread (thread_local) would be shorter, but
+// many systems allocate its memory when a thread uses it for the first time, and
+// for an audio thread that is in its first callback.
+struct CallbackThreads {
+  enum { NONE = -1, STOPPER = 2 };
+
+  std::atomic<std::thread::id> thread[3]; // the two audio threads, and with ASIO the one that stops the driver after a callback
+  bool used;             // by a stream
+  CallbackThreads *next; // in the list of all streams
+
+  // Which of the two audio threads this is, or NONE.
+  int current() const
+  {
+    const std::thread::id self = std::this_thread::get_id();
+    return thread[0] == self ? 0 : thread[1] == self ? 1 : NONE;
+  }
+
+  static CallbackThreads *take();
+  static void giveBack( CallbackThreads *threads );
+  static bool anyIsCurrent();
+
+  // Everybody who reads this list belongs to an object that has an entry in it. So
+  // it is read without a lock, and nothing in it is freed before the last object is.
+  struct List {
+    std::atomic<CallbackThreads *> first;
+    int streams;              // that have an entry
+    std::atomic<bool> locked; // guards the number above and "used"
+    constexpr List() : first( nullptr ), streams( 0 ), locked( false ) {}
+    void lock() { while ( locked.exchange( true, std::memory_order_acquire ) ) std::this_thread::yield(); }
+    void unlock() { locked.store( false, std::memory_order_release ); }
+  };
+
+  // A program and its plug-in can both have this library in them. All functions that
+  // use the list must find the same one then. macOS uses the inline functions of one
+  // of the two for both, so the list is in such a function there. Other systems treat
+  // it like each other name of the library. With GCC, a variable in an inline function
+  // would keep a plug-in in the memory for good.
+#if defined(__APPLE__)
+  static List &all()
+  {
+    static List list;
+    return list;
+  }
+#else
+  static List list_;
+  static List &all() { return list_; }
+#endif
+};
+
+#if !defined(__APPLE__)
+CallbackThreads::List CallbackThreads :: list_;
+#endif
+
+CallbackThreads *CallbackThreads :: take()
+{
+  std::unique_ptr<CallbackThreads> added( new CallbackThreads );
+  for ( std::atomic<std::thread::id> &thread : added->thread ) thread = std::thread::id();
+  added->used = true;
+  List &list = all();
+  std::lock_guard<List> lock( list );
+  list.streams++;
+  CallbackThreads *threads = list.first;
+  while ( threads && threads->used ) threads = threads->next;
+  if ( threads ) {
+    threads->used = true;
+    return threads;
+  }
+  added->next = list.first;
+  list.first = added.get();
+  return added.release();
+}
+
+void CallbackThreads :: giveBack( CallbackThreads *threads )
+{
+  CallbackThreads *old = NULL;
+  {
+    List &list = all();
+    std::lock_guard<List> lock( list );
+    // A thread that was ended in its callback has not done this, and its number can come again.
+    for ( std::atomic<std::thread::id> &thread : threads->thread ) thread = std::thread::id();
+    threads->used = false;
+    if ( --list.streams == 0 ) old = list.first.exchange( NULL );
+  }
+  while ( old ) {
+    CallbackThreads *next = old->next;
+    delete old;
+    old = next;
+  }
+}
+
+// If this thread is in a callback, of any stream. With ASIO also if it stops the
+// driver after one: a wait in its error callback would wait for this thread.
+bool CallbackThreads :: anyIsCurrent()
+{
+  const std::thread::id self = std::this_thread::get_id();
+  for ( const CallbackThreads *threads = all().first; threads; threads = threads->next )
+    for ( const std::atomic<std::thread::id> &thread : threads->thread ) if ( thread == self ) return true;
+  return false;
+}
 
 // The system tells about a lost device on a thread of its own, at any
 // moment, also while the application opens, stops, closes or destroys the
@@ -165,13 +261,16 @@ struct RtApi::StreamGuard {
   std::atomic<unsigned long> run;         // number of the last start, raised before the state is STREAM_RUNNING
   std::atomic<unsigned long> calling[2];  // number of the run whose callback is called now, or 0. See RunScope.
                                           // With ASIO, [1] is the run that a thread stops after its callback.
+  CallbackThreads *const running;         // the threads of these runs
 
-  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false ), timesState( NONE ), run( 0 )
+  StreamGuard( RtApi *object ) : api( object ), stream( 0 ), lost( 0 ), finished( 0 ), quit( false ), timesState( NONE ), run( 0 ), running( CallbackThreads::take() )
   {
     calling[0] = calling[1] = 0;
     callbackThread[0] = std::thread::id();
     callbackThread[1] = std::thread::id();
   }
+
+  ~StreamGuard() { CallbackThreads::giveBack( running ); }
 
   bool inCallback() const
   {
@@ -239,16 +338,16 @@ private:
 class RtApi::RunScope {
 public:
   RunScope( StreamGuard &guard, const std::atomic<StreamState> &state, unsigned long run, int slot = 0 )
-    : calling_( guard.calling[slot] )
+    : calling_( guard.calling[slot] ), thread_( guard.running->thread[slot] ), self_( std::this_thread::get_id() )
   {
     calling_ = run;
     runs_ = state == STREAM_RUNNING && guard.run == run;
-    audioCallbackOf = &guard;
-    audioCallbackSlot = slot;
+    thread_ = self_;
   }
   ~RunScope()
   {
-    audioCallbackOf = NULL;
+    std::thread::id self = self_;
+    thread_.compare_exchange_strong( self, std::thread::id() ); // after a restart, another thread can be here
     calling_ = 0;
   }
   bool runs() const { return runs_; } // or nobody may call the callback of the user
@@ -257,6 +356,8 @@ private:
   RunScope( const RunScope & );
   RunScope &operator=( const RunScope & );
   std::atomic<unsigned long> &calling_;
+  std::atomic<std::thread::id> &thread_;
+  const std::thread::id self_;
   bool runs_;
 };
 
@@ -272,7 +373,7 @@ struct RtApi::ErrorTexts {
   };
 
   const std::string none;
-  const void *guard;                  // tells the audio threads of this stream
+  std::shared_ptr<const StreamGuard> guard; // knows the audio threads of this stream
   std::mutex mutex;                   // guards the four below, and is held only to read or write them
   std::vector<std::unique_ptr<Entry> > entries; // of the threads that prepare a message now
   std::string last;                   // the last message
@@ -284,7 +385,7 @@ struct RtApi::ErrorTexts {
   std::atomic<const RtAudioErrorCallback *> callback; // the last one of the list
   std::atomic<int> calls;             // of "callback" by the audio threads, now
 
-  ErrorTexts() : guard( NULL ), callback( NULL ), calls( 0 )
+  ErrorTexts() : callback( NULL ), calls( 0 )
   {
     for ( int i=0; i<4; i++ ) {
       audio[i / 2][i % 2].stream.reserve( RESERVED );
@@ -294,13 +395,15 @@ struct RtApi::ErrorTexts {
     reporting[0] = reporting[1] = 0;
   }
 
-  bool onAudioThread() const { return audioCallbackOf == guard; }
-  Entry &audioEntry() { return audio[audioCallbackSlot][reporting[audioCallbackSlot] ? 1 : 0]; }
+  int audioThread() const { return guard ? guard->running->current() : CallbackThreads::NONE; } // or NONE for all others
+  bool onAudioThread() const { return audioThread() != CallbackThreads::NONE; }
+  Entry &audioEntry( int thread ) { return audio[thread][reporting[thread] ? 1 : 0]; }
 
   // The entry of this thread, or null. No other thread removes or changes it.
   Entry *find()
   {
-    if ( onAudioThread() ) return &audioEntry();
+    const int thread = audioThread();
+    if ( thread != CallbackThreads::NONE ) return &audioEntry( thread );
     std::lock_guard<std::mutex> lock( mutex );
     for ( const std::unique_ptr<Entry> &entry : entries )
       if ( entry->thread == std::this_thread::get_id() ) return entry.get();
@@ -339,9 +442,10 @@ struct RtApi::ErrorTexts {
 
   void clear()
   {
-    if ( onAudioThread() ) {
-      audioEntry().stream.clear();
-      audioEntry().text.clear();
+    const int thread = audioThread();
+    if ( thread != CallbackThreads::NONE ) {
+      audioEntry( thread ).stream.clear();
+      audioEntry( thread ).text.clear();
       return;
     }
     std::lock_guard<std::mutex> lock( mutex );
@@ -376,9 +480,8 @@ public:
     number_[first_] = 0;
     unsigned int rest = code < 0 ? 0 - (unsigned int) code : (unsigned int) code;
     do number_[--first_] = (char) ( '0' + rest % 10 ); while ( rest /= 10 );
-    static const char before[] = "error ";
-    first_ -= sizeof( before ) - 1;
-    memcpy( number_ + first_, before, sizeof( before ) - 1 );
+    first_ -= 6;
+    memcpy( number_ + first_, "error ", 6 );
   }
   operator const char *() const { return text_ ? text_ : number_ + first_; }
 
@@ -1229,7 +1332,7 @@ RtAudioErrorType RtAudio :: openStream( RtAudio::StreamParameters *outputParamet
 RtApi :: RtApi()
   : errorTexts_( new ErrorTexts ), errorStream_( *errorTexts_ ), errorText_( *errorTexts_ ), guard_( new StreamGuard( this ) )
 {
-  errorTexts_->guard = guard_.get();
+  errorTexts_->guard = guard_;
   clearStreamInfo();
   MUTEX_INITIALIZE( &stream_.mutex );
   showWarnings_ = true;
@@ -1352,7 +1455,7 @@ void RtApi :: reportLostDevice( std::shared_ptr<StreamGuard> guard, unsigned lon
 
 bool RtApi :: waitForCallbackEnd( unsigned int milliseconds )
 {
-  if ( audioCallbackOf ) return false; // it would wait for itself, or two callbacks for each other
+  if ( CallbackThreads::anyIsCurrent() ) return false; // it would wait for itself, or two callbacks for each other
   const std::shared_ptr<StreamGuard> guard = guard_;
   const unsigned long run = guard->run;
   if ( stream_.state == STREAM_RUNNING && guard->run == run ) return false; // nobody has stopped it
@@ -4982,7 +5085,6 @@ static ASIOCallbacks asioCallbacks;
 static ASIODriverInfo driverInfo;
 static CallbackInfo *asioCallbackInfo;
 static bool asioXRun;
-static thread_local bool asioStopThread = false; // this one stops the driver after a callback
 static bool streamOpen = false; // Tracks whether any instance of RtAudio has a stream open
 
 struct AsioHandle {
@@ -5606,15 +5708,19 @@ void RtApiAsio :: closeStream()
   // At the end of a process, Windows can have ended it before it was ready, or
   // the thread that was just creating it: then there is no handle.
   std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + std::chrono::seconds( 1 );
-  while ( guard_->calling[1] > 0 && !asioStopThread ) {
+  std::atomic<std::thread::id> &stopper = guard_->running->thread[CallbackThreads::STOPPER];
+  while ( guard_->calling[1] > 0 && stopper != std::this_thread::get_id() ) {
     const HANDLE thread = stopThread_;
-    if ( thread ? WaitForSingleObject( thread, 0 ) == WAIT_OBJECT_0 : std::chrono::steady_clock::now() >= end ) guard_->calling[1] = 0;
+    if ( thread ? WaitForSingleObject( thread, 0 ) == WAIT_OBJECT_0 : std::chrono::steady_clock::now() >= end ) {
+      stopper = std::thread::id();
+      guard_->calling[1] = 0;
+    }
     else Sleep( 1 );
   }
   // The driver should have ended the callback with the stop. The limit is for
   // the end of the process, where the callback can be on a thread that was killed.
   end = std::chrono::steady_clock::now() + std::chrono::seconds( 1 );
-  while ( guard_->calling[0] > 0 && !audioCallbackOf && std::chrono::steady_clock::now() < end ) Sleep( 1 );
+  while ( guard_->calling[0] > 0 && !CallbackThreads::anyIsCurrent() && std::chrono::steady_clock::now() < end ) Sleep( 1 );
   if ( stream_.state == STREAM_STOPPING ) ASIOStop(); // there was no such thread
 
   stream_.state = STREAM_CLOSED;
@@ -5807,9 +5913,10 @@ void RtApiAsio :: stopFromDriver( unsigned long run )
 void RtApiAsio :: stopAfterCallback( void )
 {
   const std::shared_ptr<StreamGuard> guard = guard_;
-  asioStopThread = true;
-  audioCallbackOf = this; // not the audio thread, but a wait in the error callback would wait for this thread
+  std::atomic<std::thread::id> &stopper = guard->running->thread[CallbackThreads::STOPPER];
+  stopper = std::this_thread::get_id();
   stopStream();
+  stopper = std::thread::id();
   guard->calling[1] = 0; // the last use of this object
 }
 
@@ -11572,7 +11679,7 @@ RtAudioErrorType RtApiAlsa :: startStream()
 // memory and read a file, so the audio thread has the usual texts here.
 static SystemErrorText alsaErrorText( int code )
 {
-  if ( !audioCallbackOf ) return snd_strerror( code );
+  if ( !CallbackThreads::anyIsCurrent() ) return snd_strerror( code );
   switch ( -code ) {
   case EPIPE: return "Broken pipe";
 #if defined(ESTRPIPE) && ESTRPIPE != EPIPE
@@ -13293,7 +13400,7 @@ RtAudio::StreamTimestamps RtApiPulse::getStreamTimestamps( void ) const
 // pa_strerror() translates its text, as snd_strerror() does.
 static SystemErrorText pulseErrorText( int code )
 {
-  if ( !audioCallbackOf ) return pa_strerror( code );
+  if ( !CallbackThreads::anyIsCurrent() ) return pa_strerror( code );
   switch ( code ) {
   case PA_ERR_CONNECTIONTERMINATED: return "Connection terminated";
   case PA_ERR_KILLED: return "Entity killed";
@@ -16518,8 +16625,8 @@ RtAudioErrorType RtApi :: error( RtAudioErrorType type )
     return type;
   }
 
-  if ( texts->onAudioThread() ) {
-    const int thread = audioCallbackSlot;
+  const int thread = texts->audioThread();
+  if ( thread != CallbackThreads::NONE ) {
     const std::string &text = errorText_;
     texts->reporting[thread]++;
     texts->calls++;
