@@ -8,7 +8,8 @@
   can do it, with the times of its cycles, so the load
   of the computer has no influence. The input numbers
   its frames. Silence may only begin when too few
-  frames wait, and frames may only be left out when more
+  frames wait, or in the place of input that is lost
+  and as long as that, and frames may only be left out when more
   than two cycles too much wait. These cycles are not
   shorter than the stream has asked for.
 */
@@ -44,6 +45,9 @@ struct Test {
   long number;       // of the last frame of the input
   long heard;        // of the last frame that came out
   long silence;      // frames of silence since the start of the sound
+  bool filling;      // the silence is in the place of lost input
+  long hole;         // and may still have so many frames
+  int filled;        // how often silence took such a place
   int breaks;        // interruptions of the sound
   bool quiet;
   unsigned int asked;
@@ -64,7 +68,7 @@ struct Test {
   long shown;        // failures
 
   Test( const std::string &text, unsigned int size, bool noninterleaved, unsigned int rate = 48000 )
-    : name( text ), planar( noninterleaved ), ratio( rate / 48000. ), graph( 48000 ), counted{ 0, 0 }, number( 0 ), heard( 0 ), silence( 0 ), breaks( 0 ),
+    : name( text ), planar( noninterleaved ), ratio( rate / 48000. ), graph( 48000 ), counted{ 0, 0 }, number( 0 ), heard( 0 ), silence( 0 ), filling( false ), hole( 0 ), filled( 0 ), breaks( 0 ),
       quiet( true ), asked( size ), came( size ), usual( size ), most{ size, size }, due( 0 ), absent( false ), dropped( false ), cuts( 0 ), noTime( false ), loose( 0 ), off( 0 ), shown( 0 )
   {
     fifo.setup( 8 * 8192, RTAUDIO_FLOAT32, sizeof( float ), 2, planar, rate, size );
@@ -143,6 +147,13 @@ struct Test {
     return false;
   }
 
+  // The number of frames that are lost from this one on.
+  long lostAt( long first ) const
+  {
+    for ( const std::pair<long, long> &part : lost ) if ( first == part.first ) return part.second - part.first + 1;
+    return 0;
+  }
+
   // The time of the first frame of a block must be that of its input. An input
   // that was late got a later one, which cannot be known before the next one
   // that is on time, or if one is lost before that.
@@ -168,7 +179,10 @@ struct Test {
     const double left = ready + (double) fifo.silent + due * (double) cycle * ratio;
     // Longer cycles only make it larger if as much waits.
     usual = std::max( usual, std::min( unit( cycle ), (long) std::ceil( left / ratio ) ) );
-    if ( quiet && left < unit( cycle ) * ratio ) usual = unit( cycle );
+    long ahead = 0; // silence that still comes in the place of lost input
+    for ( const std::pair<long, long> &part : lost ) if ( part.first > heard + 1 && part.second < number ) ahead += part.second - part.first + 1;
+    if ( quiet && !filling && left + ahead < unit( cycle ) * ratio ) usual = unit( cycle );
+    if ( ready + (long) fifo.silent < frames ) filling = false; // the silence ends too early
     const double surplus = left - usual * ratio;
     const Fifo::Mark mark = fifo.pull( frames, time( graph + later ) );
     const float *block = reinterpret_cast<const float *>( fifo.block.data() );
@@ -180,9 +194,14 @@ struct Test {
         if ( heard == 0 ) continue;
         if ( !quiet ) {
           breaks++;
-          check( ready < frames, "silence although enough frames wait" );
-          usual = unit( cycle ); // the reserve is new
+          // Input that is lost here can have silence in its place, but no more than what is lost.
+          hole = lostAt( heard + 1 );
+          filling = ready >= frames;
+          if ( filling ) filled++;
+          check( !filling || hole, "silence although enough frames wait" );
+          if ( ready < frames ) usual = unit( cycle ); // the reserve is new
         }
+        if ( filling ) check( --hole >= ( ratio == 1 ? 0 : -1 ), "more silence than input was lost" );
         quiet = true;
         silence++;
         continue;
@@ -279,11 +298,16 @@ static void testAll( unsigned int asked, unsigned int cycle, bool first, bool pl
     test.next( cycle );
     test.run( 20, cycle, first );
     test.check( test.breaks == 1, "one interruption" );
-    test.check( test.near( latency ) || test.near( latency - cycle ), "the latency" );
+    // Silence takes its place if the reserve is long enough to know that it is lost.
+    const bool filled = latency >= 4 * cycle;
+    test.check( test.filled == filled && ( !filled || test.silence == (long) cycle ), "silence in the place of the lost input" );
+    test.check( test.near( latency ) || ( !filled && test.near( latency - cycle ) ), "the latency" );
     test.run( 20, cycle, true );
     test.check( test.breaks <= ( latency > cycle ? 1 : 2 ), "silence only when the reserve is needed" );
     test.run( 20, cycle, false );
     test.check( test.breaks <= ( latency > cycle ? 1 : 2 ), "the reserve is back" );
+    test.run( 20, (unsigned int) latency, true );
+    test.check( test.breaks <= ( filled ? 1 : 2 ), "one interruption for each loss" );
   }
   {
     // The input is so late that the reserve is not enough. The server does not
@@ -478,12 +502,13 @@ static void testRandom( unsigned int seed )
   int reasons = 0;
   for ( int i=0; i<400; i++ ) {
     if ( chance( 20 ) ) first = !first;
+    const unsigned int before = cycle;
     if ( chance( 2 ) ) {
       cycle = 32u << random() % 7;
       longest = std::max( longest, cycle );
       if ( cycle * test.ratio > test.fifo.latency ) reasons++; // the reserve is not enough for these
     }
-    test.off = inexact ? cycle * ( random() % 41 / 100. - 0.2 ) : 0;
+    test.off = inexact ? std::min( before, cycle ) * ( random() % 41 / 100. - 0.2 ) : 0; // the clock never goes back
     test.loose = inexact ? longest : 0;
     if ( pauses && chance( 2 ) ) { // the server makes no cycle
       test.graph += random() % 5000;
@@ -584,6 +609,113 @@ static void testReviews( void )
       test.run( 20, 256, false );
     }
     test.check( test.silence == 0 && test.near( 256 ), "the latency is back" );
+  }
+}
+
+// Input that is really lost. Silence takes its place if the reserve lasts until
+// that is known. "order" are the calls around the loss.
+static void testLosses( void )
+{
+  struct { const char *name; unsigned int asked, cycle; const char *order; int filled; long silence; double latency; } const cases[] = {
+    { "the shortest reserve that is enough", 512, 128, "lo|", 1, 128, 512 },
+    { "a shorter one", 256, 128, "lo|", 0, 0, 128 },
+    { "two in a row", 1024, 128, "lo|lo|", 1, 256, 1024 },
+    { "three in a row", 1024, 128, "lo|lo|lo|", 1, 384, 1024 },
+    { "more than the reserve", 1024, 128, "lo|lo|lo|lo|lo|lo|lo|lo|lo|lo|", 0, 1280, 1024 },
+    { "two with one between them", 1024, 128, "lo|io|lo|", 2, 256, 1024 },
+    { "both directions miss the cycle", 1024, 128, "lx|", 0, 0, 1024 },
+    { "after an output was missed", 1024, 128, "ix|io|lo|", 0, 0, 1024 },
+    { "before an output is missed", 1024, 128, "lo|io|ix|", 0, 0, 1024 },
+    { "and the next one is late, so nobody knows which one is lost", 1024, 128, "lo|o|Ioi|", 0, 0, 896 },
+    { "after a late one", 1024, 128, "o|Ioi|lo|", 1, 128, 1024 },
+    { "none, three in a row are late", 1024, 320, "o|Io|Io|Ioi|", 0, 0, 1024 },
+    { "none, five in a row are late", 1024, 128, "o|Io|Io|Io|Io|Ioi|", 0, 0, 1024 }
+  };
+  for ( const auto &part : cases )
+    for ( int first=0; first<2; first++ )
+      for ( int planar=0; planar<2; planar++ ) {
+        Test test( std::string( "lost input: " ) + part.name + ( first ? ", output first" : ", input first" ), part.asked, planar != 0 );
+        test.run( 40, part.cycle, first != 0 );
+        std::string order( part.order );
+        if ( first ) for ( size_t i=1; i<order.size(); i++ ) if ( ( order[i] == 'o' || order[i] == 'x' ) && ( order[i-1] == 'i' || order[i-1] == 'l' ) ) std::swap( order[i], order[i-1] );
+        test.calls( order.c_str(), part.cycle );
+        for ( int i=0; i<40; i++ ) {
+          test.run( part.cycle, first != 0 );
+          test.check( part.latency < part.asked || std::string( part.order ).find( 'x' ) != std::string::npos || part.filled == 0 || test.near( part.latency ), "the latency stays" );
+        }
+        test.check( test.filled == part.filled && test.silence == part.silence, "the silence" );
+        test.check( test.near( part.latency ), "the latency" );
+        const int breaks = test.breaks;
+        test.run( 20, part.asked, true );
+        test.check( test.breaks == breaks + ( part.latency < part.asked ), "no other interruption when the cycles get longer" );
+      }
+  // The next input but one is late, and the times are not exact.
+  for ( const double wrong : { -7., 7. } ) {
+    Test test( "lost input before a late one, and the time is wrong by " + std::to_string( (int) wrong ), 1024, false );
+    test.run( 40, 128, true );
+    test.calls( "ol|oi|o|", 128 );
+    test.off = wrong;
+    test.calls( "Ioi|", 128 );
+    test.run( 40, 128, true );
+    test.check( test.filled == 1 && test.silence == 128 && test.near( 1024 ), "silence in the place of the lost input" );
+  }
+  // A loss just when the length of the cycles changes.
+  for ( unsigned int before=64; before<=1024; before*=2 )
+    for ( unsigned int after=64; after<=1024; after*=2 )
+      for ( int first=0; first<2; first++ ) {
+        Test test( "lost input when cycles of " + std::to_string( before ) + " become " + std::to_string( after ), 1024, false );
+        test.run( 40, before, first != 0 );
+        test.loseInput( after );
+        test.output( after );
+        test.next( after );
+        test.run( 40, after, first != 0 );
+        test.check( test.breaks == 1 && test.silence <= (long) after, "one interruption" );
+        test.run( 20, 1024, true );
+        test.check( test.breaks <= 2, "no more than one other interruption" );
+      }
+  // In the first cycles, while silence still goes ahead, and just after it.
+  for ( int cycles=1; cycles<12; cycles++ )
+    for ( int first=0; first<2; first++ ) {
+      Test test( "lost input " + std::to_string( cycles ) + " cycles after the start", 1024, false );
+      test.run( cycles, 128, first != 0 );
+      test.calls( first ? "ol|" : "lo|", 128 );
+      test.run( 40, 128, first != 0 );
+      test.check( test.breaks <= 1 && test.near( 1024 ), "the latency" );
+      const int breaks = test.breaks;
+      test.run( 20, 1024, true );
+      test.check( test.breaks == breaks, "no other interruption" );
+    }
+  // The clock of the server is another one now, or it stood still. Nothing is lost.
+  for ( const double jump : { 100., 5000., 1e6, 1e12, -100., -5000., -40000. } )
+    for ( int first=0; first<2; first++ ) {
+      Test test( "the time of the graph jumps by " + std::to_string( (long) jump ), 1024, false );
+      test.loose = jump < 0 ? 1e6 : 0; // the frames that wait have no right time then
+      test.run( 40, 128, first != 0 );
+      test.graph += jump;
+      test.run( 40, 128, first != 0 );
+      test.check( test.breaks == 0 && test.near( 1024 ), "nothing changes" );
+      // And with an input that is really lost there.
+      test.graph += jump;
+      test.loseInput( 128 );
+      test.output( 128 );
+      test.next( 128 );
+      test.run( 40, 128, first != 0 );
+      test.check( test.breaks == 1 && test.silence <= 128 && test.fifo.latency <= 1024, "no more silence than the reserve lacks" );
+    }
+  {
+    // Recorded with PipeWire 1.6.2: a stream of 44100 Hz that has asked for 480
+    // frames, in cycles of 128 of the server. The first input is shorter. The
+    // server leaves out one input 90 ms after the start, while something else is
+    // connected. Later it makes the cycles that the stream has asked for.
+    Test test( "a start with PipeWire 1.6", 480, false, 44100 );
+    test.counted[0] = 0;
+    test.run( 34, 128, true );
+    test.calls( "ol|", 128 );
+    test.run( 500, 128, true );
+    test.check( test.breaks == 1 && test.filled == 1 && std::labs( test.silence - 118 ) <= 2, "silence in the place of the lost input" );
+    test.check( test.near( 470.4 + 8 ), "the latency" );
+    test.run( 350, 512, true );
+    test.check( test.breaks == 1, "no gap when the cycles get longer" );
   }
 }
 
@@ -726,11 +858,12 @@ template <> double get<S24>( S24 sample ) { return sample.asInt() / 8388607.; }
 
 // At both ends of silence, a loud tone fades without a step that would click, and
 // nothing is allocated.
-template <typename Sample> static void testFades( RtAudioFormat format, const char *text, unsigned int cycle, bool planar )
+// "asked" is the reserve. If it is long, silence takes the place of the lost input.
+template <typename Sample> static void testFades( RtAudioFormat format, const char *text, unsigned int cycle, unsigned int asked, bool planar )
 {
   Fifo fifo;
-  fifo.setup( 8 * 8192, format, sizeof( Sample ), 2, planar, 48000, cycle );
-  const std::string name = std::string( "fades of " ) + text + ", cycles of " + std::to_string( cycle ) + ( planar ? ", planar" : "" );
+  fifo.setup( 8 * 8192, format, sizeof( Sample ), 2, planar, 48000, asked );
+  const std::string name = std::string( "fades of " ) + text + ", cycles of " + std::to_string( cycle ) + " and a reserve of " + std::to_string( asked ) + ( planar ? ", planar" : "" );
   std::vector<Sample> samples( 2 * cycle );
   double last[2] = { 0, 0 }, worst = 0;
   long number = 0, silence = 0;
@@ -775,15 +908,16 @@ template <typename Sample> static void testFades( RtAudioFormat format, const ch
 
 static void testAllFades( void )
 {
-  const unsigned int cycles[] = { 64, 256, 1024 };
-  for ( unsigned int cycle : cycles )
+  const unsigned int cycles[][2] = { { 64, 64 }, { 256, 256 }, { 1024, 1024 }, { 64, 1024 }, { 128, 1024 }, { 512, 4096 } };
+  for ( const unsigned int *sizes : cycles )
     for ( int planar=0; planar<2; planar++ ) {
-      testFades<signed char>( RTAUDIO_SINT8, "8 bits", cycle, planar != 0 );
-      testFades<Int16>( RTAUDIO_SINT16, "16 bits", cycle, planar != 0 );
-      testFades<S24>( RTAUDIO_SINT24, "24 bits", cycle, planar != 0 );
-      testFades<Int32>( RTAUDIO_SINT32, "32 bits", cycle, planar != 0 );
-      testFades<float>( RTAUDIO_FLOAT32, "float", cycle, planar != 0 );
-      testFades<double>( RTAUDIO_FLOAT64, "double", cycle, planar != 0 );
+      const unsigned int cycle = sizes[0], asked = sizes[1];
+      testFades<signed char>( RTAUDIO_SINT8, "8 bits", cycle, asked, planar != 0 );
+      testFades<Int16>( RTAUDIO_SINT16, "16 bits", cycle, asked, planar != 0 );
+      testFades<S24>( RTAUDIO_SINT24, "24 bits", cycle, asked, planar != 0 );
+      testFades<Int32>( RTAUDIO_SINT32, "32 bits", cycle, asked, planar != 0 );
+      testFades<float>( RTAUDIO_FLOAT32, "float", cycle, asked, planar != 0 );
+      testFades<double>( RTAUDIO_FLOAT64, "double", cycle, asked, planar != 0 );
     }
 }
 
@@ -815,6 +949,7 @@ int main( int argc, char *argv[] )
       testAll( 1024, 64, first != 0, planar != 0 );
     }
   testReviews();
+  testLosses();
   testRoom();
   testAllFades();
   const unsigned int pairs[][2] = { { 512, 256 }, { 256, 512 }, { 8192, 64 }, { 64, 8192 }, { 1024, 128 }, { 128, 1024 }, { 256, 256 } };

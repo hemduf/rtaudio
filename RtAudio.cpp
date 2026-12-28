@@ -981,6 +981,9 @@ public: // for the test
 
     // only for the thread that takes them.
     bool begun = false;     // some were taken
+    Mark taken[256];        // how many each time, and the time
+    size_t turns = 0;
+    size_t filled = 0;      // the frame after the last input that silence has taken the place of, and one more
     size_t reserve = 0;     // what waits when both directions have run
     size_t limit = 0;       // the same as it should be
     size_t silent = 0;      // frames of silence that go in before those that wait
@@ -15665,7 +15668,7 @@ void RtApiPipe :: Fifo :: setup( size_t frames, RtAudioFormat sampleFormat, size
 void RtApiPipe :: Fifo :: clear()
 {
   written = read = last = marked = 0;
-  usual = 0;
+  usual = turns = filled = 0;
   full = resampled = begun = false;
   quiet = true;
   reserve = limit = silent = 0;
@@ -15812,15 +15815,26 @@ void RtApiPipe :: Fifo :: soften( size_t frames, size_t done, size_t part )
 // never less than that. when the cycles get shorter, it stays as it is: leaving
 // something out would be a gap.
 //
-// later, silence goes in only when fewer frames wait than this cycle takes, or
-// to fill the reserve again while the sound is silent anyway. frames are left
-// out only when more than two cycles too much wait, each not shorter than the
-// stream has asked for.
+// later, silence goes in only where input is lost, as much as is lost, when fewer
+// frames wait than this cycle takes, or to fill the reserve again while the sound
+// is silent anyway. frames are left out only when more than two cycles too much
+// wait, each not shorter than the stream has asked for.
 //
 // - an input that is only late changes nothing.
-// - the input of a cycle is lost: that is a gap which nobody can fill, and less
-//   waits from then on. this side cannot say if an input is lost or late, so it
-//   does nothing until frames are missing, and then puts in the whole reserve.
+// - the input of a cycle is lost: the times of the inputs have a hole there. that
+//   is also so when an input is late and gets the time of the next cycle, until
+//   an input that is on time comes with the same time as the one before it. so a
+//   hole counts as a loss when two more inputs have come after the one behind it
+//   and the cycle of the last one is over. the output must also have run in the
+//   missing cycles, or else the server only stood still. what it took in them is
+//   what is lost.
+//   if this is known before the sound gets to the hole, silence takes the place
+//   of what is lost, and the latency stays. that takes a reserve of four cycles.
+//   if the sound gets there first, it goes on without silence, which would be
+//   another gap later. less waits from then on, until frames are missing, and
+//   then the whole reserve goes in.
+//   more late inputs in a row than the reserve holds cycles would look like a
+//   loss.
 // - the output of a cycle is missed: one cycle more waits from then on.
 RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &time )
 {
@@ -15862,6 +15876,63 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &t
   const bool any = begin != end;
   const bool came = any && ( now == 0 || marks[( newest - 1 ) % 256].time == now );
 
+  taken[turns++ % 256] = { frames, now, 0 };
+
+  // what the output has taken after one cycle and before another one.
+  const auto between = [&]( long long after, long long before )
+  {
+    size_t sum = 0;
+
+    for ( size_t k = turns; k > 0 && k + 200 > turns && taken[( k - 1 ) % 256].time > after; k-- )
+    {
+      sum += taken[( k - 1 ) % 256].time < before ? taken[( k - 1 ) % 256].frame : 0;
+    }
+
+    return sum;
+  };
+
+  size_t hole = 0, gap = 0, lost = 0; // the first frame after input that is lost, the silence in its place, and all of it that still comes
+  double early = 0;
+
+  // from the newest input back to the first one that still waits.
+  for ( size_t i = newest; i > 1 && i + 200 > newest; i-- )
+  {
+    const Mark &mark = marks[( i - 1 ) % 256], &before = marks[( i - 2 ) % 256];
+
+    if ( (std::ptrdiff_t)( mark.frame - begin ) < 0 )
+    {
+      break;
+    }
+
+    const double length = (double)( mark.frame - before.frame ), own = (double)( ( i < newest ? marks[i % 256].frame : end ) - mark.frame );
+    const double jump = mark.time && before.time ? (double)( mark.time - before.time ) * rate / 1e9 - length : 0, least = std::max( length, own ) / 2;
+
+    if ( jump < -least )
+    {
+      early -= jump; // this one was on time, and one before it was late
+    }
+
+    else if ( jump > least && early > 0 )
+    {
+      early = early - jump > least ? early - jump : 0;
+    }
+
+    else if ( jump > least )
+    {
+      const bool sure = i + 2 <= newest && marks[( i + 1 ) % 256].time < now;
+
+      // the output went on in these cycles, or the whole graph stood still.
+      const size_t missing = between( before.time + (long long)( length * 0.5e9 / rate ), mark.time );
+
+      if ( missing && mark.frame + 1 != filled )
+      {
+        hole = mark.frame;
+        gap = sure ? missing : 0;
+        lost += missing;
+      }
+    }
+  }
+
   if ( begun || any )
   {
     const size_t cycle = std::max( usual, std::max<size_t>( frames, last ) ), wanted = cycle + ( resampled ? 8 : 0 );
@@ -15871,7 +15942,10 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &t
     std::ptrdiff_t left = (std::ptrdiff_t)waiting - (std::ptrdiff_t)( came ? frames : 0 );
     size_t excess = 0;
 
-    if ( !begun || waiting < frames || ( quiet && left < (std::ptrdiff_t)wanted ) )
+    // in the place of lost input, no more silence goes in than what is lost.
+    const bool refill = quiet && begin + 1 != filled && left < (std::ptrdiff_t)wanted;
+
+    if ( !begun || waiting < frames || refill )
     {
       if ( left < (std::ptrdiff_t)wanted )
       {
@@ -15908,6 +15982,20 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &t
 
     // an input that is late is not a change.
     left = std::max<std::ptrdiff_t>( left, 0 );
+
+    // no more silence than the reserve lacks.
+    const size_t lacks = limit - std::min( limit, (size_t)left );
+
+    gap = std::min( gap, lacks );
+
+    // the frames before a hole are heard as late as ever, also when no input has
+    // come after it yet.
+    if ( newest && marks[( newest - 1 ) % 256].time )
+    {
+      lost += between( marks[( newest - 1 ) % 256].time + (long long)( last * 0.5e9 / rate ), now );
+    }
+
+    left += std::min( lost, lacks );
     latency = (double)std::max( (size_t)left, reserve );
     reserve = left;
   }
@@ -15917,6 +16005,13 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &t
 
   for ( size_t done = 0, part; done < frames; done += part )
   {
+    if ( gap && begin == hole )
+    {
+      silent += gap;
+      gap = 0;
+      filled = hole + 1;
+    }
+
     const bool silence = silent || begin == end;
 
     if ( silence != quiet )
@@ -15946,7 +16041,7 @@ RtApiPipe::Fifo::Mark RtApiPipe :: Fifo :: pull( size_t frames, const pw_time &t
       continue;
     }
 
-    part = std::min( std::min( end - begin, frames - done ), capacity - begin % capacity );
+    part = std::min( std::min( ( gap ? hole : end ) - begin, frames - done ), capacity - begin % capacity );
     copy( block.data(), frames, done, data.data(), capacity, begin % capacity, part );
 
     soften( frames, done, part );
