@@ -46,38 +46,66 @@ static const float LEVEL = 0.001f;
 typedef std::chrono::steady_clock Clock;
 
 // What the server gives to the input. RtAudio calls these functions, and they
-// call the ones of PipeWire.
-static std::atomic<pw_stream *> capture( nullptr );
+// call the ones of PipeWire. A stream each for the output and the input.
+struct Watch {
+  pw_stream *stream;
+  pw_stream_events events;
+  void ( *process )( void * );
+  bool input;
+  int calls;                        // of process since a buffer was taken
+  double due, shortest;             // when the next input begins, or 0, and the shortest one, in seconds
+};
+static Watch watches[2];
+static int streams = 0;
 static std::atomic<long> lost( 0 );
 static std::atomic<unsigned int> streamRate( 0 );
-static double due = 0, shortest = 0; // when the next input begins, or 0, and the shortest one, in seconds
+
+template <int N> static void process( void *data )
+{
+  watches[N].calls++;
+  watches[N].process( data );
+}
+
+extern "C" void pw_stream_add_listener( pw_stream *stream, spa_hook *listener, const pw_stream_events *events, void *data )
+{
+  static const auto original = reinterpret_cast<decltype( &pw_stream_add_listener )>( dlsym( RTLD_NEXT, "pw_stream_add_listener" ) );
+  const int n = streams++ % 2;
+  watches[n] = Watch();
+  watches[n].stream = stream;
+  watches[n].events = *events;
+  watches[n].process = events->process;
+  watches[n].events.process = n ? process<1> : process<0>;
+  original( stream, listener, &watches[n].events, data );
+}
 
 extern "C" int pw_stream_connect( pw_stream *stream, enum pw_direction direction, uint32_t target, enum pw_stream_flags flags, const spa_pod **parameters, uint32_t count )
 {
   static const auto original = reinterpret_cast<decltype( &pw_stream_connect )>( dlsym( RTLD_NEXT, "pw_stream_connect" ) );
-  if ( direction == PW_DIRECTION_INPUT ) {
-    due = 0;
-    capture = stream;
-  }
+  for ( Watch &watch : watches ) if ( watch.stream == stream ) watch.input = direction == PW_DIRECTION_INPUT;
   return original( stream, direction, target, flags, parameters, count );
+}
+
+static void given( Watch &watch, const pw_time &time, const spa_buffer &from )
+{
+  const double frames = from.datas[0].chunk->size / sizeof( float ) / ( from.n_datas > 1 ? 1 : 2 );
+  const bool left = watch.calls > 1; // RtAudio did not take a buffer when it was there
+  watch.calls = 0;
+  if ( !frames || !time.rate.denom ) return;
+  const double begin = (double) time.ticks * time.rate.num / time.rate.denom, length = frames / streamRate;
+  watch.shortest = watch.due ? std::min( watch.shortest, length ) : length;
+  // More time than the last input lasts: there was none in between.
+  if ( watch.due && begin - watch.due > 0.5 * watch.shortest && !left ) lost++;
+  watch.due = begin + length;
 }
 
 extern "C" pw_buffer *pw_stream_dequeue_buffer( pw_stream *stream )
 {
   static const auto original = reinterpret_cast<decltype( &pw_stream_dequeue_buffer )>( dlsym( RTLD_NEXT, "pw_stream_dequeue_buffer" ) );
-  pw_time time = {};
-  const bool known = stream == capture && pw_stream_get_time_n( stream, &time, sizeof( time ) ) == 0 && time.rate.denom;
   pw_buffer *buffer = original( stream );
-  if ( !known || !buffer ) return buffer;
-  const spa_buffer &from = *buffer->buffer;
-  const double frames = from.datas[0].chunk->size / sizeof( float ) / ( from.n_datas > 1 ? 1 : 2 );
-  if ( !frames ) return buffer;
-  const double begin = (double) time.ticks * time.rate.num / time.rate.denom, length = frames / streamRate;
-  shortest = due ? std::min( shortest, length ) : length;
-  // More time than the last input lasts: there was none in between. If more than
-  // this one waits, RtAudio has not taken one that was there.
-  if ( due && begin - due > 0.5 * shortest && time.avail_buffers < 2 ) lost++;
-  due = begin + length;
+  pw_time time = {};
+  for ( Watch &watch : watches ) {
+    if ( buffer && watch.stream == stream && watch.input && pw_stream_get_time_n( stream, &time, sizeof( time ) ) == 0 ) given( watch, time, *buffer->buffer );
+  }
   return buffer;
 }
 
