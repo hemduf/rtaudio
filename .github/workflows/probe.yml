@@ -1,0 +1,11 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        set +e; python3 base/ex.py RtAudio.cpp > fifo.h
+        (cat fifo.h; echo '#define PIPEFIFO_ALONE'; cat tests/pipefifo.cpp) > all.cpp; g++ -std=c++11 -O2 -w all.cpp -o all; ./all 60000 1 > all.txt; grep FAILED all.txt | cut -c1-150 | sed 's/^/RESULT /'; for s in $(grep -o 'random [0-9]*' all.txt | sort -u | awk '{print $2}' | head -8); do python3 base/oneci.py $s; (cat fifo.h; echo '#define PIPEFIFO_ALONE'; cat one.t.cpp) > one.cpp; g++ -std=c++11 -O1 -w one.cpp -o one && ./one > one.txt; echo "RESULT seed $s"; grep -B90 -A3 -m1 FAILED one.txt | cut -c1-150 | sed 's/^/ROW /'; done; exit 0
