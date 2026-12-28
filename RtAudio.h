@@ -961,11 +961,13 @@ class RTAUDIO_DLL_PUBLIC RtAudio
     directions in any order, so one cycle of the server is kept in reserve,
     and not less than the largest power of two in the buffer size that the
     stream has asked for, which the server counts in its own sample rate.
-    Silence only goes in when fewer frames wait than a cycle takes: when an
-    input did not come, or came late, or when the server makes longer cycles
-    than before.  Then the whole reserve is filled again, and it stays as large
-    until the next silence or start, also when the cycles get shorter.  Less
-    waits after an input is lost, until then.  When the output misses a cycle,
+    When an input is lost, silence takes its place, if the reserve holds four
+    cycles or more: it takes that long to tell it from one that is late.
+    Otherwise less waits from then on.  Silence also goes in when fewer frames
+    wait than a cycle takes, because an input did not come, or came late, or
+    because the server makes longer cycles than before.  Then the whole reserve
+    is filled again, and it stays as large until the next silence or start, also
+    when the cycles get shorter.  When the output misses a cycle,
     one more waits from then on.  When more than two cycles too much wait, each
     not shorter than that size, they are left out.  That is counted from the
     reserve, which longer cycles make larger only by what really waits.  So the
