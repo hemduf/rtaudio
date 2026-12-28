@@ -1,0 +1,20 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy: { fail-fast: false, matrix: { m: [ all, san, plants ] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        sudo apt-get update -q >/dev/null; sudo apt-get install -y -q libpipewire-0.3-dev >/dev/null
+        set +e; D="-std=c++11 -D__LINUX_PIPE__ -I. $(pkg-config --cflags libpipewire-0.3)"; L="$(pkg-config --libs libpipewire-0.3) -lpthread"
+        show() { sed 's/ (at.*//;s/random [0-9]*/random/;s/calls [^ ]*/calls X/' $1 | sort | uniq -c | sort -rn | head -${2:-40}; }
+        case ${{matrix.m}} in
+        all) g++ $D -O2 -Wall -Wextra tests/pipefifo.cpp -o f $L 2>&1 | grep -E "warning|error" | grep "pipefifo.cpp\|error" | head
+          time ./f > o.txt; echo "RESULT default exit $?"; show o.txt; grep FAILED: o.txt | head -40
+          time ./f 60000 4 > o4.txt; echo "RESULT big exit $?"; show o4.txt; grep FAILED: o4.txt | awk 'NR%100==1' | head -40;;
+        san) g++ $D -O1 -g -fsanitize=address,undefined tests/pipefifo.cpp -o f $L; ./f 2000 3 > o.txt 2>&1; echo "RESULT sanitizers exit $?"; show o.txt 10; grep -m5 "runtime error\|ERROR:" o.txt;;
+        plants) python3 base/plantci.py "$D" "$L";;
+        esac; exit 0
