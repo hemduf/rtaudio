@@ -48,7 +48,7 @@ struct Test {
   bool filling;      // the silence is in the place of lost input
   long hole;         // and may still have so many frames
   int filled;        // how often silence took such a place
-  static long guessed; // how often it only looked like one
+  static long guessed[2]; // how often it only looked like one: after a late input, or as many were late
   int breaks;        // interruptions of the sound
   bool quiet;
   unsigned int asked;
@@ -159,16 +159,19 @@ struct Test {
   // three cycles. An input is late and the next one is lost: that looks as if the
   // late one were lost and the next one on time. Or so many inputs in a row are
   // late that the reserve ends before one is on time.
-  long looksLost( long first ) const
+  long looksLost( long first )
   {
     size_t i = 0;
     long late = due; // those that should have come before this cycle
     while ( i < inputs.size() && inputs[i].first != first ) i++;
     for ( ; i < inputs.size() && inputs[i].given > inputs[i].time; i++, late++ ) {
       const long next = lostAt( inputs[i].last + 1 );
-      if ( next ) return fifo.latency > 3. * came * ratio ? next : 0;
+      if ( next && fifo.latency <= 3. * came * ratio ) return 0;
+      if ( next ) { guessed[0]++; return next; }
     }
-    return i == inputs.size() && late > 3 && late * came * ratio >= fifo.latency - exact() ? (long) ( came * ratio ) : 0;
+    if ( i < inputs.size() || late < 4 || late * came * ratio < fifo.latency - exact() ) return 0;
+    guessed[1]++;
+    return (long) ( came * ratio );
   }
 
   // The time of the first frame of a block must be that of its input. An input
@@ -198,6 +201,9 @@ struct Test {
     usual = std::max( usual, std::min( unit( cycle ), (long) std::ceil( left / ratio ) ) );
     if ( quiet && !filling && left < unit( cycle ) * ratio ) usual = unit( cycle );
     if ( ready + (long) fifo.silent < frames ) filling = false; // the silence ends too early
+    long ahead = 0; // silence that can still come in the place of lost input
+    for ( const std::pair<long, long> &part : lost ) if ( part.first > heard + 1 && part.second < number ) ahead += part.second - part.first + 1;
+    const bool whole = ready + ahead >= frames;
     const double surplus = left - usual * ratio;
     const Fifo::Mark mark = fifo.pull( frames, time( graph + later ) );
     const float *block = reinterpret_cast<const float *>( fifo.block.data() );
@@ -211,12 +217,13 @@ struct Test {
           breaks++;
           // Input that is lost here can have silence in its place, but no more than what is lost.
           hole = lostAt( heard + 1 );
-          filling = ready >= frames;
-          if ( filling && !hole ) { hole = looksLost( heard + 1 ); if ( hole ) guessed++; }
+          filling = ready >= frames || ( hole && whole );
+          if ( filling && !hole ) hole = looksLost( heard + 1 );
           if ( filling ) filled++;
           check( !filling || hole, "silence although enough frames wait" );
-          if ( ready < frames ) usual = unit( cycle ); // the reserve is new
+          if ( !filling ) usual = unit( cycle ); // the reserve is new
         }
+        if ( filling && hole == 0 && lostAt( heard + 1 ) ) hole = looksLost( heard + 1 + lostAt( heard + 1 ) ); // one more, after a late one
         if ( filling ) check( --hole >= ( ratio == 1 ? 0 : -1 ), "more silence than input was lost" );
         quiet = true;
         silence++;
@@ -294,7 +301,7 @@ struct Test {
   bool near( double latency ) const { return std::fabs( fifo.latency - latency ) <= ( ratio == 1 ? 0 : 12 ); }
 };
 
-long Test::guessed = 0;
+long Test::guessed[2] = { 0, 0 };
 
 static void testAll( unsigned int asked, unsigned int cycle, bool first, bool planar )
 {
@@ -491,6 +498,8 @@ static void testOrders( const std::string &calls, int cycles, bool lateIn, bool 
       count++;
       // Where frames are left out in a late output, one cycle too many is.
       const bool late = test.cuts && calls.find( 'O' ) != std::string::npos;
+      // A reserve of eight cycles is long enough to give every loss its silence.
+      if ( asked >= 8 * cycle ) test.check( test.fifo.latency >= test.usual, "silence in the place of the lost input" );
       test.check( lost || test.silence || test.fifo.latency >= test.usual - ( late ? (long) cycle : 0 ), "the whole reserve waits" );
     }
     return;
@@ -648,7 +657,12 @@ static void testLosses( void )
     { "both directions miss the cycle", 1024, 128, "lx|", 0, 0, 1024 },
     { "after an output was missed", 1024, 128, "ix|io|lo|", 0, 0, 1024 },
     { "before an output is missed", 1024, 128, "lo|io|ix|", 0, 0, 1024 },
-    { "and the next one is late, so nobody knows which one is lost", 1024, 128, "lo|o|Ioi|", 0, 0, 896 },
+    { "and the next one is late", 1024, 128, "lo|o|Ioi|", 1, 128, 1024 },
+    { "in a cycle with a late output", 1024, 128, "l|Oio|", 1, 128, 1024 },
+    { "in a row of late outputs", 1024, 128, "i|Ol|Oio|", 1, 128, 1024 },
+    { "two in a row, the shortest reserve", 512, 128, "lo|lo|", 1, 256, 512 },
+    { "three in a row, the shortest reserve", 512, 128, "lo|lo|lo|", 1, 384, 512 },
+    { "after a late output", 1024, 128, "i|Olo|", 1, 128, 1024 },
     { "after a late one", 1024, 128, "o|Ioi|lo|", 1, 128, 1024 },
     { "none, three in a row are late", 1024, 320, "o|Io|Io|Ioi|", 0, 0, 1024 },
     { "none, five in a row are late", 1024, 128, "o|Io|Io|Io|Io|Ioi|", 0, 0, 1024 }
@@ -671,6 +685,44 @@ static void testLosses( void )
         test.run( 20, part.asked, true );
         test.check( test.breaks == breaks + ( part.latency < part.asked ), "no other interruption when the cycles get longer" );
       }
+  {
+    // One more cycle waits, so only one of two lost ones needs silence. Both places
+    // are in one block.
+    Test test( "two lost inputs after a missed output, and longer cycles", 1024, false );
+    test.run( 40, 128, true );
+    test.calls( "xi|oi|ol|oi|ol|", 128 );
+    test.run( 4, 128, true );
+    test.run( 20, 1024, true );
+    test.check( test.silence == 128 && test.near( 1024 ), "no more silence than the reserve lacks" );
+  }
+  {
+    // The reserve has very many cycles.
+    Test test( "lost input in a reserve of 128 cycles", 4096, false );
+    test.run( 400, 32, false );
+    test.calls( "lo|", 32 );
+    test.run( 400, 32, false );
+    test.check( test.filled == 1 && test.silence == 32 && test.near( 4096 ), "silence in the place of the lost input" );
+  }
+  {
+    // The first inputs have no time.
+    Test test( "times that begin later", 1024, false );
+    test.noTime = true;
+    test.run( 20, 128, true );
+    test.noTime = false;
+    test.run( 40, 128, true );
+    test.check( test.breaks == 0 && test.near( 1024 ), "nothing changes" );
+  }
+  // Longer cycles come while the place of the lost input still waits. It is in the
+  // middle of a block then.
+  for ( int cycles=3; cycles<8; cycles++ )
+    for ( int first=0; first<2; first++ ) {
+      Test test( "longer cycles " + std::to_string( cycles ) + " cycles after a lost input", 1024, false );
+      test.run( 40, 128, first != 0 );
+      test.calls( first ? "ol|" : "lo|", 128 );
+      test.run( cycles, 128, first != 0 );
+      test.run( 20, 1024, true );
+      test.check( test.breaks == 1 && test.silence == 128 && test.near( 1024 ), "silence only in the place of the lost input" );
+    }
   // The next input but one is late, and the times are not exact.
   for ( const double wrong : { -7., 7. } ) {
     Test test( "lost input before a late one, and the time is wrong by " + std::to_string( (int) wrong ), 1024, false );
@@ -692,9 +744,27 @@ static void testLosses( void )
         test.next( after );
         test.run( 40, after, first != 0 );
         test.check( test.breaks == 1 && test.silence <= (long) after, "one interruption" );
+        const bool filled = 4 * std::max( before, after ) <= 1024;
+        test.check( !filled || ( test.silence == (long) after && test.near( 1024 ) ), "silence in the place of the lost input" );
         test.run( 20, 1024, true );
-        test.check( test.breaks <= 2, "no more than one other interruption" );
+        test.check( test.breaks <= ( filled ? 1 : 2 ), "no other interruption" );
       }
+  {
+    // Only the first input is lost here. The second one is late, just before the
+    // cycles get longer.
+    Test test( "a late input just before longer cycles", 1024, false );
+    test.run( 12, 512, false );
+    test.calls( "lo|", 512 );
+    test.run( 4, 512, false );
+    test.run( 40, 64, false );
+    test.output( 64 );
+    test.next( 64 );
+    test.graph -= 64;
+    test.input( 64, 64 );
+    test.graph += 64;
+    test.run( 40, 128, false );
+    test.check( test.breaks == 1 && test.filled == 0, "nothing else is lost" );
+  }
   // In the first cycles, while silence still goes ahead, and just after it.
   for ( int cycles=1; cycles<12; cycles++ )
     for ( int first=0; first<2; first++ ) {
@@ -738,6 +808,41 @@ static void testLosses( void )
     test.check( test.near( 470.4 + 8 ), "the latency" );
     test.run( 350, 512, true );
     test.check( test.breaks == 1, "no gap when the cycles get longer" );
+  }
+}
+
+// Each direction has a clock of its own, whose times are not exact. Nothing is lost.
+static void testClocks( unsigned int phase )
+{
+  Fifo fifo;
+  fifo.setup( 8 * 8192, RTAUDIO_FLOAT32, sizeof( float ), 1, false, 48000, 1024 );
+  fifo.fade = 0;
+  std::mt19937 random( phase );
+  std::vector<float> samples( 128, 1 );
+  long silence = 0;
+  for ( int i=0; i<4000; i++ )
+    for ( int side=0; side<2; side++ ) {
+      pw_time time = {};
+      time.now = (long long) ( ( 48000 + 128. * i + ( side ? phase : 0 ) + random() % 21 - 10. ) * 1e9 / 48000 );
+      time.rate.num = 1;
+      time.rate.denom = 48000;
+      if ( side ) {
+        fifo.pull( 128, time );
+        for ( int k=0; k<128 && i>100; k++ ) silence += reinterpret_cast<const float *>( fifo.block.data() )[k] == 0;
+        continue;
+      }
+      spa_chunk chunk = {};
+      spa_data data = {};
+      data.data = samples.data();
+      data.chunk = &chunk;
+      spa_buffer buffer = {};
+      buffer.n_datas = 1;
+      buffer.datas = &data;
+      fifo.push( buffer, 128, time, 0 );
+    }
+  if ( silence || fifo.written - fifo.read > 2048 ) {
+    failures++;
+    std::cout << "FAILED: two clocks, " << phase << " frames apart: " << silence << " frames of silence, " << fifo.written - fifo.read << " wait" << std::endl;
   }
 }
 
@@ -977,14 +1082,17 @@ int main( int argc, char *argv[] )
   const unsigned int pairs[][2] = { { 512, 256 }, { 256, 512 }, { 8192, 64 }, { 64, 8192 }, { 1024, 128 }, { 128, 1024 }, { 256, 256 } };
   for ( const unsigned int *pair : pairs ) for ( int first=0; first<2; first++ ) testCycles( pair[0], pair[1], first != 0 );
   for ( unsigned int seed=0; seed<10; seed++ ) testChanges( seed );
+  for ( unsigned int phase=0; phase<128; phase+=8 ) testClocks( phase );
   const int cycles = argc > 2 ? atoi( argv[2] ) : 3;
   long orders = 0;
-  Test::guessed = 0;
+  Test::guessed[0] = Test::guessed[1] = 0;
   testOrders( "", cycles, false, false, 256, 128, orders );
   testOrders( "", cycles, false, false, 256, 256, orders );
-  testOrders( "", cycles, false, false, 512, 128, orders ); // long enough to know that an input is lost
-  std::cout << orders << " orders of calls, " << Test::guessed << " times silence for an input that only looks lost" << std::endl;
+  testOrders( "", cycles, false, false, 512, 128, orders ); // long enough to know that one is lost
+  testOrders( "", cycles, false, false, 1024, 128, orders );
+  std::cout << orders << " orders of calls, " <<  Test::guessed[0] << " times silence before a late input and not after it, " << Test::guessed[1] << " times for late inputs only" << std::endl;
   for ( unsigned int seed=1; seed<=seeds; seed++ ) testRandom( seed );
+  for ( const unsigned int seed : { 356u, 39857u, 46913u, 54475u, 56988u } ) testRandom( seed ); // these have found faults
   std::cout << ( failures ? "FAILED" : "passed" ) << std::endl;
   return failures ? 1 : 0;
 }
