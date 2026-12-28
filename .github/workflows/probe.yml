@@ -1,0 +1,22 @@
+name: probe
+on: push
+jobs:
+  p:
+    runs-on: ${{matrix.os}}
+    timeout-minutes: 14
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-22.04] } }
+    steps:
+    - uses: actions/checkout@v4
+    - run: sudo apt-get update -q >/dev/null; sudo apt-get install -yq g++ libasound2-dev libpulse-dev libjack-jackd2-dev libpipewire-0.3-dev g++-mingw-w64-x86-64 >/dev/null 2>&1; echo installed $?
+    - run: |
+        set +e; F="-std=c++11 -g -O1 -Wall -Wextra -Wno-unused-function -I. -D__LINUX_ALSA__"; sudo sysctl -w vm.mmap_rnd_bits=28 >/dev/null
+        mkdir old; cp -r tests old/; cp base/before.cpp old/RtAudio.cpp; cp RtAudio.h old/
+        b() { cd $1; T=tests/callbackmemory; g++ $F $T.cpp ${T}lib.cpp -DCALLBACKMEMORY_INSIDE -o in -lasound -ldl -lpthread & g++ $F -fPIC -shared ${T}lib.cpp -o lib.so -lasound -lpthread & g++ $F $T.cpp -o out -ldl -lpthread & wait; }
+        (b . 2>&1 | grep -E "warning: |error: ") & (b old 2>&1 | grep -E "warning: |error: ") & wait
+        for d in . old; do for a in "" $PWD/$d/lib.so; do  echo "=== $d $a"; timeout 60 $d/in $a; echo "exit $?"; done; echo "=== $d loader"; timeout 60 $d/out $PWD/$d/lib.so; echo "exit $?"; done
+        c() { n=$1; shift; "$@" -c RtAudio.cpp -o $n.o > $n.txt 2>&1; echo "$n exit $?"; grep -E "warning: |error: " $n.txt | sort | uniq -c | head -5; }
+        mkdir t; cp -r tests RtAudio.* t/; cd t; sed -i 's/  if ( count != 1 ) {/  if ( 0 ) {/; s/defined(__GLIBC__)/0/; s/#define CANNOT_COUNT//' tests/callbackmemory.cpp; T=tests/callbackmemory
+        for s in thread address,undefined; do g++ $F -fsanitize=$s $T.cpp ${T}lib.cpp -DCALLBACKMEMORY_INSIDE -o s -lasound -ldl -lpthread; echo "=== $s"; for i in 1 2 3; do timeout 100 ./s > o.txt 2>&1; echo "exit $?"; grep -A25 'WARNING: Thr\|ERROR: ' o.txt | head -60; done; done; cd ..
+        F="-std=c++11 -O1 -Wall -Wextra"; [ ${{matrix.os}} = ubuntu-latest ] && { c jack g++ $F -D__UNIX_JACK__ & c pulse g++ $F -D__LINUX_PULSE__ & c pipe g++ $F -D__LINUX_PIPE__ $(pkg-config --cflags libpipewire-0.3) &
+          c wasapi x86_64-w64-mingw32-g++ $F -Iinclude -D__WINDOWS_WASAPI__ & c ds x86_64-w64-mingw32-g++ $F -Iinclude -D__WINDOWS_DS__ & c asio x86_64-w64-mingw32-g++ $F -Iinclude -D__WINDOWS_ASIO__ & wait; }
+        exit 0
