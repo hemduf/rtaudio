@@ -55,7 +55,7 @@ run_case() {
 
 trap '' PIPE
 for signal in TERM KILL; do
-  for mode in running stopped restart start; do run_case $mode $signal; done
+  for mode in running stopped restart start open; do run_case $mode $signal; done
 done
 
 # The server ends while stopStream() waits for it.
